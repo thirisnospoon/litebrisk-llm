@@ -26,6 +26,7 @@ What each dependency added to the release binary when it came in:
 | Dependency | Adds | Why |
 |---|---|---|
 | `rusqlite` with SQLite bundled | 1.8 MB | The model list and chats (ADR 0006). The same SQLite on every machine. |
+| `pulldown-cmark` without its HTML writer | 0.4 MB | Replies as Markdown. The parser Litebrisk IDE already uses for long documents; the alternatives either render HTML or pull in a syntax highlighter. |
 | `reqwest`, `rustls` on `ring`, `zip` with Deflate only | 2.3 MB | Downloading and unpacking the runtime (ADR 0003, 0007). Tokio, hyper and ring were already in the build through GPUI; `aws-lc-rs` is left out. |
 
 ## How

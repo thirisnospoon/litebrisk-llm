@@ -10,7 +10,7 @@ Only the latest release is supported.
 
 ## Scope
 
-In scope: the app, the local API it serves, how it downloads and verifies models and
+In scope: the app, the local API once it exists, how it downloads and verifies models and
 runtimes, and how it starts and stops the inference runtime.
 
 Out of scope: vulnerabilities in llama.cpp itself (report them to
