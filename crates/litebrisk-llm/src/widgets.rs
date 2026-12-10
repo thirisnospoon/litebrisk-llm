@@ -1,0 +1,304 @@
+//! The few controls the app is built from, sized like Litebrisk IDE's: 28 px controls, 13 px
+//! text, 6 px corners. Each takes the theme it draws with.
+
+use gpui::{
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Div, ElementId, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, hsla, point, prelude::FluentBuilder, px,
+    transparent_black,
+};
+
+use crate::icons::icon;
+use crate::theme::Theme;
+
+type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+pub(crate) const CONTROL_H: f32 = 28.;
+
+/// A focusable, clickable element: Enter and Space click it, a ring shows focus.
+fn pressable(id: impl Into<ElementId>, theme: &Theme, on_click: OnClick) -> Stateful<Div> {
+    let ring = theme.focus_ring;
+    div()
+        .id(id)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .focus(move |s| s.border_color(ring))
+        .cursor_pointer()
+        .on_click(on_click)
+}
+
+/// A row in the side panel or a settings section list, with an optional icon.
+pub(crate) fn nav_item(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: impl IntoElement,
+    selected: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press) = (theme.hover, theme.press);
+    let row = pressable(id, theme, Box::new(on_click))
+        .w_full()
+        .h(px(30.))
+        .px(px(8.))
+        .gap(px(10.))
+        .text_size(px(13.))
+        .when_some(icon_name, |d, name| {
+            d.child(icon(name, 16., theme.text_muted))
+        })
+        .child(div().flex_1().min_w_0().overflow_hidden().child(label));
+    if selected {
+        row.bg(theme.selected)
+    } else {
+        row.hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonKind {
+    /// The one main action on a page.
+    Primary,
+    Secondary,
+    /// A destructive action, after the user asked for it once.
+    Danger,
+}
+
+pub(crate) fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let ring = theme.focus_ring;
+    let base = pressable(id, theme, Box::new(on_click))
+        .h(px(CONTROL_H))
+        .px(px(12.))
+        .gap(px(6.))
+        .flex_none()
+        .justify_center()
+        .text_size(px(13.))
+        .child(label.into());
+    match kind {
+        ButtonKind::Primary | ButtonKind::Danger => {
+            let fill = if kind == ButtonKind::Primary {
+                theme.fill
+            } else {
+                theme.error
+            };
+            base.bg(fill)
+                .border_color(fill)
+                .text_color(theme.on_fill)
+                .hover(move |s| s.bg(fill.opacity(0.88)))
+                .active(move |s| s.bg(fill.opacity(0.76)))
+                .focus(move |s| s.border_color(ring))
+        }
+        ButtonKind::Secondary => {
+            let (hover, press) = (theme.hover, theme.press);
+            base.border_color(theme.divider)
+                .text_color(theme.text)
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
+                .focus(move |s| s.border_color(ring))
+        }
+    }
+}
+
+/// A square button with only an icon; `label` names it for the tooltip.
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: &'static str,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press) = (theme.hover, theme.press);
+    pressable(id, theme, Box::new(on_click))
+        .size(px(CONTROL_H))
+        .flex_none()
+        .justify_center()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .tooltip(tooltip(label, *theme))
+        .child(icon(icon_name, 16., theme.text_muted))
+}
+
+/// A small, quiet text button, for actions next to content (Copy, Show details).
+pub(crate) fn text_button(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: impl IntoElement,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press) = (theme.hover, theme.press);
+    pressable(id, theme, Box::new(on_click))
+        .h(px(24.))
+        .px(px(6.))
+        .gap(px(4.))
+        .flex_none()
+        .text_size(px(12.))
+        .text_color(theme.text_muted)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .when_some(icon_name, |d, name| {
+            d.child(icon(name, 14., theme.text_muted))
+        })
+        .child(label)
+}
+
+pub(crate) fn tooltip(
+    label: &'static str,
+    theme: Theme,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_, cx| cx.new(|_| Tooltip { label, theme }).into()
+}
+
+struct Tooltip {
+    label: &'static str,
+    theme: Theme,
+}
+
+impl gpui::Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        floating(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(12.))
+                .bg(self.theme.panel)
+                .border_1()
+                .border_color(self.theme.divider)
+                .text_color(self.theme.text)
+                .child(self.label),
+            &self.theme,
+        )
+    }
+}
+
+/// Popups and menus: 8 px corners and a soft two-layer shadow.
+pub(crate) fn floating<E: Styled>(e: E, theme: &Theme) -> E {
+    let a = if theme.is_dark { 1. } else { 0.5 };
+    let layer = |alpha: f32, y: f32, blur: f32| BoxShadow {
+        color: hsla(0., 0., 0., alpha * a),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+    };
+    e.rounded(px(8.))
+        .shadow(vec![layer(0.32, 12., 32.), layer(0.22, 2., 6.)])
+}
+
+/// A menu: a floating panel of `items`.
+pub(crate) fn menu(theme: &Theme, width: f32, items: Vec<AnyElement>) -> Div {
+    floating(
+        div()
+            .w(px(width))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .bg(theme.panel)
+            .border_1()
+            .border_color(theme.divider)
+            .children(items),
+        theme,
+    )
+}
+
+/// A row in a menu.
+pub(crate) fn menu_item(
+    id: impl Into<ElementId>,
+    icon_name: Option<&'static str>,
+    label: impl IntoElement,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press) = (theme.hover, theme.press);
+    pressable(id, theme, Box::new(on_click))
+        .min_h(px(30.))
+        .px(px(8.))
+        .gap(px(8.))
+        .text_size(px(13.))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .when_some(icon_name, |d, name| {
+            d.child(icon(name, 16., theme.text_muted))
+        })
+        .child(div().flex_1().min_w_0().child(label))
+}
+
+/// A section heading inside a panel: small, muted, semibold.
+pub(crate) fn heading(theme: &Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(8.))
+        .pt(px(12.))
+        .pb(px(4.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_muted)
+        .child(text.into())
+}
+
+/// An on/off choice. The box shows a check mark when on, so the state does not rest on color.
+pub(crate) fn checkbox(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    checked: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press) = (theme.hover, theme.press);
+    let mark = div()
+        .size(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .border_1();
+    let mark = if checked {
+        mark.bg(theme.fill)
+            .border_color(theme.fill)
+            .child(icon("check", 12., theme.on_fill))
+    } else {
+        mark.border_color(theme.text_muted)
+    };
+    pressable(id, theme, Box::new(on_click))
+        .h(px(CONTROL_H))
+        .px(px(6.))
+        .gap(px(8.))
+        .text_size(px(13.))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .child(mark)
+        .child(label)
+}
+
+/// One choice of a few, shown side by side; the chosen one is marked by fill and by a check
+/// mark, so the state does not rest on color alone.
+pub(crate) fn segment(
+    id: impl Into<ElementId>,
+    label: &str,
+    chosen: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press) = (theme.hover, theme.press);
+    let item = pressable(id, theme, Box::new(on_click))
+        .h(px(26.))
+        .px(px(12.))
+        .gap(px(6.))
+        .text_size(px(13.))
+        .child(SharedString::from(label.to_owned()));
+    if chosen {
+        item.bg(theme.selected)
+            .child(icon("check", 14., theme.text))
+    } else {
+        item.hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press))
+    }
+}

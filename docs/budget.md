@@ -1,0 +1,53 @@
+# Budget
+
+The model may use gigabytes; the app around it should not. These limits apply to the
+release build and are checked by `cargo xtask budget` in CI. A change that goes over one is
+a bug unless the pull request makes the case for raising it.
+
+| Measure | Limit | Measured 2026-12-10 |
+|---|---|---|
+| `litebrisk-llm.exe` size | 20 MB | 10.6 MB |
+| Process start to visible window, median of 5 | 500 ms | 331 ms on battery |
+| Idle private working set, 5 s after start | 80 MB | 22.6 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.0 M cycles |
+
+Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
+11, NVMe SSD, with an empty data folder, so the window shows the three models to download.
+The 1,000-message chat line is not measured yet.
+
+The measured window opens in front and takes the keyboard. Moving the mouse over it or
+typing during the 10 idle seconds makes it draw, and the idle CPU line then reads in the
+hundreds of millions of cycles; such a run is repeated with hands off.
+
+## Dependencies
+
+What each dependency added to the release binary when it came in:
+
+| Dependency | Adds | Why |
+|---|---|---|
+| `rusqlite` with SQLite bundled | 1.8 MB | The model list and chats (ADR 0006). The same SQLite on every machine. |
+| `reqwest`, `rustls` on `ring`, `zip` with Deflate only | 2.3 MB | Downloading and unpacking the runtime (ADR 0003, 0007). Tokio, hyper and ring were already in the build through GPUI; `aws-lc-rs` is left out. |
+
+## How
+
+`cargo xtask budget [--build] [--exe PATH] [--runs N]`
+
+- Startup runs from the process creation time the system records to the moment the main
+  window is visible. The first frame follows within a few milliseconds; an exact first-frame
+  time needs a probe inside the app.
+- Idle memory is the private working set: what Task Manager shows as "Memory". The full
+  working set, shared pages included, is printed next to it.
+- Idle CPU is the processor cycles all threads of the process use in 10 s while nothing
+  happens (`QueryProcessCycleTime`). CPU times from `GetProcessTimes` advance in 15.6 ms
+  steps and cannot tell a quiet app from one that wakes a few times a second.
+
+The inference runtime is a separate process and is not part of these numbers. Its memory
+is reported in the app next to the model that uses it.
+
+## Idle
+
+Unpatched GPUI 0.2.2 woke the UI thread on every display refresh: 238 M cycles per 10 s
+with nothing on screen changing, against 0.0–0.8 M with the fix. The patched copy in `third_party/gpui` ticks only while a
+window has something to draw (see `PATCHES.md` there). Checked with a probe app: no draws
+while idle, one draw per update from a background task, 60 draws per second during an
+animation, draws on mouse input and resize, and none again once it all stops.

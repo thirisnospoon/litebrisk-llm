@@ -1,0 +1,204 @@
+//! The app's network access (docs/adr/0007-network.md). Every request goes through [`Net`]:
+//! one HTTP client on one background thread that starts with the first request.
+
+mod download;
+mod hosts;
+mod local;
+
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+pub use download::{Download, DownloadError, Progress};
+pub use hosts::Hosts;
+pub use local::{LocalError, LocalPost};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A request that receives nothing for this long fails.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 10;
+
+/// The network, as the rest of the app sees it. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Net {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    user_agent: String,
+    hosts: Hosts,
+    offline: AtomicBool,
+    started: OnceLock<Result<Started, String>>,
+}
+
+#[derive(Debug)]
+struct Started {
+    runtime: tokio::runtime::Handle,
+    client: reqwest::Client,
+    /// For the app's own child processes on 127.0.0.1: no proxy, no redirects.
+    local: reqwest::Client,
+}
+
+impl Net {
+    /// Prepares the network. Nothing starts until the first request.
+    pub fn new(user_agent: impl Into<String>, hosts: Hosts) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                user_agent: user_agent.into(),
+                hosts,
+                offline: AtomicBool::new(false),
+                started: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// While offline, every request fails before it opens a connection.
+    pub fn set_offline(&self, offline: bool) {
+        self.inner.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.inner.offline.load(Ordering::SeqCst)
+    }
+
+    /// Downloads a pinned file (see [`Download`]). `progress` is called on the network
+    /// thread, at most ten times a second and once at the end.
+    pub fn download<P>(
+        &self,
+        download: Download,
+        progress: P,
+        cancel: &Cancel,
+    ) -> impl Future<Output = Result<(), DownloadError>> + use<P>
+    where
+        P: Fn(Progress) + Send + Sync + 'static,
+    {
+        let net = self.clone();
+        let mut cancelled = cancel.0.subscribe();
+        let (reply, answer) = futures_channel::oneshot::channel();
+        let spawned = self.started().map(|started| {
+            let client = started.client.clone();
+            started.runtime.spawn(async move {
+                let work = download::run(&net, &client, download, progress);
+                let result = tokio::select! {
+                    result = work => result,
+                    _ = cancelled.wait_for(|c| *c) => Err(DownloadError::Cancelled),
+                };
+                let _ = reply.send(result);
+            });
+        });
+        async move {
+            spawned.map_err(DownloadError::Unavailable)?;
+            answer
+                .await
+                .map_err(|_| DownloadError::Unavailable("the network thread stopped".into()))?
+        }
+    }
+
+    /// Resolves after `duration`, timed on the network thread, so callers on other executors
+    /// can wait without blocking a thread.
+    pub fn wait(&self, duration: Duration) -> impl Future<Output = ()> + use<> {
+        let (done, waited) = futures_channel::oneshot::channel::<()>();
+        if let Ok(started) = self.started() {
+            started.runtime.spawn(async move {
+                tokio::time::sleep(duration).await;
+                let _ = done.send(());
+            });
+        }
+        // If the thread never started, the sender is dropped and this resolves at once.
+        async move {
+            let _ = waited.await;
+        }
+    }
+
+    fn started(&self) -> Result<&Started, String> {
+        self.inner
+            .started
+            .get_or_init(|| start(&self.inner))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn check_offline(&self) -> Result<(), DownloadError> {
+        if self.is_offline() {
+            Err(DownloadError::Offline)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn start(inner: &Inner) -> Result<Started, String> {
+    // Another part of the process may have chosen first; either way a provider is set.
+    #[expect(
+        deprecated,
+        reason = "ring lacks post-quantum key exchange, which protects secrecy; downloads are \
+                  public files checked by hash (ADR 0007)"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
+    let hosts = inner.hosts.clone();
+    let client = reqwest::Client::builder()
+        .user_agent(inner.user_agent.clone())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if hosts.may_redirect_to(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirected to a host downloads are not allowed from")
+            }
+        }))
+        .build()
+        .map_err(|e| format!("the HTTP client could not start: {e}"))?;
+    let local = reqwest::Client::builder()
+        .user_agent(inner.user_agent.clone())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("the HTTP client could not start: {e}"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("the network thread could not start: {e}"))?;
+    let handle = runtime.handle().clone();
+    std::thread::Builder::new()
+        .name("network".into())
+        .spawn(move || runtime.block_on(std::future::pending::<()>()))
+        .map_err(|e| format!("the network thread could not start: {e}"))?;
+    Ok(Started {
+        runtime: handle,
+        client,
+        local,
+    })
+}
+
+/// Stops the requests it was given to. Cancelling twice is harmless.
+#[derive(Debug, Clone)]
+pub struct Cancel(Arc<watch::Sender<bool>>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}

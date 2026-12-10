@@ -1,0 +1,12 @@
+[package]
+name = "domain"
+description = "Types and rules with no I/O: memory estimates and the verdicts drawn from them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

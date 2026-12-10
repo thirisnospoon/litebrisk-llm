@@ -1,0 +1,267 @@
+//! Model files: what the list knows about each, and reading that from a file the user picks.
+
+use std::fs;
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    /// A file the user keeps elsewhere. The app never moves or deletes it.
+    Imported,
+    /// A file the app downloaded into `models\`.
+    Managed,
+}
+
+impl Ownership {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Ownership::Imported => "imported",
+            Ownership::Managed => "managed",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "imported" => Some(Ownership::Imported),
+            "managed" => Some(Ownership::Managed),
+            _ => None,
+        }
+    }
+}
+
+/// A model file as the list records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewModel {
+    pub path: String,
+    pub ownership: Ownership,
+    pub size_bytes: u64,
+    /// The file's last write time when it was added, in Unix seconds.
+    pub modified_at: i64,
+    /// Where tensor data starts in the file.
+    pub header_bytes: u64,
+    pub name: String,
+    pub architecture: Option<String>,
+    pub size_label: Option<String>,
+    pub file_type: Option<String>,
+    pub context_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub id: i64,
+    pub new: NewModel,
+    pub added_at: i64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error("{} was not found", .0.display())]
+    NotFound(PathBuf),
+    #[error("{} is a folder, not a model file", .0.display())]
+    NotAFile(PathBuf),
+    #[error("the path {} contains characters that cannot be stored; rename the file or its folder", .0.display())]
+    PathNotUnicode(PathBuf),
+    #[error("cannot read {}: {error}", path.display())]
+    Unreadable { path: PathBuf, error: io::Error },
+    #[error("{} cannot be used: {error}", path.display())]
+    NotAModel { path: PathBuf, error: gguf::Error },
+}
+
+/// Reads what the list needs from a GGUF file the user picked, without changing it.
+///
+/// Reads only the header (at most [`gguf::MAX_HEADER_BYTES`]) and checks that the file is
+/// long enough to hold the tensors it describes, so a partial download is caught here
+/// rather than when the model loads.
+pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
+    let unreadable = |error| ImportError::Unreadable {
+        path: path.to_path_buf(),
+        error,
+    };
+    let path = match fs::canonicalize(path) {
+        Ok(p) => plain_path(p),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ImportError::NotFound(path.to_path_buf()));
+        }
+        Err(error) => return Err(unreadable(error)),
+    };
+    let unreadable = |error| ImportError::Unreadable {
+        path: path.clone(),
+        error,
+    };
+    // Windows refuses to open a folder as a file, so ask first to say what is wrong.
+    if fs::metadata(&path).map_err(unreadable)?.is_dir() {
+        return Err(ImportError::NotAFile(path));
+    }
+    let file = fs::File::open(&path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    let not_a_model = |error| ImportError::NotAModel {
+        path: path.clone(),
+        error,
+    };
+    let header = gguf::Header::read(BufReader::new(file)).map_err(not_a_model)?;
+    header.check_len(meta.len()).map_err(not_a_model)?;
+
+    let modified_at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let name = header.name().map(str::to_owned).unwrap_or_else(|| {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let Some(path_text) = path.to_str().map(str::to_owned) else {
+        return Err(ImportError::PathNotUnicode(path));
+    };
+    Ok(NewModel {
+        path: path_text,
+        ownership: Ownership::Imported,
+        size_bytes: meta.len(),
+        modified_at,
+        header_bytes: header.data_offset,
+        name,
+        architecture: header.architecture().map(str::to_owned),
+        size_label: header.size_label(),
+        file_type: header
+            .file_type()
+            .and_then(gguf::FileType::label)
+            .map(str::to_owned),
+        context_length: header.context_length(),
+    })
+}
+
+/// `canonicalize` returns `\\?\C:\...`; people know the path as `C:\...`. UNC paths keep
+/// the prefix, since dropping it would change what they point to.
+fn plain_path(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    match text.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest[1..].starts_with(":\\")
+                && rest.len() < 260 =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir::TestDir;
+
+    /// A tiny valid GGUF file: one F32 tensor of 8 weights.
+    fn gguf_bytes(name: Option<&str>) -> Vec<u8> {
+        let mut b = Vec::new();
+        let s = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend((1 + u64::from(name.is_some())).to_le_bytes());
+        s(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        s(&mut b, "llama");
+        if let Some(name) = name {
+            s(&mut b, "general.name");
+            b.extend(8u32.to_le_bytes());
+            s(&mut b, name);
+        }
+        s(&mut b, "w");
+        b.extend(1u32.to_le_bytes());
+        b.extend(8u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(32) + 32, 0);
+        b
+    }
+
+    #[test]
+    fn reads_a_model_file() {
+        let dir = TestDir::new();
+        let path = dir.path().join("Tiny Model.gguf");
+        let bytes = gguf_bytes(Some("Tiny"));
+        fs::write(&path, &bytes).unwrap();
+        let m = inspect(&path).unwrap();
+        assert_eq!(m.name, "Tiny");
+        assert_eq!(m.architecture.as_deref(), Some("llama"));
+        assert_eq!(m.ownership, Ownership::Imported);
+        assert_eq!(m.size_bytes, bytes.len() as u64);
+        assert_eq!(m.header_bytes, bytes.len() as u64 - 32);
+        assert!(!m.path.starts_with(r"\\?\"), "{}", m.path);
+        assert!(Path::new(&m.path).is_absolute());
+        assert!(m.modified_at > 1_700_000_000);
+    }
+
+    #[test]
+    fn a_model_without_a_name_is_named_after_its_file() {
+        let dir = TestDir::new();
+        let path = dir.path().join("mystery-7b.gguf");
+        fs::write(&path, gguf_bytes(None)).unwrap();
+        assert_eq!(inspect(&path).unwrap().name, "mystery-7b");
+    }
+
+    #[test]
+    fn a_partial_file_is_refused() {
+        let dir = TestDir::new();
+        let path = dir.path().join("partial.gguf");
+        let bytes = gguf_bytes(Some("Tiny"));
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(
+            inspect(&path),
+            Err(ImportError::NotAModel {
+                error: gguf::Error::Incomplete { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn other_files_are_refused_with_a_reason() {
+        let dir = TestDir::new();
+        let text = dir.path().join("notes.gguf");
+        fs::write(&text, "hello").unwrap();
+        assert!(matches!(inspect(&text), Err(ImportError::NotAModel { .. })));
+        assert!(matches!(
+            inspect(&dir.path().join("missing.gguf")),
+            Err(ImportError::NotFound(_))
+        ));
+        assert!(matches!(inspect(dir.path()), Err(ImportError::NotAFile(_))));
+    }
+
+    /// Imports a real model file into a fresh database:
+    /// `LITEBRISK_TEST_GGUF=<path> cargo test -p store -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a model file"]
+    fn imports_a_real_model() {
+        let path = std::env::var_os("LITEBRISK_TEST_GGUF").expect("LITEBRISK_TEST_GGUF");
+        let dir = TestDir::new();
+        let db = crate::Db::open(&dir.path().join("app.sqlite3")).unwrap();
+        let new = inspect(Path::new(&path)).unwrap();
+        println!("{new:?}");
+        let added = crate::test_dir::block_on(db.add_model(new)).unwrap();
+        assert!(matches!(added, crate::Added::New(_)));
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped_from_drive_paths_only() {
+        assert_eq!(
+            plain_path(r"\\?\C:\m\a.gguf".into()),
+            PathBuf::from(r"C:\m\a.gguf")
+        );
+        assert_eq!(
+            plain_path(r"\\?\UNC\server\share\a.gguf".into()),
+            PathBuf::from(r"\\?\UNC\server\share\a.gguf")
+        );
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(plain_path(long.clone().into()), PathBuf::from(long));
+    }
+}

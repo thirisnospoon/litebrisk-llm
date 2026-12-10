@@ -1,0 +1,70 @@
+//! The data folder (docs/adr/0005-data-folder.md): where it is, the files the app keeps in
+//! it, and the database (docs/adr/0006-database.md).
+
+mod atomic;
+mod chats;
+mod db;
+mod folder;
+mod lock;
+mod models;
+mod settings;
+
+pub use chats::{Chat, Message, MessageUpdate, Role, Status};
+pub use db::{Added, Db, DbError};
+pub use folder::{DataFolder, Environment, FolderError, Source};
+pub use lock::{FolderLock, LockError};
+pub use models::{ImportError, Model, NewModel, Ownership, inspect};
+pub use settings::{Appearance, Loaded, Settings, SettingsError, SettingsProblem, SettingsWriter};
+
+#[cfg(test)]
+pub(crate) mod test_dir {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A fresh directory under the system temp folder, removed when dropped.
+    pub(crate) struct TestDir(PathBuf);
+
+    impl TestDir {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join("litebrisk-store-tests")
+                .join(format!("{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Polls a future to completion on this thread; the database thread wakes it.
+    pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let Poll::Ready(out) = f.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::park();
+        }
+    }
+}

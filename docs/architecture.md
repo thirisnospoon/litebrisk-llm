@@ -1,0 +1,48 @@
+# Architecture
+
+Two processes: the app, and llama.cpp's `llama-server` doing the inference. The app starts
+the server when a model is needed, talks to it over HTTP on the loopback interface and stops
+it when the model is unloaded or the app exits. A crash in the server does not take the app
+down, and the app's memory can be measured apart from the model's.
+
+## Crates
+
+| Crate | Owns | Depends on |
+|---|---|---|
+| `litebrisk-llm` | The window and the UI. Thin: it wires library crates to views. | everything below, `gpui` |
+| `platform` | Windows API calls: process memory and windows, the title bar, free disk space, job objects, system memory, graphics adapters, random keys and owner-only files. All `unsafe` code. | `windows` |
+| `domain` | Types and rules with no I/O: memory estimates and the verdicts drawn from them (ADR 0004). | nothing |
+| `gguf` | Reading GGUF headers with a limit on every count and length. No I/O of its own. | `thiserror` |
+| `markdown` | Replies as Markdown: parsed into blocks and styled runs for drawing, the unfinished tail of a streaming reply parsed again as it grows. Nothing in a reply acts: links are not followed, images are not fetched. | `pulldown-cmark` |
+| `net` | The one HTTP client (ADR 0007): allowed hosts, Work offline, pinned downloads that resume and can be cancelled. Requests to the runtime's server on loopback. Its thread starts with the first request. | `reqwest`, `rustls` |
+| `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner (ADR 0004). Starting `llama-server`, streaming chat replies from it and cancelling them (ADR 0002). | `domain`, `net`, `platform`, `zip` |
+| `store` | The data folder (ADR 0005): where it is, the lock that keeps one copy of the app on it, `settings.json`, and `app.sqlite3` on its own thread (ADR 0006): models, chats and messages. Importing a model file in place. | `gguf`, `rusqlite` |
+| `xtask` | Project tasks: budget, layering, notices. Not shipped. | `platform` |
+
+Planned, each added with its first real use:
+
+| Crate | Owns |
+|---|---|
+| `domain`, later | The runtime state machine. |
+| `gguf`, later | Reading a header over HTTP ranges, for the fit estimate before download. |
+| `hub` | Hugging Face and the curated model list, downloading through `net`. |
+| `api` | The local OpenAI-compatible API. |
+
+`cargo xtask layers` enforces the rules:
+
+- only `litebrisk-llm` reaches GPUI, so library crates are tested without a UI;
+- `domain` depends on nothing in the workspace;
+- only `platform` uses the Windows API directly.
+
+## Decisions
+
+The reasoning behind the design is in [adr](adr):
+
+- [0001](adr/0001-ui-stack.md) UI on GPUI, no component library
+- [0002](adr/0002-inference-runtime.md) llama-server as a child process, and how it is started
+- [0003](adr/0003-runtime-packages.md) Runtime packages: pinned upstream builds, verified
+- [0004](adr/0004-memory-fit.md) Memory fit from llama.cpp's own planner, before download
+- [0005](adr/0005-data-folder.md) One data folder
+- [0006](adr/0006-database.md) One SQLite database, one thread
+- [0007](adr/0007-network.md) Network access and offline mode
+- [0008](adr/0008-model-downloads.md) Model downloads

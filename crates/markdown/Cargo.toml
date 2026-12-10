@@ -1,0 +1,16 @@
+[package]
+name = "markdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Markdown in replies: the text parsed into blocks and styled runs for drawing, re-parsing only the unfinished tail while it streams"
+
+[dependencies]
+# CommonMark with GitHub's tables, task lists and strikethrough; no HTML writer.
+pulldown-cmark.workspace = true
+
+[lints]
+workspace = true

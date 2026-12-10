@@ -1,0 +1,598 @@
+//! My models: the model files on this computer, and importing more.
+
+mod fit;
+
+pub(crate) use fit::{context, fit_summary};
+
+use std::path::{Path, PathBuf};
+
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px,
+};
+use store::{Added, Db, Model, Ownership};
+
+use self::fit::Fit;
+use crate::format;
+use crate::icons::icon;
+use crate::shell::Shell;
+use crate::widgets::{ButtonKind, button, icon_button, text_button};
+
+/// What the list knows about a model's file right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileState {
+    Present,
+    Missing,
+    /// The size differs from when it was added: replaced or still being written.
+    Changed,
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    model: Model,
+    file: FileState,
+    fit: Fit,
+}
+
+/// The list as shown, and the imports in flight.
+#[derive(Debug, Default)]
+pub(crate) struct ModelList {
+    rows: Vec<Row>,
+    loaded: bool,
+    importing: usize,
+    /// A planner run is in flight; they run one at a time.
+    estimating: bool,
+    /// What the last imports or removals had to say: errors and files already listed.
+    messages: Vec<SharedString>,
+    /// The downloaded model whose Delete was pressed once.
+    confirm_delete: Option<i64>,
+}
+
+impl Shell {
+    /// Reads the list from the database, then checks each file in the background.
+    pub(crate) fn load_models(&mut self, cx: &mut Context<Self>) {
+        let models = self.db.models();
+        cx.spawn(async move |this, cx| {
+            let result = models.await;
+            let rows = match result {
+                Ok(models) => {
+                    cx.background_executor()
+                        .spawn(async move { models.into_iter().map(check_file).collect() })
+                        .await
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.models.loaded = true;
+                        this.models
+                            .messages
+                            .push(format!("The model list could not be read: {error}.").into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.models.rows = rows;
+                this.models.loaded = true;
+                cx.notify();
+                this.estimate_next(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_models(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match picked.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.models
+                            .messages
+                            .push(format!("The file dialog could not open: {error:#}.").into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, cx| this.import(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Adds model files to the list where they are. Each file is read in the background;
+    /// the list changes as each one finishes.
+    pub(crate) fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.models.messages.clear();
+        for path in paths {
+            self.models.importing += 1;
+            let db = self.db.clone();
+            cx.spawn(async move |this, cx| {
+                let outcome = import_one(db, path, cx.background_executor()).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.models.importing -= 1;
+                    match outcome {
+                        Ok(Added::New(model)) => this.add_row(model, cx),
+                        Ok(Added::AlreadyListed(model)) => this
+                            .models
+                            .messages
+                            .push(format!("{} is already in the list.", model.new.name).into()),
+                        Err(message) => this.models.messages.push(message.into()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Puts a model that was just added to the database into the list, in name order.
+    pub(crate) fn add_row(&mut self, model: Model, cx: &mut Context<Self>) {
+        let at = self
+            .models
+            .rows
+            .partition_point(|r| r.model.new.name <= model.new.name);
+        self.models.rows.insert(
+            at,
+            Row {
+                model,
+                file: FileState::Present,
+                fit: Fit::Pending,
+            },
+        );
+        self.estimate_next(cx);
+    }
+
+    /// The listed model whose path ends with `tail`, ignoring case as Windows does. The
+    /// stored path is canonical, so the data folder part of it may be spelled differently.
+    pub(crate) fn model_ending_with(&self, tail: &str) -> Option<&Model> {
+        let tail = tail.to_lowercase();
+        self.models
+            .rows
+            .iter()
+            .find(|r| r.model.new.path.to_lowercase().ends_with(&tail))
+            .map(|r| &r.model)
+    }
+
+    /// Models whose file is where it was and as it was.
+    pub(crate) fn usable_models(&self) -> impl Iterator<Item = &Model> {
+        self.models
+            .rows
+            .iter()
+            .filter(|r| r.file == FileState::Present)
+            .map(|r| &r.model)
+    }
+
+    /// The model a chat starts on when none was picked: the first that will likely run.
+    pub(crate) fn preferred_model(&self) -> Option<&Model> {
+        self.models
+            .rows
+            .iter()
+            .filter(|r| r.file == FileState::Present)
+            // max_by_key keeps the last of equals; the list is sorted by name.
+            .rev()
+            .max_by_key(|r| r.fit.rank())
+            .map(|r| &r.model)
+    }
+
+    pub(crate) fn has_models(&self) -> bool {
+        !self.models.rows.is_empty()
+    }
+
+    pub(crate) fn models_loaded(&self) -> bool {
+        self.models.loaded
+    }
+
+    fn remove_model(&mut self, id: i64, cx: &mut Context<Self>) {
+        let removed = self.db.remove_model(id);
+        cx.spawn(async move |this, cx| {
+            let result = removed.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.models.rows.retain(|r| r.model.id != id);
+                        this.model_removed(id, cx);
+                    }
+                    Err(error) => this
+                        .models
+                        .messages
+                        .push(format!("The model could not be removed: {error}.").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Takes a model the app downloaded off the list and deletes its file. A model that is
+    /// loaded is unloaded first, since Windows does not delete a file a process has open.
+    fn delete_model(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.models.confirm_delete = None;
+        let Some(row) = self.models.rows.iter().find(|r| r.model.id == id) else {
+            return;
+        };
+        let path = PathBuf::from(&row.model.new.path);
+        // Only files under models\ are ever deleted, whatever the database says.
+        let inside = self
+            .layout
+            .models
+            .canonicalize()
+            .is_ok_and(|root| path.starts_with(&root) || path.starts_with(&self.layout.models));
+        if row.model.new.ownership != Ownership::Managed || !inside {
+            self.remove_model(id, cx);
+            return;
+        }
+        self.unload_model(id, cx);
+        let removed = self.db.remove_model(id);
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (gone, message) = match removed.await {
+                Ok(()) => {
+                    // The runtime may take a moment to let go of the file after it is told
+                    // to stop, so a file in use is tried again for two seconds.
+                    let mut outcome = std::fs::remove_file(&path);
+                    for _ in 0..20 {
+                        match &outcome {
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                background.timer(Duration::from_millis(100)).await;
+                                outcome = std::fs::remove_file(&path);
+                            }
+                            _ => break,
+                        }
+                    }
+                    let message = match outcome {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!(
+                            "The model was taken off the list, but its file could not be                              deleted ({e}). Delete it in File Explorer: {}",
+                            path.display()
+                        )),
+                        _ => None,
+                    };
+                    (true, message)
+                }
+                Err(error) => (false, Some(format!("The model could not be deleted: {error}."))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if gone {
+                    this.models.rows.retain(|r| r.model.id != id);
+                    this.model_removed(id, cx);
+                }
+                if let Some(message) = message {
+                    this.models.messages.push(message.into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let list = &self.models;
+        let downloaded: u64 = list
+            .rows
+            .iter()
+            .filter(|r| r.model.new.ownership == Ownership::Managed)
+            .map(|r| r.model.new.size_bytes)
+            .sum();
+        let summary: SharedString = match list.rows.len() {
+            0 => "Models you download or import appear here.".into(),
+            n if downloaded == 0 => {
+                format!("{n} {}", if n == 1 { "model" } else { "models" }).into()
+            }
+            n => format!(
+                "{n} {}, {} downloaded into {}",
+                if n == 1 { "model" } else { "models" },
+                format::bytes(downloaded),
+                self.layout.models.display()
+            )
+            .into(),
+        };
+        let status = (list.importing > 0).then(|| {
+            SharedString::from(match list.importing {
+                1 => "Reading 1 file\u{2026}".to_owned(),
+                n => format!("Reading {n} files\u{2026}"),
+            })
+        });
+
+        let header = div()
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("My models"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(summary),
+                    ),
+            )
+            .when_some(status, |d, s| {
+                d.child(div().pt(px(4.)).text_color(t.text_muted).child(s))
+            })
+            .child(button(
+                "import",
+                "Import a GGUF file",
+                ButtonKind::Secondary,
+                &t,
+                cx.listener(|this, _, _, cx| this.pick_models(cx)),
+            ));
+
+        let messages = list.messages.iter().map(|m| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(t.error_bg)
+                .text_color(t.error)
+                .child(icon("triangle-alert", 16., t.error))
+                .child(div().flex_1().min_w_0().child(m.clone()))
+        });
+        let dismiss = (!list.messages.is_empty()).then(|| {
+            div().flex().child(text_button(
+                "messages-dismiss",
+                Some("x"),
+                "Dismiss",
+                &t,
+                cx.listener(|this, _, _, cx| {
+                    this.models.messages.clear();
+                    cx.notify();
+                }),
+            ))
+        });
+
+        let rows = list.loaded.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(list.rows.iter().map(|row| self.model_row(row, cx)))
+        });
+        let more = list.loaded.then(|| self.more_models(cx)).flatten();
+
+        div()
+            .id("models-page")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(32.))
+            .py(px(24.))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(t.selected))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.import(paths.paths().to_vec(), cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(820.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(header)
+                    .children(messages)
+                    .children(dismiss)
+                    .children(rows)
+                    .children(more),
+            )
+            .into_any_element()
+    }
+
+    fn model_row(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let m = &row.model.new;
+        let id = row.model.id;
+        let managed = m.ownership == Ownership::Managed;
+        let details = [
+            m.size_label.as_deref(),
+            m.file_type.as_deref(),
+            Some(&format::bytes(m.size_bytes)),
+            Some(if managed {
+                "Downloaded"
+            } else {
+                "Imported, stays where it is"
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" \u{00b7} ");
+        let (where_color, where_text) = match row.file {
+            FileState::Present => (t.text_muted, m.path.clone()),
+            FileState::Missing => (t.error, format!("File not found: {}", m.path)),
+            FileState::Changed => (
+                t.warning,
+                format!("The file changed since it was added: {}", m.path),
+            ),
+        };
+        let path = PathBuf::from(&m.path);
+        let confirming = self.models.confirm_delete == Some(id);
+        let actions: AnyElement = if confirming {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .child(format!("Delete {}?", format::bytes(m.size_bytes))),
+                )
+                .child(button(
+                    ("delete-yes", id as u64),
+                    "Delete",
+                    ButtonKind::Danger,
+                    &t,
+                    cx.listener(move |this, _, _, cx| this.delete_model(id, cx)),
+                ))
+                .child(button(
+                    ("delete-no", id as u64),
+                    "Keep",
+                    ButtonKind::Secondary,
+                    &t,
+                    cx.listener(|this, _, _, cx| {
+                        this.models.confirm_delete = None;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .when(row.file == FileState::Present, |d| {
+                    d.child(button(
+                        ("chat-on", id as u64),
+                        "New chat",
+                        ButtonKind::Secondary,
+                        &t,
+                        cx.listener(move |this, _, _, cx| this.use_model_for_new_chat(id, cx)),
+                    ))
+                })
+                .when(row.file != FileState::Missing, |d| {
+                    d.child(icon_button(
+                        ("reveal", id as u64),
+                        "folder",
+                        "Show in folder",
+                        &t,
+                        move |_, _, cx| reveal(&path, cx),
+                    ))
+                })
+                .child(if managed {
+                    icon_button(
+                        ("remove", id as u64),
+                        "trash-2",
+                        "Delete model",
+                        &t,
+                        cx.listener(move |this, _, _, cx| {
+                            this.models.confirm_delete = Some(id);
+                            cx.notify();
+                        }),
+                    )
+                } else {
+                    icon_button(
+                        ("remove", id as u64),
+                        "x",
+                        "Remove from list (the file stays)",
+                        &t,
+                        cx.listener(move |this, _, _, cx| this.remove_model(id, cx)),
+                    )
+                })
+                .into_any_element()
+        };
+        div()
+            .id(("model", id as u64))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(16.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(t.divider)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(icon("box", 18., t.text_muted).mt(px(2.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(m.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.text_muted)
+                                    .child(details),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(where_color)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(where_text),
+                            ),
+                    )
+                    .child(actions),
+            )
+            .when_some(self.fit_view(row), |d, fit| {
+                d.child(div().pl(px(30.)).child(fit))
+            })
+            .into_any_element()
+    }
+}
+
+fn reveal(path: &Path, cx: &mut gpui::App) {
+    cx.reveal_path(path);
+}
+
+async fn import_one(
+    db: Db,
+    path: PathBuf,
+    background: &gpui::BackgroundExecutor,
+) -> Result<Added, String> {
+    let new = background
+        .spawn(async move { store::inspect(&path) })
+        .await
+        .map_err(|error| format!("{}.", format::sentence(&error.to_string())))?;
+    db.add_model(new)
+        .await
+        .map_err(|error| format!("The model could not be added: {error}."))
+}
+
+fn check_file(model: Model) -> Row {
+    let file = match std::fs::metadata(&model.new.path) {
+        Ok(meta) if meta.is_file() && meta.len() == model.new.size_bytes => FileState::Present,
+        Ok(meta) if meta.is_file() => FileState::Changed,
+        _ => FileState::Missing,
+    };
+    Row {
+        model,
+        file,
+        fit: Fit::Pending,
+    }
+}

@@ -1,0 +1,252 @@
+//! A streamed chat reply from the server's OpenAI-compatible endpoint.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use net::{Cancel, LocalError, LocalPost, Net};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::Server;
+
+/// The server sends a token every few milliseconds while it generates, but reading a long
+/// prompt on a slow processor can take minutes before the first one.
+const IDLE: Duration = Duration::from_secs(300);
+/// Sampling defaults until models carry profiles of their own.
+const TEMPERATURE: f64 = 0.7;
+const TOP_P: f64 = 0.95;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+}
+
+/// A piece of the reply as it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delta {
+    /// Text the model marked as its thinking, kept apart by the runtime.
+    Reasoning(String),
+    Content(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Finished {
+    /// The context filled up before the model finished.
+    pub cut_short: bool,
+    pub tokens_per_second: Option<f64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChatError {
+    #[error("{0}")]
+    Runtime(String),
+    #[error("the reply ended without its last part")]
+    Incomplete,
+    #[error(transparent)]
+    Local(#[from] LocalError),
+}
+
+#[derive(Debug, Default)]
+struct State {
+    finish: Option<Finished>,
+    done: bool,
+    error: Option<String>,
+}
+
+/// Asks the server for a reply to `messages`. `on_delta` gets each piece on the network
+/// thread. Cancelling closes the connection, and the server stops generating.
+pub fn reply<D>(
+    net: &Net,
+    server: &Server,
+    messages: &[Message],
+    on_delta: D,
+    cancel: &Cancel,
+) -> impl Future<Output = Result<Finished, ChatError>> + use<D>
+where
+    D: Fn(Delta) + Send + 'static,
+{
+    #[derive(Serialize)]
+    struct Request<'a> {
+        messages: &'a [Message],
+        stream: bool,
+        temperature: f64,
+        top_p: f64,
+    }
+    let body = serde_json::to_vec(&Request {
+        messages,
+        stream: true,
+        temperature: TEMPERATURE,
+        top_p: TOP_P,
+    });
+    let state = Arc::new(Mutex::new(State::default()));
+    let seen = state.clone();
+    let stream = body.map(|body| {
+        let post = LocalPost {
+            port: server.port(),
+            path: "/v1/chat/completions",
+            bearer: server.key().to_owned(),
+            body,
+            idle: IDLE,
+        };
+        net.local_stream(
+            post,
+            move |line| {
+                let mut state = seen.lock().unwrap_or_else(|e| e.into_inner());
+                read_line(line, &mut state, &on_delta)
+            },
+            cancel,
+        )
+    });
+    async move {
+        let stream = stream.map_err(|e| ChatError::Runtime(e.to_string()))?;
+        let result = stream.await;
+        let state = std::mem::take(&mut *state.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(message) = state.error {
+            return Err(ChatError::Runtime(message));
+        }
+        result?;
+        match state.finish {
+            Some(finish) if state.done => Ok(finish),
+            _ => Err(ChatError::Incomplete),
+        }
+    }
+}
+
+/// One line of the event stream. Returns `false` once the stream is over.
+fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta)) -> bool {
+    let Some(data) = line.strip_prefix(b"data: ") else {
+        // Blank separators and comments.
+        return true;
+    };
+    if data == b"[DONE]" {
+        state.done = true;
+        return false;
+    }
+    let Ok(event) = serde_json::from_slice::<Value>(data) else {
+        state.error = Some("the runtime sent a reply that could not be read".into());
+        return false;
+    };
+    if let Some(error) = event.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the runtime reported an error");
+        state.error = Some(message.chars().take(500).collect());
+        return false;
+    }
+    let choice = &event["choices"][0];
+    let delta = &choice["delta"];
+    if let Some(text) = delta["reasoning_content"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+    {
+        on_delta(Delta::Reasoning(text.to_owned()));
+    }
+    if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+        on_delta(Delta::Content(text.to_owned()));
+    }
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        state.finish = Some(Finished {
+            cut_short: reason == "length",
+            tokens_per_second: event["timings"]["predicted_per_second"]
+                .as_f64()
+                .filter(|t| t.is_finite() && *t >= 0.),
+        });
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    fn run(lines: &[&str]) -> (State, Vec<Delta>) {
+        let deltas = RefCell::new(Vec::new());
+        let mut state = State::default();
+        for line in lines {
+            if !read_line(line.as_bytes(), &mut state, &|d| {
+                deltas.borrow_mut().push(d)
+            }) {
+                break;
+            }
+        }
+        (state, deltas.into_inner())
+    }
+
+    #[test]
+    fn reads_thinking_text_and_the_end() {
+        let (state, deltas) = run(&[
+            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"role":"assistant","content":null}}]}"#,
+            "",
+            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"reasoning_content":"Okay"}}]}"#,
+            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":"Hi"}}]}"#,
+            r#"data: {"choices":[{"finish_reason":"stop","index":0,"delta":{}}],"timings":{"predicted_per_second":48.29}}"#,
+            "data: [DONE]",
+            r#"data: {"choices":[{"delta":{"content":"after the end"}}]}"#,
+        ]);
+        assert_eq!(
+            deltas,
+            [Delta::Reasoning("Okay".into()), Delta::Content("Hi".into())]
+        );
+        assert!(state.done);
+        assert_eq!(
+            state.finish,
+            Some(Finished {
+                cut_short: false,
+                tokens_per_second: Some(48.29)
+            })
+        );
+    }
+
+    #[test]
+    fn a_full_context_is_reported() {
+        let (state, _) = run(&[
+            r#"data: {"choices":[{"finish_reason":"length","delta":{}}]}"#,
+            "data: [DONE]",
+        ]);
+        assert!(state.finish.unwrap().cut_short);
+    }
+
+    #[test]
+    fn an_error_in_the_stream_stops_it() {
+        let (state, deltas) = run(&[
+            r#"data: {"error":{"code":400,"message":"the request exceeds the available context size"}}"#,
+            r#"data: {"choices":[{"delta":{"content":"x"}}]}"#,
+        ]);
+        assert!(deltas.is_empty());
+        assert_eq!(
+            state.error.as_deref(),
+            Some("the request exceeds the available context size")
+        );
+    }
+
+    #[test]
+    fn junk_is_an_error_not_a_panic() {
+        for line in ["data: {", "data: \u{ff}", "data: []", "data: 42"] {
+            let (state, deltas) = run(&[line]);
+            assert!(deltas.is_empty());
+            assert!(state.error.is_some() || !state.done, "{line}");
+        }
+    }
+
+    #[test]
+    fn messages_serialize_as_the_api_expects() {
+        let json = serde_json::to_string(&Message {
+            role: Role::User,
+            content: "Привет".into(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"role":"user","content":"Привет"}"#);
+    }
+}
