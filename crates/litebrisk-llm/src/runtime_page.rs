@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, div, px, relative,
 };
 use net::{Cancel, DownloadError, Progress};
-use runtime::{CPU, InstallError, Stage};
+use runtime::{CPU, InstallError, Package, Stage, VULKAN, for_machine};
 
 use crate::format;
 use crate::shell::{SettingsSection, Shell, secondary, title};
@@ -27,16 +27,34 @@ pub(crate) enum RuntimeState {
 }
 
 impl Shell {
-    /// Looks on disk for the runtime and for a download to resume.
+    /// The runtime package for this computer (ADR 0009).
+    pub(crate) fn runtime_package(&self) -> &'static Package {
+        for_machine(self.has_gpu)
+    }
+
+    /// Looks for a graphics adapter, the runtime on disk and a download to resume.
     pub(crate) fn check_runtime(&mut self, cx: &mut Context<Self>) {
         self.runtime = RuntimeState::Checking;
         let layout = self.layout.clone();
-        let check = cx
-            .background_executor()
-            .spawn(async move { (layout.installed(&CPU), layout.downloaded(&CPU)) });
+        let check = cx.background_executor().spawn(async move {
+            // Listing adapters can fail on a machine without a graphics driver; the processor
+            // runtime is the answer then.
+            let has_gpu = platform::gpu::adapters().is_ok_and(|a| !a.is_empty());
+            let wanted = for_machine(has_gpu);
+            let vulkan = layout.installed(&VULKAN);
+            let cpu = layout.installed(&CPU);
+            if let (Some(_), Some(old)) = (&vulkan, &cpu) {
+                // The Vulkan runtime holds everything the processor one does. Nothing runs
+                // from the old folder yet: this check comes before any model loads.
+                let _ = std::fs::remove_dir_all(old);
+            }
+            let installed = vulkan.or(cpu);
+            (has_gpu, installed, layout.downloaded(wanted))
+        });
         cx.spawn(async move |this, cx| {
-            let (installed, downloaded) = check.await;
+            let (has_gpu, installed, downloaded) = check.await;
             let _ = this.update(cx, |this, cx| {
+                this.has_gpu = has_gpu;
                 if matches!(this.runtime, RuntimeState::Checking) {
                     this.runtime = match installed {
                         Some(dir) => RuntimeState::Installed(dir),
@@ -50,16 +68,23 @@ impl Shell {
         .detach();
     }
 
+    /// Installs the runtime for this computer: when none is installed, or to add graphics
+    /// card support to a processor-only one.
     pub(crate) fn install_runtime(&mut self, cx: &mut Context<Self>) {
-        let RuntimeState::Missing { downloaded } = self.runtime else {
-            return;
+        let downloaded = match &self.runtime {
+            RuntimeState::Missing { downloaded } => *downloaded,
+            RuntimeState::Installed(_) if self.gpu_support_missing() => {
+                self.layout.downloaded(self.runtime_package())
+            }
+            _ => return,
         };
+        let package = self.runtime_package();
         let cancel = Cancel::new();
         let (progress, mut stages) = futures::channel::mpsc::unbounded();
         let install = cx.background_executor().spawn(runtime::install(
             &self.net,
             &self.layout,
-            &CPU,
+            package,
             move |stage| {
                 let _ = progress.unbounded_send(stage);
             },
@@ -68,7 +93,7 @@ impl Shell {
         self.runtime = RuntimeState::Installing {
             stage: Stage::Downloading(Progress {
                 done: downloaded,
-                total: CPU.size,
+                total: package.size,
             }),
             cancel,
         };
@@ -101,7 +126,8 @@ impl Shell {
         match result {
             Ok(dir) => {
                 self.runtime = RuntimeState::Installed(dir);
-                self.estimate_next(cx);
+                // Another runtime can place models differently.
+                self.replan(cx);
             }
             Err(InstallError::Download(DownloadError::Cancelled)) => self.check_runtime(cx),
             Err(error) => {
@@ -120,6 +146,10 @@ impl Shell {
 
     pub(crate) fn runtime_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
+        let package = match &self.runtime {
+            RuntimeState::Installed(dir) if dir.ends_with(CPU.dir_name()) => &CPU,
+            _ => self.runtime_package(),
+        };
         let mut page = div()
             .flex()
             .flex_col()
@@ -132,8 +162,13 @@ impl Shell {
             .child(secondary(
                 t,
                 SharedString::from(format!(
-                    "llama.cpp build {}, for the processor (CPU). MIT license.",
-                    CPU.build.trim_start_matches('b')
+                    "llama.cpp build {}, {}. MIT license.",
+                    package.build.trim_start_matches('b'),
+                    if package.backend == runtime::Backend::Vulkan {
+                        "for graphics cards (Vulkan) and the processor"
+                    } else {
+                        "for the processor (CPU)"
+                    }
                 )),
             ));
         if let Some(error) = &self.runtime_error {
@@ -169,11 +204,11 @@ impl Shell {
                     cx.listener(|this, _, _, cx| this.open_settings(SettingsSection::Network, cx)),
                 ))),
             RuntimeState::Missing { downloaded } => {
-                let left = CPU.size - downloaded;
+                let left = package.size.saturating_sub(*downloaded);
                 let label = if *downloaded > 0 {
                     format!("Resume download ({} left)", format::bytes(left))
                 } else {
-                    format!("Download ({})", format::bytes(CPU.size))
+                    format!("Download ({})", format::bytes(package.size))
                 };
                 status
                     .child(div().flex().child(button(
@@ -187,7 +222,7 @@ impl Shell {
                         t,
                         SharedString::from(format!(
                             "From github.com. Takes {} on disk once unpacked.",
-                            format::bytes(CPU.unpacked)
+                            format::bytes(package.unpacked)
                         )),
                     ))
             }
@@ -243,15 +278,35 @@ impl Shell {
             } => status.child(div().child("Unpacking...")),
             RuntimeState::Installed(dir) => {
                 let dir = dir.clone();
+                let mut status =
+                    status
+                        .child(div().child("\u{2713} Installed"))
+                        .child(div().flex().child(button(
+                            "runtime-show",
+                            "Show in folder",
+                            ButtonKind::Secondary,
+                            t,
+                            move |_, _, cx: &mut App| cx.open_with_system(&dir),
+                        )));
+                if self.gpu_support_missing() && !self.settings.work_offline {
+                    status = status
+                        .child(div().pt(px(8.)).child(
+                            "This computer has a graphics card. With graphics card support, \
+                             models read long messages several times faster and write \
+                             replies faster.",
+                        ))
+                        .child(div().flex().child(button(
+                            "runtime-upgrade",
+                            format!(
+                                "Install graphics card support ({})",
+                                format::bytes(VULKAN.size)
+                            ),
+                            ButtonKind::Primary,
+                            t,
+                            cx.listener(|this, _, _, cx| this.install_runtime(cx)),
+                        )));
+                }
                 status
-                    .child(div().child("\u{2713} Installed"))
-                    .child(div().flex().child(button(
-                        "runtime-show",
-                        "Show in folder",
-                        ButtonKind::Secondary,
-                        t,
-                        move |_, _, cx: &mut App| cx.open_with_system(&dir),
-                    )))
             }
         };
         page.child(status).into_any_element()

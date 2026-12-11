@@ -2,7 +2,7 @@
 
 mod fit;
 
-pub(crate) use fit::{context, fit_summary};
+pub(crate) use fit::{FALLBACK_CONTEXT, fit_summary};
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,9 @@ pub(crate) struct ModelList {
     importing: usize,
     /// A planner run is in flight; they run one at a time.
     estimating: bool,
+    /// Incremented when the settings that plans depend on change, so that a plan made for
+    /// the old ones is dropped.
+    plan_generation: u64,
     /// What the last imports or removals had to say: errors and files already listed.
     messages: Vec<SharedString>,
     /// The downloaded model whose Delete was pressed once.
@@ -253,7 +256,7 @@ impl Shell {
                     }
                     let message = match outcome {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!(
-                            "The model was taken off the list, but its file could not be                              deleted ({e}). Delete it in File Explorer: {}",
+                            "The model was taken off the list, but its file could not be deleted ({e}). Delete it in File Explorer: {}",
                             path.display()
                         )),
                         _ => None,

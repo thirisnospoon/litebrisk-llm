@@ -4,10 +4,13 @@ Accepted, 2026-12-10.
 
 ## Decision
 
-The app offers three models to download, chosen for being small, permissive and from one
-family, so the choice is speed against quality and nothing else: Qwen3 1.7B (Q8_0,
-1.8 GB), Qwen3 4B (Q4_K_M, 2.5 GB) and Qwen3 8B (Q4_K_M, 5.0 GB), Apache-2.0, from the
-`Qwen` organization on Hugging Face. They show where a chat would otherwise be empty, and
+The app offers nine models to download, from 0.6 GB to 19.8 GB, so that every computer
+from 8 GB of memory up has a few that fit and a large one to grow into. All are under
+permissive licenses: Qwen3 0.6B, 1.7B, 4B, 8B, 14B, 30B-A3B and 32B (Apache-2.0, from the
+`Qwen` organization), Phi-4 mini (MIT, quantized by `bartowski`) and gpt-oss 20B
+(Apache-2.0, from `ggml-org`). The start page shows the ones that fit this computer and
+marks one as recommended: the largest that runs well in at most 40% of the memory for
+models, so it answers quickly and leaves the computer usable. They show where a chat would otherwise be empty, and
 at the bottom of My models until downloaded. Searching Hugging Face comes later, with
 Discover.
 
@@ -22,9 +25,10 @@ so a rename) and added to the list as managed.
 
 Before download each card shows the verdict and memory bar of ADR 0004. The numbers are
 carried with the pin: `llama-fit-params` from the pinned runtime, run on the file's first
-32 MB in a sparse file of the full size, which is all the planner reads. They are for the
-processor runtime at a 4,096-token context and are labelled as estimates; once the file is
-here the planner runs on it as on any other.
+32 MB in a sparse file of the full size, which is all the planner reads. They are the
+planner's numbers at 4,096 and 8,192 tokens, from which ADR 0009 finds the longest
+context that fits, and are labelled as estimates; once the file is here the planner runs
+on it as on any other.
 
 One download runs at a time. If the runtime is missing, downloading a model installs it
 too, since a chat needs both.

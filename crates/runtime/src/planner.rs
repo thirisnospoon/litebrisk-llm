@@ -1,4 +1,5 @@
-//! Asking llama.cpp's memory planner, `llama-fit-params`, what a model needs (ADR 0004).
+//! Asking llama.cpp's memory planner, `llama-fit-params`, what a model needs (ADR 0004),
+//! and the longest context that fits the memory limit (ADR 0009).
 //!
 //! Two runs per estimate. The first lets the planner fit the model to this machine's free
 //! memory and prints the settings it chose; it fails when nothing fits, or when the file is
@@ -17,7 +18,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use domain::fit::{Device, DeviceUsage, Estimate, Placement, Usage};
+use domain::fit::{
+    Device, DeviceUsage, Estimate, MIN_CONTEXT, Memory, PROBES, Placement, Usage, longest_context,
+};
 use platform::job::Job;
 
 /// The planner answers in under a second for the models tried; this is for a stuck one.
@@ -47,17 +50,84 @@ pub enum PlanError {
     Unexpected,
 }
 
+/// What a plan is for.
+#[derive(Debug, Clone, Copy)]
+pub struct Target {
+    /// The context the user's setting asks for, capped at the model's maximum.
+    pub wanted: u32,
+    pub memory: Memory,
+    /// Keep everything on the processor (`-dev none`).
+    pub cpu_only: bool,
+}
+
+/// A plan: what the model needs at the longest context that fits, and the memory it was
+/// planned against.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub estimate: Estimate,
+    /// The target's memory, with the graphics cards' own memory as the planner found it.
+    pub memory: Memory,
+    /// The graphics cards the model would use; empty for the processor alone.
+    pub gpus: Vec<Gpu>,
+}
+
+/// The longest context up to `target.wanted` that fits the memory limit, and what the model
+/// needs with it. Runs the planner four times; blocks for seconds, so call it off the UI
+/// thread.
+///
+/// Whether a graphics card has memory of its own, which the limit then does not cover, is
+/// what the runtime says about it, not a guess from its name or size (ADR 0009).
+pub fn plan(runtime: &Path, model: &Path, target: Target) -> Result<Plan, PlanError> {
+    let first_probe = printed(runtime, model, PROBES[0], None, target.cpu_only)?;
+    let second_probe = printed(runtime, model, PROBES[1], None, target.cpu_only)?;
+    let gpus = first_probe.gpus.clone();
+    let own: u64 = gpus
+        .iter()
+        .filter(|g| !g.shared)
+        .fold(0, |sum, g| sum.saturating_add(g.free));
+    let memory = Memory {
+        discrete_gpu: (own > 0).then_some(own),
+        ..target.memory
+    };
+    let at = [
+        (PROBES[0], first_probe.total()),
+        (PROBES[1], second_probe.total()),
+    ];
+    let first = longest_context(at, memory.room(), target.wanted)
+        .unwrap_or_else(|| MIN_CONTEXT.min(target.wanted));
+    let mut estimate = self::estimate(runtime, model, first, target.cpu_only)?;
+    // The line through two points can be off by a little; one step shorter settles it.
+    if memory.counted(&estimate) > memory.limit && first > MIN_CONTEXT {
+        let shorter = (first / 10 * 9 / 1024 * 1024).max(MIN_CONTEXT);
+        estimate = self::estimate(runtime, model, shorter, target.cpu_only)?;
+    }
+    estimate.wanted = target.wanted;
+    Ok(Plan {
+        estimate,
+        memory,
+        gpus,
+    })
+}
+
 /// What the model in `model` needs at `context` tokens, using the planner in `runtime`.
 /// Blocks for up to twice the timeout; call it off the UI thread.
-pub fn estimate(runtime: &Path, model: &Path, context: u32) -> Result<Estimate, PlanError> {
+pub fn estimate(
+    runtime: &Path,
+    model: &Path,
+    context: u32,
+    cpu_only: bool,
+) -> Result<Estimate, PlanError> {
     let exe = runtime.join("llama-fit-params.exe");
     let ctx = context.to_string();
-    let base: [&OsStr; 4] = [
+    let mut base: Vec<&OsStr> = vec![
         "-m".as_ref(),
         model.as_os_str(),
         "-c".as_ref(),
         ctx.as_ref(),
     ];
+    if cpu_only {
+        base.extend::<[&OsStr; 2]>(["-dev".as_ref(), "none".as_ref()]);
+    }
 
     let fitted = run(&exe, runtime, &base, TIMEOUT, false)?;
     let placement = if fitted.success {
@@ -66,23 +136,63 @@ pub fn estimate(runtime: &Path, model: &Path, context: u32) -> Result<Estimate, 
         Placement::None
     };
     let layers = match placement {
-        Placement::Split { gpu_layers } => gpu_layers.to_string(),
-        Placement::Whole | Placement::None => "-1".to_owned(),
+        Placement::Split { gpu_layers } => Some(gpu_layers),
+        Placement::Whole | Placement::None => None,
     };
-    let mut args = base.to_vec();
-    args.extend::<[&OsStr; 4]>([
+    Ok(Estimate {
+        context,
+        wanted: context,
+        placement,
+        devices: printed(runtime, model, context, layers, cpu_only)?.devices,
+    })
+}
+
+struct Printed {
+    devices: Vec<DeviceUsage>,
+    gpus: Vec<Gpu>,
+}
+
+impl Printed {
+    fn total(&self) -> u64 {
+        self.devices
+            .iter()
+            .fold(0u64, |sum, d| sum.saturating_add(d.usage.total()))
+    }
+}
+
+/// The memory per device with `gpu_layers` on the graphics card (all of them for `None`).
+fn printed(
+    runtime: &Path,
+    model: &Path,
+    context: u32,
+    gpu_layers: Option<u32>,
+    cpu_only: bool,
+) -> Result<Printed, PlanError> {
+    let exe = runtime.join("llama-fit-params.exe");
+    let ctx = context.to_string();
+    let layers = gpu_layers.map_or_else(|| "-1".to_owned(), |n| n.to_string());
+    // `-v` first: the graphics backend starts while the arguments are read, and logs what
+    // it found only if verbose logging is already on by then.
+    let mut args: Vec<&OsStr> = vec![
+        "-v".as_ref(),
+        "-m".as_ref(),
+        model.as_os_str(),
+        "-c".as_ref(),
+        ctx.as_ref(),
         "-ngl".as_ref(),
         layers.as_ref(),
         "-fitp".as_ref(),
         "on".as_ref(),
-    ]);
-    args.push("-v".as_ref());
+    ];
+    if cpu_only {
+        args.extend::<[&OsStr; 2]>(["-dev".as_ref(), "none".as_ref()]);
+    }
     let printed = run(&exe, runtime, &args, TIMEOUT, true)?;
     if !printed.success {
         return Err(Error::Unreadable);
     }
     let mut devices = parse_devices(&printed.stdout)?;
-    let extra = extra_host_weights(&printed.table)?;
+    let extra = extra_host_weights(&printed.log.table)?;
     if extra > 0 {
         let host = devices.iter_mut().find(|d| d.device == Device::Host);
         match host {
@@ -96,10 +206,9 @@ pub fn estimate(runtime: &Path, model: &Path, context: u32) -> Result<Estimate, 
             }),
         }
     }
-    Ok(Estimate {
-        context,
-        placement,
+    Ok(Printed {
         devices,
+        gpus: printed.log.gpus,
     })
 }
 
@@ -108,8 +217,32 @@ type Error = PlanError;
 struct Ran {
     success: bool,
     stdout: Vec<u8>,
-    /// The memory table's rows from the log, when it was asked for.
+    /// What the log said, when it was asked for.
+    log: Log,
+}
+
+/// What the planner's verbose log says that its printed numbers do not.
+#[derive(Debug, Default, PartialEq)]
+struct Log {
+    /// The memory table's rows, without the log prefix: `Host | 1594 = 692 + 576 + 325 |`.
     table: Vec<String>,
+    /// Vulkan devices by index, and whether each shares system memory.
+    shared: Vec<(u32, bool)>,
+    /// The graphics cards the planner put the model on.
+    gpus: Vec<Gpu>,
+}
+
+/// A graphics card the planner used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gpu {
+    /// The runtime's name for it, such as `Vulkan0`.
+    pub device: String,
+    /// The card's own name, such as `AMD Radeon(TM) 680M`.
+    pub name: String,
+    /// It borrows system memory instead of having its own (an integrated card).
+    pub shared: bool,
+    /// Memory free on it when the planner ran.
+    pub free: u64,
 }
 
 /// Runs `exe` in a job of its own with a cleared environment, reading at most
@@ -146,26 +279,26 @@ fn run(
         .spawn(move || {
             // The log is read on a thread of its own so that neither pipe fills and stalls
             // the planner.
-            let table = stderr.map(|stderr| {
+            let log = stderr.map(|stderr| {
                 std::thread::Builder::new()
                     .name("planner-log".into())
-                    .spawn(move || table_rows(stderr.take(MAX_LOG)))
+                    .spawn(move || read_log(stderr.take(MAX_LOG)))
             });
             let mut out = Vec::new();
             let read = stdout.take(MAX_OUTPUT).read_to_end(&mut out);
             let status = child.wait();
-            let table = match table {
+            let log = match log {
                 Some(Ok(thread)) => thread.join().unwrap_or_default(),
                 Some(Err(e)) => {
                     let _ = done.send(Err(e));
                     return;
                 }
-                None => Vec::new(),
+                None => Log::default(),
             };
             let _ = done.send(read.and(status).map(|status| Ran {
                 success: status.success(),
                 stdout: out,
-                table,
+                log,
             }));
         })
         .map_err(PlanError::Start)?;
@@ -179,9 +312,9 @@ fn run(
     }
 }
 
-/// The memory table's rows in `log`, without the log prefix: `Host | 1594 = 692 + 576 + 325 |`.
-fn table_rows(log: impl Read) -> Vec<String> {
-    let mut rows = Vec::new();
+/// Reads the planner's log line by line, keeping only what [`Log`] holds.
+fn read_log(log: impl Read) -> Log {
+    let mut found = Log::default();
     let mut reader = BufReader::new(log);
     let mut line = Vec::new();
     loop {
@@ -204,14 +337,65 @@ fn table_rows(log: impl Read) -> Vec<String> {
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        if let Some((_, row)) = text.split_once(TABLE_ROW) {
-            if rows.len() == MAX_DEVICES * 2 {
-                break;
-            }
-            rows.push(row.trim().to_owned());
+        log_line(&crate::server::plain(text), &mut found);
+    }
+    found
+}
+
+fn log_line(text: &str, log: &mut Log) {
+    if let Some((_, row)) = text.split_once(TABLE_ROW) {
+        if log.table.len() < MAX_DEVICES * 2 {
+            log.table.push(row.trim().to_owned());
+        }
+    } else if let Some((_, rest)) = text.split_once("ggml_vulkan: ") {
+        // `0 = AMD Radeon(TM) 680M (AMD proprietary driver) | uma: 1 | fp16: 1 | ...`
+        let index = rest
+            .split_once(" = ")
+            .and_then(|(i, _)| i.trim().parse::<u32>().ok());
+        let uma = rest
+            .split('|')
+            .find_map(|field| field.trim().strip_prefix("uma:"))
+            .map(|v| v.trim() == "1");
+        if let (Some(index), Some(uma)) = (index, uma)
+            && log.shared.len() < MAX_DEVICES
+        {
+            log.shared.push((index, uma));
+        }
+    } else if let Some((_, rest)) = text.split_once("using device ") {
+        // `Vulkan0 (AMD Radeon(TM) 680M) (unknown id) - 17360 MiB free`
+        let Some((device, rest)) = rest.split_once(" (") else {
+            return;
+        };
+        let name = rest.split_once(") (").map_or_else(
+            || rest.split(" - ").next().unwrap_or("").trim_end_matches(')'),
+            |(name, _)| name,
+        );
+        let free = rest
+            .rsplit_once(" - ")
+            .and_then(|(_, f)| f.trim().strip_suffix("MiB free"))
+            .and_then(|f| f.trim().parse::<u64>().ok())
+            .filter(|n| *n <= MAX_MIB);
+        // A Vulkan device the log did not describe counts as sharing system memory, so the
+        // limit covers it; other backends (CUDA) only run on cards with memory of their own.
+        let shared = match device.strip_prefix("Vulkan") {
+            Some(index) => index
+                .parse::<u32>()
+                .ok()
+                .and_then(|i| log.shared.iter().find(|(j, _)| *j == i))
+                .is_none_or(|(_, uma)| *uma),
+            None => false,
+        };
+        if let Some(free) = free
+            && log.gpus.len() < MAX_DEVICES
+        {
+            log.gpus.push(Gpu {
+                device: device.trim().to_owned(),
+                name: name.trim().to_owned(),
+                shared,
+                free: free * MIB,
+            });
         }
     }
-    rows
 }
 
 /// Weights in host-side buffers other than `Host` itself, such as `CPU_REPACK`. Rows for
@@ -353,13 +537,55 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_graphics_cards_and_whether_they_share_memory() {
+        let log = "\u{1b}[34m0.00.159\u{1b}[0m \u{1b}[33mD ggml_vulkan: Found 2 Vulkan devices:\u{1b}[0m\n\
+            0.16 D ggml_vulkan: 0 = AMD Radeon(TM) 680M (AMD proprietary driver) | uma: 1 | fp16: 1 | warp size: 32\n\
+            0.16 D ggml_vulkan: 1 = NVIDIA GeForce RTX 4070 (NVIDIA) | uma: 0 | fp16: 1\n\
+            \u{1b}[33m0.21 D llama_prepare_model_devices: using device Vulkan0 (AMD Radeon(TM) 680M) (unknown id) - 17360 MiB free\u{1b}[0m\n\
+            0.21 D llama_prepare_model_devices: using device Vulkan1 (NVIDIA GeForce RTX 4070) (0000:01:00.0) - 11500 MiB free\n\
+            0.22 D llama_prepare_model_devices: using device Vulkan7 (Mystery) - lots free\n";
+        let found = read_log(log.as_bytes());
+        assert_eq!(
+            found.gpus,
+            vec![
+                Gpu {
+                    device: "Vulkan0".into(),
+                    name: "AMD Radeon(TM) 680M".into(),
+                    shared: true,
+                    free: 17_360 * MIB,
+                },
+                Gpu {
+                    device: "Vulkan1".into(),
+                    name: "NVIDIA GeForce RTX 4070".into(),
+                    shared: false,
+                    free: 11_500 * MIB,
+                },
+            ]
+        );
+        // CUDA runs only on cards with memory of their own; a Vulkan device the log did not
+        // describe counts as sharing system memory.
+        let unknown = read_log(
+            &b"D x: using device CUDA0 (RTX) (id) - 8000 MiB free\n\
+               D x: using device Vulkan3 (Arc) (id) - 4000 MiB free\n"[..],
+        );
+        assert!(!unknown.gpus[0].shared);
+        assert_eq!(unknown.gpus[0].name, "RTX");
+        assert!(unknown.gpus[1].shared);
+        assert!(
+            read_log(&b"ggml_vulkan: 0 = | uma: x\nusing device (\n"[..])
+                .gpus
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn adds_repacked_weights_to_the_host() {
         let log = "0.1 I llama: loading\n\
             0.2 I common_memory_breakdown_print: | memory breakdown [MiB] | total free |\n\
             0.2 I common_memory_breakdown_print: |   - Vulkan0 (Radeon) | 9000 = 4000 + (3000 = 2000 + 500 + 500) + 2000 |\n\
             0.2 I common_memory_breakdown_print: |   - Host               |  1594 =   692 +  576 +  325  |\n\
             0.2 I common_memory_breakdown_print: |   - CPU_REPACK         |  1683 =  1683 +    0 +    0  |\n";
-        let rows = table_rows(log.as_bytes());
+        let rows = read_log(log.as_bytes()).table;
         assert_eq!(rows.len(), 3);
         assert_eq!(extra_host_weights(&rows).unwrap(), 1683 * MIB);
         assert_eq!(extra_host_weights(&rows[..2]).unwrap(), 0);
@@ -372,7 +598,7 @@ mod tests {
         log.extend_from_slice(
             b"\n\xff\xfe\n0 I common_memory_breakdown_print: |   - A | 1 = 1 + 0 + 0 |\n",
         );
-        let rows = table_rows(&log[..]);
+        let rows = read_log(&log[..]).table;
         assert_eq!(rows, vec!["A | 1 = 1 + 0 + 0 |".to_owned()]);
     }
 
@@ -433,18 +659,23 @@ mod tests {
 
     #[test]
     fn a_missing_planner_is_an_error() {
-        let result = estimate(Path::new(r"C:\no\such\runtime"), Path::new("m.gguf"), 4096);
+        let result = estimate(
+            Path::new(r"C:\no\such\runtime"),
+            Path::new("m.gguf"),
+            4096,
+            false,
+        );
         assert!(matches!(result, Err(PlanError::Start(_))));
     }
 
-    /// `LITEBRISK_TEST_RUNTIME_DIR=<runtimes\b12977-cpu> LITEBRISK_TEST_GGUF=<model>
+    /// `LITEBRISK_TEST_RUNTIME_DIR=<runtimes\b12977-vulkan> LITEBRISK_TEST_GGUF=<model>
     /// cargo test -p runtime -- --ignored`
     #[test]
     #[ignore = "needs an installed runtime and a model file"]
     fn estimates_a_real_model() {
         let runtime = std::env::var_os("LITEBRISK_TEST_RUNTIME_DIR").expect("runtime dir");
         let model = std::env::var_os("LITEBRISK_TEST_GGUF").expect("model");
-        let e = estimate(Path::new(&runtime), Path::new(&model), 4096).unwrap();
+        let e = estimate(Path::new(&runtime), Path::new(&model), 4096, true).unwrap();
         assert_eq!(e.placement, Placement::Whole);
         // The weights are about the size of the file, repacked or not.
         let size = std::fs::metadata(&model).unwrap().len();
@@ -456,8 +687,60 @@ mod tests {
 
         let junk = std::env::temp_dir().join(format!("litebrisk-junk-{}.gguf", std::process::id()));
         std::fs::write(&junk, b"GGUFjunk").unwrap();
-        let result = estimate(Path::new(&runtime), &junk, 4096);
+        let result = estimate(Path::new(&runtime), &junk, 4096, true);
         let _ = std::fs::remove_file(&junk);
         assert!(matches!(result, Err(PlanError::Unreadable)), "{result:?}");
+    }
+
+    /// Same variables as above; on a machine whose graphics card shares system memory.
+    #[test]
+    #[ignore = "needs an installed runtime and a model file"]
+    fn plans_the_longest_context_within_the_limit() {
+        const GIB: u64 = 1 << 30;
+        let runtime = std::env::var_os("LITEBRISK_TEST_RUNTIME_DIR").expect("runtime dir");
+        let model = std::env::var_os("LITEBRISK_TEST_GGUF").expect("model");
+        for cpu_only in [false, true] {
+            let mut memory = Memory {
+                total: 28 * GIB,
+                available: 20 * GIB,
+                limit: 21 * GIB,
+                discrete_gpu: None,
+            };
+            let target = Target {
+                wanted: 32_768,
+                memory,
+                cpu_only,
+            };
+            let roomy = plan(Path::new(&runtime), Path::new(&model), target)
+                .unwrap()
+                .estimate;
+            assert_eq!(roomy.context, 32_768, "{roomy:?}");
+            assert_eq!(roomy.wanted, 32_768);
+
+            memory.limit = 2 * GIB;
+            let planned = plan(
+                Path::new(&runtime),
+                Path::new(&model),
+                Target { memory, ..target },
+            )
+            .unwrap();
+            // This machine's card shares system memory, and the planner says so.
+            assert!(planned.gpus.iter().all(|g| g.shared), "{planned:?}");
+            assert_eq!(planned.gpus.is_empty(), cpu_only, "{planned:?}");
+            assert_eq!(planned.memory.discrete_gpu, None);
+            let tight = planned.estimate;
+            assert!(
+                tight.context < 32_768 && tight.context >= MIN_CONTEXT,
+                "{tight:?}"
+            );
+            assert!(memory.counted(&tight) <= memory.limit, "{tight:?}");
+            // A little more context would not have fitted: within two steps of the limit.
+            let per_1k =
+                (roomy.total() - tight.total()) / u64::from((32_768 - tight.context) / 1024);
+            assert!(
+                memory.limit - memory.counted(&tight) <= 2 * per_1k,
+                "{tight:?}"
+            );
+        }
     }
 }

@@ -27,6 +27,8 @@ pub struct Launch {
     pub model: PathBuf,
     pub model_size: u64,
     pub context: u32,
+    /// Keep everything on the processor (`-dev none`).
+    pub cpu_only: bool,
     /// Where the key file is written for the moment the server needs it.
     pub key_dir: PathBuf,
 }
@@ -38,6 +40,7 @@ pub struct Server {
     pid: u32,
     port: u16,
     key: String,
+    on_processor: bool,
 }
 
 /// How a server stopped when nobody asked it to.
@@ -75,6 +78,12 @@ impl Server {
         self.port
     }
 
+    /// Whether the model runs on the processor only: because it was asked to, or because
+    /// the graphics card could not load it.
+    pub fn on_processor(&self) -> bool {
+        self.on_processor
+    }
+
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
@@ -97,9 +106,21 @@ pub fn start(
     async move {
         // A port taken between picking it and the server binding it makes the server exit at
         // once; one more try with another port covers that.
-        match start_once(&net, &launch, &cancel).await {
+        let first = match start_once(&net, &launch, &cancel).await {
             Err(StartError::Exited(exited)) if exited.log.iter().any(|l| l.contains("bind")) => {
                 start_once(&net, &launch, &cancel).await
+            }
+            other => other,
+        };
+        // A graphics driver that lists a device and then fails to load the model onto it:
+        // the processor can still run it (ADR 0009).
+        match first {
+            Err(StartError::Exited(_)) if !launch.cpu_only => {
+                let on_processor = Launch {
+                    cpu_only: true,
+                    ..launch.clone()
+                };
+                start_once(&net, &on_processor, &cancel).await
             }
             other => other,
         }
@@ -211,6 +232,7 @@ async fn spawn_and_wait(
             pid,
             port,
             key,
+            on_processor: launch.cpu_only,
         },
         exit_rx,
     ))
@@ -232,6 +254,10 @@ fn arguments(launch: &Launch, port: u16, key_file: &Path) -> Vec<OsString> {
     add("1");
     add("-c");
     add(&launch.context.to_string());
+    if launch.cpu_only {
+        add("-dev");
+        add("none");
+    }
     args.push("--api-key-file".into());
     args.push(key_file.into());
     args.push("-m".into());
@@ -246,7 +272,7 @@ fn load_limit(model_size: u64) -> Duration {
 }
 
 /// `line` without terminal color codes (`ESC [ ... m`), which llama-server adds to its log.
-fn plain(line: &str) -> String {
+pub(crate) fn plain(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
@@ -278,8 +304,27 @@ mod tests {
             model: r"C:\models\m.gguf".into(),
             model_size: 1 << 30,
             context: 4096,
+            cpu_only: false,
             key_dir: r"C:\data".into(),
         }
+    }
+
+    #[test]
+    fn processor_only_hides_the_graphics_card() {
+        let flags = |launch: &Launch| -> Vec<String> {
+            arguments(launch, 5000, Path::new(r"C:\data\server.key"))
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!flags(&launch()).iter().any(|a| a == "-dev"));
+        let cpu = Launch {
+            cpu_only: true,
+            ..launch()
+        };
+        let args = flags(&cpu);
+        let at = args.iter().position(|a| a == "-dev").unwrap();
+        assert_eq!(args[at + 1], "none");
     }
 
     #[test]

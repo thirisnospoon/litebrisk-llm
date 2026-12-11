@@ -33,8 +33,8 @@ the rest (692 of 2,375 MiB for Qwen3 4B Q4_K_M). The second run is therefore ver
 the extra host rows of the log's memory table are added to the host's weights. The printed
 numbers are read up to 64 KB; the log is read up to 16 MB, line by line, keeping only the
 table's rows, so a model with many layers cannot make the app hold its whole log.
-Estimates are made for a 4,096-token context, the conservative start a chat gets, or the
-model's own maximum if that is smaller.
+The context the estimate is made for, and the memory it is measured against, are set by
+ADR 0009: the longest context that fits the memory for models.
 
 Measured for Qwen3-0.6B Q8_0 (639 MB) on the Radeon 680M: the header is 5.95 MB, the
 sparse file takes 5.7 MB on disk, the planner answers in 0.4 s, and its numbers are the

@@ -10,17 +10,9 @@ use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
 use crate::theme::Theme;
-use store::Model;
 
-/// The context length estimates are made for: the conservative start a chat gets.
-const DEFAULT_CONTEXT: u32 = 4096;
-
-/// The context a chat on `model` runs with, which is also the one its fit is estimated for.
-pub(crate) fn context(model: &Model) -> u32 {
-    model.new.context_length.map_or(DEFAULT_CONTEXT, |n| {
-        u32::try_from(n).map_or(DEFAULT_CONTEXT, |n| n.min(DEFAULT_CONTEXT))
-    })
-}
+/// The context a chat starts with when the planner could not say what fits.
+pub(crate) const FALLBACK_CONTEXT: u32 = 4096;
 
 impl Fit {
     /// How likely the model is to run, for picking a default: higher is better.
@@ -52,8 +44,27 @@ pub(super) enum Fit {
 }
 
 impl Shell {
+    /// Forgets every estimate, after a change to the settings or the runtime that plans
+    /// differently, and starts estimating again.
+    pub(crate) fn replan(&mut self, cx: &mut Context<Self>) {
+        self.models.plan_generation += 1;
+        for row in &mut self.models.rows {
+            row.fit = Fit::Pending;
+        }
+        self.estimate_next(cx);
+    }
+
+    /// The context a chat on model `id` runs with: the one planned for it, if known.
+    pub(crate) fn planned_context(&self, id: i64) -> Option<u32> {
+        let row = self.models.rows.iter().find(|r| r.model.id == id)?;
+        match &row.fit {
+            Fit::Known { estimate, .. } => Some(estimate.context),
+            _ => None,
+        }
+    }
+
     /// Estimates the next model that has no estimate, one at a time, while My models is
-    /// open. Each planner run takes about half a second of one core.
+    /// open. Each plan takes four planner runs, about two seconds of one core.
     pub(crate) fn estimate_next(&mut self, cx: &mut Context<Self>) {
         if self.models.estimating || !self.showing_models() {
             return;
@@ -61,48 +72,53 @@ impl Shell {
         let RuntimeState::Installed(runtime) = &self.runtime else {
             return;
         };
-        let Some(row) = self
+        let runtime = runtime.clone();
+        let Some(memory) = self.model_memory() else {
+            return;
+        };
+        let Some(ix) = self
             .models
             .rows
-            .iter_mut()
-            .find(|r| matches!(r.fit, Fit::Pending) && r.file == FileState::Present)
+            .iter()
+            .position(|r| matches!(r.fit, Fit::Pending) && r.file == FileState::Present)
         else {
             return;
         };
+        let target = self.plan_target(&self.models.rows[ix].model, memory);
+        let row = &mut self.models.rows[ix];
         row.fit = Fit::Checking;
         let id = row.model.id;
         let path = PathBuf::from(&row.model.new.path);
-        let context = context(&row.model);
-        let runtime = runtime.clone();
+        let generation = self.models.plan_generation;
         self.models.estimating = true;
-        let work = cx.background_executor().spawn(async move {
-            let memory = platform::memory::system();
-            (memory, runtime::estimate(&runtime, &path, context))
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { runtime::plan(&runtime, &path, target) });
         cx.spawn(async move |this, cx| {
-            let (memory, estimate) = work.await;
+            let planned = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.models.estimating = false;
+                // Settings changed meanwhile: this plan answers an old question.
+                if this.models.plan_generation != generation {
+                    this.estimate_next(cx);
+                    return;
+                }
+                if let Ok(plan) = &planned
+                    && !plan.gpus.is_empty()
+                {
+                    this.gpus.clone_from(&plan.gpus);
+                }
                 // The row may have been removed meanwhile.
                 if let Some(row) = this.models.rows.iter_mut().find(|r| r.model.id == id) {
-                    row.fit = match (memory, estimate) {
-                        (Ok(m), Ok(estimate)) => {
-                            let memory = Memory {
-                                total: m.total,
-                                available: m.available,
-                            };
-                            Fit::Known {
-                                assessment: assess(&estimate, memory),
-                                estimate,
-                                memory,
-                            }
-                        }
-                        (_, Err(error)) => {
+                    row.fit = match planned {
+                        Ok(plan) => Fit::Known {
+                            assessment: assess(&plan.estimate, plan.memory),
+                            estimate: plan.estimate,
+                            memory: plan.memory,
+                        },
+                        Err(error) => {
                             Fit::Failed(format!("{}.", format::sentence(&error.to_string())).into())
                         }
-                        (Err(error), _) => Fit::Failed(
-                            format!("This computer's memory could not be read: {error}.").into(),
-                        ),
                     };
                 }
                 cx.notify();
@@ -179,19 +195,19 @@ pub(crate) fn verdict(v: Verdict, t: &Theme) -> (&'static str, Hsla) {
 }
 
 fn verdict_line(label: &'static str, color: Hsla, reason: SharedString, t: &Theme) -> Div {
+    // The reason wraps: it is the one line that says why, and its end is often the advice.
     div()
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(8.))
         .child(div().flex_none().text_color(color).child(label))
         .child(
             div()
+                .flex_1()
                 .min_w_0()
+                .pt(px(2.))
                 .text_size(px(12.))
                 .text_color(t.text_muted)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
                 .child(reason),
         )
 }
@@ -200,10 +216,10 @@ fn reason(a: &Assessment, e: &Estimate) -> SharedString {
     let b = format::bytes;
     let ctx = format::tokens(e.context);
     match a.reason {
-        Reason::Fits { needed, total } => format!(
-            "Estimated: needs about {} of {} memory with a {ctx}-token context.",
+        Reason::Fits { needed, limit } => format!(
+            "Estimated: needs about {} of the {} for models, with a {ctx}-token context.",
             b(needed),
-            b(total)
+            b(limit)
         ),
         Reason::OnGpu { needed } => format!(
             "Estimated: runs on the graphics card and needs about {} of its memory with a \
@@ -219,6 +235,18 @@ fn reason(a: &Assessment, e: &Estimate) -> SharedString {
         Reason::Split => "Estimated: only part fits on the graphics card; the rest runs on the \
                           processor, which is slower."
             .to_owned(),
+        Reason::ShortContext { context } => format!(
+            "Estimated: fits with a {}-token context instead of {}, so it keeps less of the \
+             chat in mind.",
+            format::tokens(context),
+            format::tokens(e.wanted)
+        ),
+        Reason::OverLimit { needed, limit } => format!(
+            "Estimated: needs about {}, more than the {} for models. Raise it in Settings > \
+             Models.",
+            b(needed),
+            b(limit)
+        ),
         Reason::TooLarge { needed, total } => format!(
             "Estimated: needs about {} with a {ctx}-token context; this computer has {} of \
              memory.",
@@ -232,9 +260,30 @@ fn reason(a: &Assessment, e: &Estimate) -> SharedString {
     .into()
 }
 
-/// One line per memory pool. System memory gets a bar against what the computer has; the
-/// pools are never added together.
+/// One line per memory pool, with a bar against the memory for models. A graphics card
+/// that shares system memory is part of that pool, so it is one line; a card with memory of
+/// its own is a pool apart, never added to it.
 fn usage_lines(e: &Estimate, memory: Memory, t: &Theme) -> Vec<Div> {
+    if memory.discrete_gpu.is_none() {
+        let all = e.devices.iter().fold(Usage::default(), |sum, d| Usage {
+            weights: sum.weights.saturating_add(d.usage.weights),
+            context: sum.context.saturating_add(d.usage.context),
+            compute: sum.compute.saturating_add(d.usage.compute),
+        });
+        let label = if e.uses_gpu() {
+            "Memory, shared with the graphics card"
+        } else {
+            "Memory"
+        };
+        return vec![
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(bar(all, memory.limit, t))
+                .child(small(t.text_muted, format!("{label}: {}", parts(all)))),
+        ];
+    }
     e.devices
         .iter()
         .filter(|d| d.usage.total() > 0)
@@ -243,7 +292,7 @@ fn usage_lines(e: &Estimate, memory: Memory, t: &Theme) -> Vec<Div> {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(bar(d.usage, memory.total, t))
+                .child(bar(d.usage, memory.limit, t))
                 .child(small(t.text_muted, format!("Memory: {}", parts(d.usage)))),
             Device::Gpu(name) => small(
                 t.text_muted,
@@ -254,12 +303,16 @@ fn usage_lines(e: &Estimate, memory: Memory, t: &Theme) -> Vec<Div> {
 }
 
 fn parts(u: Usage) -> String {
-    format!(
-        "weights {}, context {}, overhead {}",
-        format::bytes(u.weights),
-        format::bytes(u.context),
-        format::bytes(u.compute)
-    )
+    [
+        ("weights", u.weights),
+        ("context", u.context),
+        ("overhead", u.compute),
+    ]
+    .into_iter()
+    .filter(|(_, bytes)| *bytes > 0)
+    .map(|(what, bytes)| format!("{what} {}", format::bytes(bytes)))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// Weights, context and overhead as three shades of the accent over the pool's size. The

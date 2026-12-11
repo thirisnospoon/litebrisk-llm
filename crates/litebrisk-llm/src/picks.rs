@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use domain::fit::{Memory, assess};
+use domain::fit::{Memory, Verdict};
 use futures::StreamExt;
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
@@ -15,6 +15,7 @@ use store::{Added, Ownership};
 
 use crate::format;
 use crate::icons::icon;
+use crate::model_settings::context_choice;
 use crate::models_page::fit_summary;
 use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
@@ -184,22 +185,42 @@ impl Shell {
         }
     }
 
-    /// Three cards, one per model, with what each needs and a button to get it.
+    /// The pick to suggest first: the largest that runs well and leaves most of the memory
+    /// for models free, so it answers quickly and the computer stays usable.
+    fn recommended(&self, memory: Option<Memory>) -> Option<usize> {
+        let memory = memory?;
+        let choice = context_choice(&self.settings);
+        PICKS
+            .iter()
+            .enumerate()
+            .filter(|(_, pick)| {
+                pick.size <= memory.limit / 5 * 2
+                    && pick.assess(memory, choice).1.verdict == Verdict::RunsWell
+            })
+            .max_by_key(|(_, pick)| pick.size)
+            .map(|(ix, _)| ix)
+    }
+
+    /// One card per model that fits, with what each needs and a button to get it.
     pub(crate) fn picks_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let memory = platform::memory::system().ok().map(|m| Memory {
-            total: m.total,
-            available: m.available,
-        });
+        let memory = self.model_memory();
         let machine: SharedString = match memory {
             Some(m) => format!(
-                "This computer has {} of memory, {} free now.",
+                "Models may use {} of this computer's {} of memory; {} is free now. Change it in Settings > Models.",
+                format::bytes(m.limit),
                 format::bytes(m.total),
                 format::bytes(m.available)
             )
             .into(),
             None => "This computer's memory could not be read.".into(),
         };
+        let choice = context_choice(&self.settings);
+        let fits = |pick: &Pick| {
+            memory.is_none_or(|m| pick.assess(m, choice).1.verdict != Verdict::WillNotFit)
+        };
+        let too_large = PICKS.iter().filter(|pick| !fits(pick)).count();
+        let recommended = self.recommended(memory);
         div()
             .w_full()
             .max_w(px(680.))
@@ -224,14 +245,30 @@ impl Shell {
                     .text_size(px(12.))
                     .text_color(t.text_muted)
                     .child(icon("lightbulb", 14., t.text_muted))
-                    .child(machine),
+                    .child(div().flex_1().min_w_0().child(machine)),
             )
             .children(
                 PICKS
                     .iter()
                     .enumerate()
-                    .map(|(ix, pick)| self.pick_card(ix, pick, memory, &t, cx)),
+                    .filter(|(_, pick)| fits(pick))
+                    .map(|(ix, pick)| self.pick_card(ix, pick, memory, recommended, &t, cx)),
             )
+            .when(too_large > 0, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .child(if too_large == 1 {
+                            "One larger model needs more memory than this computer can give it."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "{too_large} larger models need more memory than this computer can give them."
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .pt(px(4.))
@@ -258,15 +295,13 @@ impl Shell {
     /// The picks not downloaded yet, for the bottom of My models.
     pub(crate) fn more_models(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme;
-        let memory = platform::memory::system().ok().map(|m| Memory {
-            total: m.total,
-            available: m.available,
-        });
+        let memory = self.model_memory();
+        let recommended = self.recommended(memory);
         let cards: Vec<AnyElement> = PICKS
             .iter()
             .enumerate()
             .filter(|(_, pick)| self.pick_listed(pick).is_none())
-            .map(|(ix, pick)| self.pick_card(ix, pick, memory, &t, cx))
+            .map(|(ix, pick)| self.pick_card(ix, pick, memory, recommended, &t, cx))
             .collect();
         if cards.is_empty() {
             return None;
@@ -292,11 +327,15 @@ impl Shell {
         ix: usize,
         pick: &'static Pick,
         memory: Option<Memory>,
+        recommended: Option<usize>,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let estimate = pick.estimate();
-        let fit = memory.map(|m| fit_summary(&estimate, m, &assess(&estimate, m), t));
+        let choice = context_choice(&self.settings);
+        let fit = memory.map(|m| {
+            let (estimate, assessment) = pick.assess(m, choice);
+            fit_summary(&estimate, m, &assessment, t)
+        });
         let active = self.fetch.active.as_ref().filter(|a| a.pick == ix);
         let busy_elsewhere = self.fetch.active.is_some() && active.is_none();
         let listed = self.pick_listed(pick);
@@ -366,7 +405,7 @@ impl Shell {
             button(
                 ("pick-download", ix),
                 label,
-                if ix == 1 {
+                if recommended == Some(ix) {
                     ButtonKind::Primary
                 } else {
                     ButtonKind::Secondary
@@ -415,6 +454,14 @@ impl Shell {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(div().font_weight(FontWeight::SEMIBOLD).child(pick.name))
+                                    .when(recommended == Some(ix), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(t.ok)
+                                                .child("Recommended for this computer"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(12.))

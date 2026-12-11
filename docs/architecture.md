@@ -15,7 +15,7 @@ down, and the app's memory can be measured apart from the model's.
 | `gguf` | Reading GGUF headers with a limit on every count and length. No I/O of its own. | `thiserror` |
 | `markdown` | Replies as Markdown: parsed into blocks and styled runs for drawing, the unfinished tail of a streaming reply parsed again as it grows. Nothing in a reply acts: links are not followed, images are not fetched. | `pulldown-cmark` |
 | `net` | The one HTTP client (ADR 0007): allowed hosts, Work offline, pinned downloads that resume and can be cancelled. Requests to the runtime's server on loopback. Its thread starts with the first request. | `reqwest`, `rustls` |
-| `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner (ADR 0004). Starting `llama-server`, streaming chat replies from it and cancelling them (ADR 0002). | `domain`, `net`, `platform`, `zip` |
+| `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner and planning the longest context within the memory limit (ADR 0004, 0009). Starting `llama-server`, streaming chat replies from it and cancelling them (ADR 0002). | `domain`, `net`, `platform`, `zip` |
 | `store` | The data folder (ADR 0005): where it is, the lock that keeps one copy of the app on it, `settings.json`, and `app.sqlite3` on its own thread (ADR 0006): models, chats and messages. Importing a model file in place. | `gguf`, `rusqlite` |
 | `xtask` | Project tasks: budget, layering, notices. Not shipped. | `platform` |
 
@@ -46,3 +46,5 @@ The reasoning behind the design is in [adr](adr):
 - [0006](adr/0006-database.md) One SQLite database, one thread
 - [0007](adr/0007-network.md) Network access and offline mode
 - [0008](adr/0008-model-downloads.md) Model downloads
+- [0009](adr/0009-backends-and-memory-limit.md) Graphics cards, a memory limit and the
+  longest context that fits

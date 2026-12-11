@@ -31,9 +31,9 @@ about 23 MB of memory. The model will use gigabytes. The window around it does n
 
 > [!WARNING]
 > **Litebrisk LLM is in early development and there is no release yet.** You can build it
-> from source, download one of three models (or import your own GGUF file), see whether it
-> fits and chat with it. Inference runs on the processor only for now; GPU support through
-> Vulkan is next. Settings and the data format may change between versions.
+> from source, download one of nine models (or import your own GGUF file), see whether it
+> fits and chat with it on the graphics card or the processor. Settings and the data
+> format may change between versions.
 > Bug reports are welcome: [open an issue](https://github.com/thirisnospoon/litebrisk-llm/issues).
 
 ![Litebrisk LLM with a chat open: a reply with a heading, a Python code block and a list](docs/images/litebrisk-llm.png)
@@ -48,6 +48,10 @@ Most people do not, and should not have to.
   Runs with reduced settings, Will not fit or Unknown, with one line of reason and the
   memory it needs for weights, context and overhead, shown separately. The estimate comes
   from llama.cpp's own planner, not from a formula we made up.
+- **One number to set.** You say how much memory models may use, or keep the default,
+  which leaves a quarter of it, and at least 4 GB, to everything else. The app gives each
+  model the longest context that fits in that, up to 32K tokens, and runs it on the
+  graphics card where it can. No layer counts, no batch sizes, no KV cache arithmetic.
 - **Small and quiet.** No Electron, no browser engine, no background service. The runtime
   starts with your first message and stops after 30 minutes without one. While nothing
   happens, the app uses no CPU at all; we measured.
@@ -60,13 +64,21 @@ Most people do not, and should not have to.
 
 ## What it does today
 
-- Offers three models to start with: Qwen3 1.7B (1.8 GB), Qwen3 4B (2.5 GB) and Qwen3 8B
-  (5.0 GB), each pinned to a commit and checked against its SHA-256 after download.
-  Downloads show progress, can be cancelled and resume where they stopped.
+- Offers nine models, from Qwen3 0.6B (0.6 GB) to Qwen3 32B (19.8 GB), with Phi-4 mini and
+  gpt-oss 20B between, and recommends one for this computer. Each is pinned to a commit and
+  checked against its SHA-256 after download. Downloads show progress, can be cancelled
+  and resume where they stopped.
 - Imports any GGUF file you already have. Partial or damaged files are refused with the
   reason; a file that disappeared or changed size is marked as such.
-- Downloads llama.cpp (24.4 MB from its GitHub releases), checks it against the hash the
-  app carries and unpacks only the files it needs.
+- Downloads llama.cpp from its GitHub releases (36.8 MB with Vulkan for graphics cards,
+  24.4 MB for the processor alone), checks it against the hash the app carries and unpacks
+  only the files it needs.
+- Runs models on AMD, Intel and NVIDIA graphics cards through Vulkan, on integrated ones
+  too. On a Radeon 680M that reads long messages about 7 times and writes replies about
+  1.7 times as fast as the processor. If the card cannot load a model, the model runs on
+  the processor and the app says so.
+- Settings > Models: graphics card or processor only, the memory models may use, and the
+  context length. Every verdict is measured against that memory.
 - Chats: replies stream as they are written, rendered as Markdown with headings, lists,
   tables and code blocks with a Copy button. Stop or Esc ends a reply and keeps the text
   so far. A model's thinking folds away. Chats are saved as you go.
@@ -77,8 +89,8 @@ Most people do not, and should not have to.
 
 ### What it does not do (yet)
 
-- No GPU inference. Vulkan (AMD, Intel, NVIDIA) comes next; CUDA will ship as experimental.
-- No model search beyond the three built-in picks. Browsing Hugging Face is planned.
+- No CUDA. Vulkan covers NVIDIA cards too; CUDA will ship as experimental.
+- No model search beyond the nine built-in picks. Browsing Hugging Face is planned.
 - No local API for other programs. Planned, and off by default when it arrives.
 - No installer and no release builds. Windows 10 is untested.
 

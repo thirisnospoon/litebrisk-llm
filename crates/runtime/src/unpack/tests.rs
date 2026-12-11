@@ -166,19 +166,22 @@ fn leftovers_of_a_crashed_install_are_cleared() {
     assert_eq!(runtimes_entries(&dir), ["b0-cpu", "b1-cpu"]);
 }
 
-/// Unpacks the real CPU archive:
-/// `LITEBRISK_TEST_RUNTIME_ZIP=<path> cargo test -p runtime -- --ignored`.
+/// Unpacks the real archives:
+/// `LITEBRISK_TEST_ARCHIVE_DIR=<folder with both zips> cargo test -p runtime -- --ignored`.
 #[test]
-#[ignore = "needs the llama.cpp archive"]
-fn unpacks_the_real_cpu_archive() {
-    let archive =
-        std::env::var_os("LITEBRISK_TEST_RUNTIME_ZIP").expect("LITEBRISK_TEST_RUNTIME_ZIP");
-    let dir = Dir::new("real");
-    let target = unpack(Path::new(&archive), &crate::CPU, &dir.0).unwrap();
-    let total: u64 = crate::CPU
-        .files
-        .iter()
-        .map(|f| fs::metadata(target.join(f)).unwrap().len())
-        .sum();
-    assert_eq!(total, crate::CPU.unpacked);
+#[ignore = "needs the llama.cpp archives"]
+fn unpacks_the_real_archives() {
+    let folder =
+        std::env::var_os("LITEBRISK_TEST_ARCHIVE_DIR").expect("LITEBRISK_TEST_ARCHIVE_DIR");
+    for package in [&crate::CPU, &crate::VULKAN] {
+        let dir = Dir::new(&format!("real-{}", package.backend));
+        let archive = Path::new(&folder).join(package.archive_name());
+        let target = unpack(&archive, package, &dir.0).unwrap();
+        let total: u64 = package
+            .files
+            .iter()
+            .map(|f| fs::metadata(target.join(f)).unwrap().len())
+            .sum();
+        assert_eq!(total, package.unpacked, "{}", package.backend);
+    }
 }

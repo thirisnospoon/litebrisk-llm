@@ -14,7 +14,9 @@ pub use db::{Added, Db, DbError};
 pub use folder::{DataFolder, Environment, FolderError, Source};
 pub use lock::{FolderLock, LockError};
 pub use models::{ImportError, Model, NewModel, Ownership, inspect};
-pub use settings::{Appearance, Loaded, Settings, SettingsError, SettingsProblem, SettingsWriter};
+pub use settings::{
+    Appearance, Loaded, RunOn, Settings, SettingsError, SettingsProblem, SettingsWriter,
+};
 
 #[cfg(test)]
 pub(crate) mod test_dir {

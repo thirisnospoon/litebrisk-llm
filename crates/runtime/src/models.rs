@@ -4,7 +4,10 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 
-use domain::fit::{Device, DeviceUsage, Estimate, Placement, Usage};
+use domain::fit::{
+    Assessment, ContextChoice, Device, DeviceUsage, Estimate, MIN_CONTEXT, Memory, PROBES,
+    Placement, Usage, assess, longest_context,
+};
 use net::{Cancel, Download, DownloadError, Net, Progress};
 
 use crate::Layout;
@@ -24,21 +27,36 @@ pub struct Pick {
     pub file: &'static str,
     pub size: u64,
     pub sha256: [u8; 32],
-    /// What llama.cpp's planner says the file needs on the processor runtime at
-    /// [`PICK_CONTEXT`] tokens, in MiB: weights, context, compute. Measured with
-    /// `llama-fit-params` from the pinned runtime on the file's header in a sparse file of
-    /// its full size, which is all the planner reads.
-    usage_mib: [u64; 3],
+    /// The context the model was trained for, from its header.
+    pub context_max: u32,
+    /// What llama.cpp's planner says the file needs at the two [`PROBES`] context lengths,
+    /// in MiB: weights, context, compute. Measured on the processor (everything in one
+    /// place, repacked weights included) with `llama-fit-params` from the pinned runtime,
+    /// on the file's header in a sparse file of its full size, which is all the planner
+    /// reads.
+    usage_mib: [[u64; 3]; 2],
 }
 
-/// The context the picks' estimates are for: the one a chat starts with.
-pub const PICK_CONTEXT: u32 = 4096;
-
-/// Three sizes of one family, so the choice is about speed against quality and nothing else.
-pub static PICKS: [Pick; 3] = [
+/// From small and quick to large and slow. Each is the quantization its publisher
+/// recommends for general use; Q8_0 where the model is small enough that the difference in
+/// size does not matter.
+pub static PICKS: [Pick; 9] = [
+    Pick {
+        name: "Qwen3 0.6B",
+        about: "Smallest and quickest. Simple questions and short replies.",
+        license: "Apache-2.0",
+        author: "Qwen",
+        repo: "Qwen3-0.6B-GGUF",
+        revision: "23749fefcc72300e3a2ad315e1317431b06b590a",
+        file: "Qwen3-0.6B-Q8_0.gguf",
+        size: 639_446_688,
+        sha256: hex("9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"),
+        context_max: 40_960,
+        usage_mib: [[604, 448, 312], [604, 896, 316]],
+    },
     Pick {
         name: "Qwen3 1.7B",
-        about: "Fastest. Good for short questions and quick drafts.",
+        about: "Fast. Short questions and quick drafts.",
         license: "Apache-2.0",
         author: "Qwen",
         repo: "Qwen3-1.7B-GGUF",
@@ -46,7 +64,8 @@ pub static PICKS: [Pick; 3] = [
         file: "Qwen3-1.7B-Q8_0.gguf",
         size: 1_834_426_016,
         sha256: hex("061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a"),
-        usage_mib: [1743, 448, 324],
+        context_max: 40_960,
+        usage_mib: [[1743, 448, 324], [1743, 896, 328]],
     },
     Pick {
         name: "Qwen3 4B",
@@ -58,11 +77,25 @@ pub static PICKS: [Pick; 3] = [
         file: "Qwen3-4B-Q4_K_M.gguf",
         size: 2_497_280_256,
         sha256: hex("7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5"),
-        usage_mib: [692 + 1683, 576, 325],
+        context_max: 40_960,
+        usage_mib: [[2375, 576, 325], [2375, 1152, 329]],
+    },
+    Pick {
+        name: "Phi-4 mini",
+        about: "Compact model from Microsoft. Reasoning, math and long documents.",
+        license: "MIT",
+        author: "bartowski",
+        repo: "microsoft_Phi-4-mini-instruct-GGUF",
+        revision: "7ff82c2aaa4dde30121698a973765f39be5288c0",
+        file: "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+        size: 2_491_874_688,
+        sha256: hex("01999f17c39cc3074afae5e9c539bc82d45f2dd7faa3917c66cbef76fce8c0c2"),
+        context_max: 131_072,
+        usage_mib: [[2368, 512, 424], [2368, 1024, 428]],
     },
     Pick {
         name: "Qwen3 8B",
-        about: "Best answers of the three, and the slowest.",
+        about: "Better answers than the small ones, and slower.",
         license: "Apache-2.0",
         author: "Qwen",
         repo: "Qwen3-8B-GGUF",
@@ -70,7 +103,60 @@ pub static PICKS: [Pick; 3] = [
         file: "Qwen3-8B-Q4_K_M.gguf",
         size: 5_027_783_488,
         sha256: hex("d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"),
-        usage_mib: [1589 + 3199, 576, 340],
+        context_max: 40_960,
+        usage_mib: [[4788, 576, 340], [4788, 1152, 352]],
+    },
+    Pick {
+        name: "Qwen3 14B",
+        about: "Strong all-rounder. Slow without a graphics card.",
+        license: "Apache-2.0",
+        author: "Qwen",
+        repo: "Qwen3-14B-GGUF",
+        revision: "530227a7d994db8eca5ab5ced2fb692b614357fd",
+        file: "Qwen3-14B-Q4_K_M.gguf",
+        size: 9_001_752_960,
+        sha256: hex("500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0"),
+        context_max: 40_960,
+        usage_mib: [[8579, 640, 350], [8579, 1280, 354]],
+    },
+    Pick {
+        name: "gpt-oss 20B",
+        about: "OpenAI's open model. Large, but only a small part of it works per word, so it is fast.",
+        license: "Apache-2.0",
+        author: "ggml-org",
+        repo: "gpt-oss-20b-GGUF",
+        revision: "41e8a94d15d62070b36cf4553a0250717ecf46b8",
+        file: "gpt-oss-20b-MXFP4.gguf",
+        size: 12_109_566_624,
+        sha256: hex("27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"),
+        context_max: 131_072,
+        usage_mib: [[11536, 114, 425], [11536, 210, 429]],
+    },
+    Pick {
+        name: "Qwen3 30B-A3B",
+        about: "The knowledge of a 30B model at nearly the speed of a 3B one. Needs the memory of the 30B.",
+        license: "Apache-2.0",
+        author: "Qwen",
+        repo: "Qwen3-30B-A3B-GGUF",
+        revision: "e4d4bafdfb96a411a163846265362aceb0b9c63a",
+        file: "Qwen3-30B-A3B-Q4_K_M.gguf",
+        size: 18_556_685_824,
+        sha256: hex("0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5"),
+        context_max: 40_960,
+        usage_mib: [[17690, 384, 320], [17690, 768, 324]],
+    },
+    Pick {
+        name: "Qwen3 32B",
+        about: "Largest. The best answers here, and the slowest.",
+        license: "Apache-2.0",
+        author: "Qwen",
+        repo: "Qwen3-32B-GGUF",
+        revision: "938a7432affaec9157f883a87164e2646ae17555",
+        file: "Qwen3-32B-Q4_K_M.gguf",
+        size: 19_762_149_024,
+        sha256: hex("efd971561896866f0e910cce52761ca77b1b138090c7f15fe284676d57d1f689"),
+        context_max: 40_960,
+        usage_mib: [[18840, 1024, 350], [18840, 2048, 354]],
     },
 ];
 
@@ -84,21 +170,49 @@ impl Pick {
         )
     }
 
-    /// The planner's estimate for this file, made before it is downloaded.
-    pub fn estimate(&self) -> Estimate {
-        let [weights, context, compute] = self.usage_mib.map(|m| m * MIB);
-        Estimate {
-            context: PICK_CONTEXT,
+    /// The planner's numbers for this file before it is downloaded, at the longest context
+    /// up to what `choice` asks for that fits `memory`, and the verdict for them. Where the
+    /// model would sit is not known before it is loaded, so a graphics card with memory of
+    /// its own simply adds room.
+    pub fn assess(&self, memory: Memory, choice: ContextChoice) -> (Estimate, Assessment) {
+        let unplaced = Memory {
+            limit: memory.room(),
+            discrete_gpu: None,
+            ..memory
+        };
+        let wanted = choice.wanted(Some(self.context_max));
+        let at = |i: usize| -> Usage {
+            let [weights, context, compute] = self.usage_mib[i].map(|m| m * MIB);
+            Usage {
+                weights,
+                context,
+                compute,
+            }
+        };
+        let (u0, u1) = (at(0), at(1));
+        let points = [(PROBES[0], u0.total()), (PROBES[1], u1.total())];
+        let context = longest_context(points, unplaced.limit, wanted)
+            .unwrap_or_else(|| MIN_CONTEXT.min(wanted));
+        let line = |a: u64, b: u64| -> u64 {
+            let per_token = b.saturating_sub(a) as f64 / f64::from(PROBES[1] - PROBES[0]);
+            let at = a as f64 + per_token * (f64::from(context) - f64::from(PROBES[0]));
+            at.max(0.0) as u64
+        };
+        let estimate = Estimate {
+            context,
+            wanted,
             placement: Placement::Whole,
             devices: vec![DeviceUsage {
                 device: Device::Host,
                 usage: Usage {
-                    weights,
-                    context,
-                    compute,
+                    weights: u0.weights,
+                    context: line(u0.context, u1.context),
+                    compute: line(u0.compute, u1.compute),
                 },
             }],
-        }
+        };
+        let assessment = assess(&estimate, unplaced);
+        (estimate, assessment)
     }
 }
 
@@ -205,6 +319,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::fit::{Reason, Verdict};
 
     #[test]
     fn picks_point_at_pinned_files_on_hugging_face() {
@@ -216,7 +331,7 @@ mod tests {
                 "{url}"
             );
             assert!(pick.file.ends_with(".gguf"));
-            let e = pick.estimate();
+            let (e, _) = pick.assess(LAPTOP, ContextChoice::Auto);
             // The weights take about the file's size.
             let w = e.host().weights;
             assert!(
@@ -227,6 +342,63 @@ mod tests {
         }
     }
 
+    const GIB: u64 = 1 << 30;
+    /// The reference laptop: 28 GB, an integrated graphics card, the default limit.
+    const LAPTOP: Memory = Memory {
+        total: 28 * GIB,
+        available: 20 * GIB,
+        limit: 21 * GIB,
+        discrete_gpu: None,
+    };
+
+    #[test]
+    fn picks_get_the_longest_context_that_fits() {
+        let pick = |name: &str| PICKS.iter().find(|p| p.name == name).unwrap();
+        let (small, a) = pick("Qwen3 0.6B").assess(LAPTOP, ContextChoice::Auto);
+        assert_eq!((small.context, a.verdict), (32_768, Verdict::RunsWell));
+        // The largest fits the limit only with a shorter context.
+        let (large, a) = pick("Qwen3 32B").assess(LAPTOP, ContextChoice::Auto);
+        assert!(large.context < 32_768 && large.context >= 8192, "{large:?}");
+        assert_eq!(a.verdict, Verdict::RunsWell);
+        assert!(large.total() <= LAPTOP.limit, "{large:?}");
+        // A fixed choice past the model's own maximum stops there.
+        let (fixed, _) = pick("Qwen3 4B").assess(LAPTOP, ContextChoice::Tokens(131_072));
+        assert_eq!(fixed.context, 40_960);
+    }
+
+    #[test]
+    fn a_small_computer_gets_honest_verdicts() {
+        let small = Memory {
+            total: 8 * GIB,
+            available: 5 * GIB,
+            limit: 4 * GIB,
+            discrete_gpu: None,
+        };
+        let verdict = |name: &str| {
+            let p = PICKS.iter().find(|p| p.name == name).unwrap();
+            p.assess(small, ContextChoice::Auto).1
+        };
+        assert_eq!(verdict("Qwen3 1.7B").verdict, Verdict::RunsWell);
+        assert!(matches!(
+            verdict("Qwen3 8B").reason,
+            Reason::OverLimit { .. }
+        ));
+        assert!(matches!(
+            verdict("Qwen3 32B").reason,
+            Reason::TooLarge { .. }
+        ));
+        // A graphics card with memory of its own makes room.
+        let gaming = Memory {
+            discrete_gpu: Some(12 * GIB),
+            ..small
+        };
+        let p = PICKS.iter().find(|p| p.name == "Qwen3 8B").unwrap();
+        assert_eq!(
+            p.assess(gaming, ContextChoice::Auto).1.verdict,
+            Verdict::RunsWell
+        );
+    }
+
     #[test]
     fn a_pick_lands_under_its_author_and_repo() {
         let layout = Layout {
@@ -234,7 +406,7 @@ mod tests {
             downloads: PathBuf::from(r"D:\L\downloads"),
             models: PathBuf::from(r"D:\L\models"),
         };
-        let pick = &PICKS[1];
+        let pick = PICKS.iter().find(|p| p.name == "Qwen3 4B").unwrap();
         assert_eq!(
             layout.model_file(pick),
             PathBuf::from(r"D:\L\models\Qwen\Qwen3-4B-GGUF\Qwen3-4B-Q4_K_M.gguf")
@@ -261,7 +433,8 @@ mod tests {
             file: "m.gguf",
             size: bytes.len() as u64,
             sha256: sha2::Sha256::digest(&bytes).into(),
-            usage_mib: [0, 0, 0],
+            context_max: 4096,
+            usage_mib: [[0, 0, 0], [0, 0, 0]],
         }));
         let layout = Layout {
             runtimes: dir.0.join("runtimes"),

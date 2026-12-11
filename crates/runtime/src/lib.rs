@@ -17,9 +17,9 @@ use std::path::PathBuf;
 use net::{Cancel, Download, DownloadError, Net, Progress};
 
 pub use chat::{ChatError, Delta, Finished, Message, Role, reply};
-pub use models::{ModelDownloadError, PICK_CONTEXT, PICKS, Pick, download_model};
-pub use package::{Backend, CPU, Package};
-pub use planner::{PlanError, estimate};
+pub use models::{ModelDownloadError, PICKS, Pick, download_model};
+pub use package::{Backend, CPU, Package, VULKAN, for_machine};
+pub use planner::{Gpu, Plan, PlanError, Target, estimate, plan};
 pub use server::{Exited, Launch, Server, StartError, start};
 pub use unpack::UnpackError;
 
@@ -263,6 +263,7 @@ pub(crate) mod tests {
             model_size: std::fs::metadata(&model).unwrap().len(),
             model,
             context: 4096,
+            cpu_only: false,
             key_dir: dir.0.clone(),
         };
         let started = Instant::now();

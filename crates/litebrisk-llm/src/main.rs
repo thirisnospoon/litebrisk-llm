@@ -6,6 +6,7 @@ mod chat_page;
 mod format;
 mod icons;
 mod markdown_view;
+mod model_settings;
 mod models_page;
 mod picks;
 mod runtime_page;

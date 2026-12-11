@@ -32,6 +32,7 @@ enum Place {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Appearance,
+    Models,
     Runtime,
     Network,
     Storage,
@@ -64,6 +65,10 @@ pub(crate) struct Shell {
     pub(crate) runtime: RuntimeState,
     /// Why the last install failed, until the next attempt.
     pub(crate) runtime_error: Option<SharedString>,
+    /// Windows lists a hardware graphics adapter, so the Vulkan runtime is the one to install.
+    pub(crate) has_gpu: bool,
+    /// The graphics cards the planner last found; empty until it has run.
+    pub(crate) gpus: Vec<runtime::Gpu>,
     pub(crate) chats: Chats,
     pub(crate) fetch: Fetch,
     logo: Arc<Image>,
@@ -112,6 +117,8 @@ impl Shell {
             layout,
             runtime: RuntimeState::Checking,
             runtime_error: None,
+            has_gpu: false,
+            gpus: Vec::new(),
             chats,
             fetch: Fetch::default(),
             logo: Arc::new(Image::from_bytes(
@@ -354,6 +361,7 @@ impl Shell {
             };
         let body = match section {
             SettingsSection::Appearance => self.appearance(cx),
+            SettingsSection::Models => self.models_section(cx),
             SettingsSection::Runtime => self.runtime_section(cx),
             SettingsSection::Network => self.network_section(cx),
             SettingsSection::Storage => self.storage(),
@@ -379,6 +387,7 @@ impl Shell {
                         SettingsSection::Appearance,
                         cx,
                     ))
+                    .child(entry("set-models", "Models", SettingsSection::Models, cx))
                     .child(entry(
                         "set-runtime",
                         "Runtime",

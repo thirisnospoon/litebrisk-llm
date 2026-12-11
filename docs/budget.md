@@ -4,15 +4,19 @@ The model may use gigabytes; the app around it should not. These limits apply to
 release build and are checked by `cargo xtask budget` in CI. A change that goes over one is
 a bug unless the pull request makes the case for raising it.
 
-| Measure | Limit | Measured 2026-12-10 |
+| Measure | Limit | Measured 2026-12-11 |
 |---|---|---|
 | `litebrisk-llm.exe` size | 20 MB | 10.6 MB |
-| Process start to visible window, median of 5 | 500 ms | 331 ms on battery |
-| Idle private working set, 5 s after start | 80 MB | 22.6 MB |
-| Idle CPU over 10 s | 10 M cycles | 0.0 M cycles |
+| Process start to visible window, median of 5 | 500 ms | 438 ms |
+| Idle private working set, 5 s after start | 80 MB | 23.9 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.7 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
-11, NVMe SSD, with an empty data folder, so the window shows the three models to download.
+11, NVMe SSD, with an empty data folder, so the window shows the models to download.
+
+Start time moves with the machine's state more than with the code: on 2026-12-10 it was
+331 ms, and on 2026-12-11 the build of that same commit measured 454 ms, against 438 ms
+for the change measured that day. Compare builds on the same day, not across days.
 The 1,000-message chat line is not measured yet.
 
 The measured window opens in front and takes the keyboard. Moving the mouse over it or

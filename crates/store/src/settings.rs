@@ -20,12 +20,27 @@ pub enum Appearance {
     Dark,
 }
 
+/// Where models run (ADR 0009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunOn {
+    /// The graphics card when there is one that works, the processor otherwise.
+    #[default]
+    Auto,
+    Processor,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
     /// No network access at all (ADR 0007).
     pub work_offline: bool,
+    pub run_on: RunOn,
+    /// Memory models may use, in GB; `None` for the default reserve (ADR 0009).
+    pub memory_limit_gb: Option<u32>,
+    /// The context length, in tokens; `None` for the longest that fits.
+    pub context_tokens: Option<u32>,
     /// Keys this version does not know, kept so that saving does not drop what a newer
     /// version wrote.
     #[serde(flatten)]
@@ -206,6 +221,29 @@ mod tests {
         let settings = Settings::load(&path).unwrap().settings;
         assert_eq!(settings.appearance, Appearance::System);
         assert!(!settings.work_offline);
+        assert_eq!(settings.run_on, RunOn::Auto);
+        assert_eq!(settings.memory_limit_gb, None);
+        assert_eq!(settings.context_tokens, None);
+    }
+
+    #[test]
+    fn model_settings_load_back() {
+        let dir = TestDir::new();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"run_on":"processor","memory_limit_gb":12,"context_tokens":16384}"#,
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap().settings;
+        assert_eq!(settings.run_on, RunOn::Processor);
+        assert_eq!(settings.memory_limit_gb, Some(12));
+        assert_eq!(settings.context_tokens, Some(16_384));
+        fs::write(&path, r#"{"memory_limit_gb":null}"#).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().settings.memory_limit_gb,
+            None
+        );
     }
 
     #[test]

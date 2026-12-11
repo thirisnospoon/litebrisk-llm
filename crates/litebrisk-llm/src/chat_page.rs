@@ -15,13 +15,13 @@ use gpui::{
     uniform_list,
 };
 use net::{Cancel, LocalError};
-use runtime::{ChatError, Delta, Exited, Launch, Server, StartError};
+use runtime::{ChatError, Delta, Exited, Launch, Server, StartError, Target};
 use store::{Chat, Message, MessageUpdate, Model, Role, Status};
 
 use crate::format;
 use crate::icons::icon;
 use crate::markdown_view;
-use crate::models_page::context;
+use crate::models_page::FALLBACK_CONTEXT;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{SettingsSection, Shell, secondary};
 use crate::text_area::{Submitted, TextArea};
@@ -98,6 +98,10 @@ enum ServerState {
     Ready {
         model_id: i64,
         server: Server,
+        /// The context it was started with, in tokens.
+        context: u32,
+        /// It was meant for the graphics card, which could not load the model.
+        fell_back: bool,
         /// Physical memory the runtime uses, sampled after it starts and after each reply.
         memory: Option<u64>,
     },
@@ -394,15 +398,22 @@ impl Shell {
             last_save: Instant::now(),
         });
         cx.notify();
+        let planned = self.planned_context(model.id);
+        // My models has not planned this model yet: plan it before it loads.
+        let target = match planned {
+            Some(_) => None,
+            None => self.model_memory().map(|m| self.plan_target(&model, m)),
+        };
         let launch = Launch {
             runtime: runtime_dir,
             model: PathBuf::from(&model.new.path),
             model_size: model.new.size_bytes,
-            context: context(&model),
+            context: planned.unwrap_or(FALLBACK_CONTEXT),
+            cpu_only: self.cpu_only(),
             key_dir: self.folder_root().to_path_buf(),
         };
         cx.spawn(async move |this, cx| {
-            let outcome = run_reply(&this, cx, text, model.id, launch, cancel).await;
+            let outcome = run_reply(&this, cx, text, model.id, (launch, target), cancel).await;
             let _ = this.update(cx, |this, cx| this.finish_reply(outcome, cx));
         })
         .detach();
@@ -413,15 +424,20 @@ impl Shell {
             return;
         };
         *self.chats.live.borrow_mut() = None;
+        let context = match &self.chats.server {
+            ServerState::Ready { context, .. } => format::tokens(*context),
+            _ => "its".to_owned(),
+        };
         let (status, tokens_per_second, problem) = match outcome {
             Outcome::Done(finished) => (
                 Status::Done,
                 finished.tokens_per_second,
                 finished.cut_short.then(|| {
-                    SharedString::from(
+                    SharedString::from(format!(
                         "The reply stopped because the chat reached the model's context limit \
-                         of 4K tokens. Start a new chat to continue.",
-                    )
+                         of {context} tokens. Start a new chat, or choose a longer context in \
+                         Settings > Models.",
+                    ))
                 }),
             ),
             Outcome::Cancelled => (Status::Cancelled, None, None),
@@ -1262,11 +1278,22 @@ impl Shell {
                 Some(format!("Loading {}\u{2026}", name(*model_id)).into())
             }
             ServerState::Ready {
-                model_id, memory, ..
+                model_id,
+                memory,
+                context,
+                fell_back,
+                ..
             } => {
-                let mut line = format!("{} loaded", name(*model_id));
+                let mut line = format!(
+                    "{} loaded, {}-token context",
+                    name(*model_id),
+                    format::tokens(*context)
+                );
                 if let Some(bytes) = memory {
                     line.push_str(&format!(", {} of memory", format::bytes(*bytes)));
+                }
+                if *fell_back {
+                    line.push_str(". Runs on the processor: the graphics card could not load it");
                 }
                 if self.chats.reply.is_none() {
                     line.push_str(". Unloads after 30 min without a message");
@@ -1371,7 +1398,7 @@ async fn run_reply(
     cx: &mut gpui::AsyncApp,
     text: String,
     model_id: i64,
-    launch: Launch,
+    launch: (Launch, Option<Target>),
     cancel: Cancel,
 ) -> Outcome {
     let failed = |what: &str, error: &dyn std::fmt::Display| {
@@ -1476,30 +1503,56 @@ async fn ensure_server(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
     model_id: i64,
-    launch: Launch,
+    (mut launch, target): (Launch, Option<Target>),
     cancel: &Cancel,
 ) -> Result<(), Outcome> {
-    let start = this
+    let running = this
         .update(cx, |this, cx| {
             if let ServerState::Ready {
                 model_id: running, ..
             } = &this.chats.server
                 && *running == model_id
             {
-                return None;
+                return true;
             }
             // Another model, a crashed runtime or none: start afresh.
             this.stop_server(cx);
             this.chats.server = ServerState::Starting { model_id };
-            Some((
-                this.chats.server_generation,
-                runtime::start(&this.net, launch, cancel),
-            ))
+            cx.notify();
+            false
         })
         .map_err(|_| Outcome::Cancelled)?;
-    let Some((generation, start)) = start else {
+    if running {
         return Ok(());
-    };
+    }
+    if let Some(target) = target {
+        let (runtime_dir, model) = (launch.runtime.clone(), launch.model.clone());
+        let planned = cx
+            .background_executor()
+            .spawn(async move { runtime::plan(&runtime_dir, &model, target) })
+            .await;
+        // Without a plan the model still gets a short context that nearly always fits.
+        if let Ok(plan) = planned {
+            launch.context = plan.estimate.context;
+        }
+        if cancel.is_cancelled() {
+            let _ = this.update(cx, |this, _| {
+                if matches!(this.chats.server, ServerState::Starting { .. }) {
+                    this.chats.server = ServerState::Stopped;
+                }
+            });
+            return Err(Outcome::Cancelled);
+        }
+    }
+    let (context, cpu_only) = (launch.context, launch.cpu_only);
+    let (generation, start) = this
+        .update(cx, |this, _| {
+            (
+                this.chats.server_generation,
+                runtime::start(&this.net, launch, cancel),
+            )
+        })
+        .map_err(|_| Outcome::Cancelled)?;
     let result = start.await;
     let mut exited_watch = None;
     let outcome = this
@@ -1509,7 +1562,9 @@ async fn ensure_server(
                 Ok((server, exited)) if current => {
                     this.chats.server = ServerState::Ready {
                         model_id,
+                        fell_back: server.on_processor() && !cpu_only,
                         server,
+                        context,
                         memory: None,
                     };
                     this.sample_runtime_memory();
