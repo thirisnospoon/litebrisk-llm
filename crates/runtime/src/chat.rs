@@ -12,9 +12,35 @@ use crate::Server;
 /// The server sends a token every few milliseconds while it generates, but reading a long
 /// prompt on a slow processor can take minutes before the first one.
 const IDLE: Duration = Duration::from_secs(300);
-/// Sampling defaults until models carry profiles of their own.
-const TEMPERATURE: f64 = 0.7;
 const TOP_P: f64 = 0.95;
+
+/// How the model is asked to answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    pub temperature: f64,
+    pub thinking: ThinkingArg,
+}
+
+/// What the request says about thinking, in the terms the model's chat template reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingArg {
+    /// Nothing: the template's own default.
+    Default,
+    /// `enable_thinking` (Qwen3).
+    Enabled(bool),
+    /// `reasoning_effort` (gpt-oss): "low", "medium" or "high".
+    Effort(&'static str),
+}
+
+impl ThinkingArg {
+    fn kwargs(self) -> Option<Value> {
+        match self {
+            ThinkingArg::Default => None,
+            ThinkingArg::Enabled(on) => Some(serde_json::json!({ "enable_thinking": on })),
+            ThinkingArg::Effort(level) => Some(serde_json::json!({ "reasoning_effort": level })),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,25 +94,14 @@ pub fn reply<D>(
     net: &Net,
     server: &Server,
     messages: &[Message],
+    sampling: Sampling,
     on_delta: D,
     cancel: &Cancel,
 ) -> impl Future<Output = Result<Finished, ChatError>> + use<D>
 where
     D: Fn(Delta) + Send + 'static,
 {
-    #[derive(Serialize)]
-    struct Request<'a> {
-        messages: &'a [Message],
-        stream: bool,
-        temperature: f64,
-        top_p: f64,
-    }
-    let body = serde_json::to_vec(&Request {
-        messages,
-        stream: true,
-        temperature: TEMPERATURE,
-        top_p: TOP_P,
-    });
+    let body = serde_json::to_vec(&request(messages, sampling));
     let state = Arc::new(Mutex::new(State::default()));
     let seen = state.clone();
     let stream = body.map(|body| {
@@ -118,6 +133,27 @@ where
             Some(finish) if state.done => Ok(finish),
             _ => Err(ChatError::Incomplete),
         }
+    }
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    messages: &'a [Message],
+    stream: bool,
+    temperature: f64,
+    top_p: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<Value>,
+}
+
+fn request(messages: &[Message], sampling: Sampling) -> Request<'_> {
+    Request {
+        messages,
+        stream: true,
+        // Out-of-range values come only from a bug; the server would refuse them.
+        temperature: sampling.temperature.clamp(0.0, 2.0),
+        top_p: TOP_P,
+        chat_template_kwargs: sampling.thinking.kwargs(),
     }
 }
 
@@ -170,6 +206,34 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    #[test]
+    fn thinking_goes_to_the_template_and_nothing_is_sent_by_default() {
+        let messages = [Message {
+            role: Role::User,
+            content: "Hi".into(),
+        }];
+        let body = |thinking| {
+            let r = request(
+                &messages,
+                Sampling {
+                    temperature: 9.0,
+                    thinking,
+                },
+            );
+            serde_json::to_value(r).unwrap()
+        };
+        let off = body(ThinkingArg::Enabled(false));
+        assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(off["temperature"], 2.0);
+        let high = body(ThinkingArg::Effort("high"));
+        assert_eq!(high["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert!(
+            body(ThinkingArg::Default)
+                .get("chat_template_kwargs")
+                .is_none()
+        );
+    }
 
     fn run(lines: &[&str]) -> (State, Vec<Delta>) {
         let deltas = RefCell::new(Vec::new());

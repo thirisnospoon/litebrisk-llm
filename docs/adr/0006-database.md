@@ -85,6 +85,27 @@ the model. A reply is saved as `streaming` when it starts and every 2 seconds wh
 streams; since only one copy of the app opens the folder, a `streaming` row found when the
 database opens was cut off, and it becomes `interrupted`.
 
+### Schema 3
+
+`crates/store/src/schema/3.sql` adds two columns:
+
+```sql
+ALTER TABLE chats ADD COLUMN instructions TEXT;
+ALTER TABLE models ADD COLUMN thinking TEXT CHECK (thinking IN ('none', 'switch', 'levels'));
+```
+
+`instructions` is what the model reads before every message of a chat, sent as a system
+message first in the history. It is trimmed, at most 16 KB, and blank means none.
+
+`thinking` records what the model's chat template lets a request set: `switch` when the
+template reads `enable_thinking` (Qwen3), `levels` when it reads `reasoning_effort`
+(gpt-oss), `none` otherwise. It is read from the header when a model is added. Rows from
+schema 2 have NULL, and the app reads their headers once on start and fills it in; a file
+that cannot be read stays NULL and the request leaves thinking to the template.
+
+Regenerating a reply or editing a message deletes the messages from that point on and
+writes new ones; `seq` continues from the last kept message.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

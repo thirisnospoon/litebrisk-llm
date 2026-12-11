@@ -145,6 +145,9 @@ impl Shell {
         self.chats
             .composer
             .update(cx, |composer, cx| composer.set_theme(theme, cx));
+        self.chats
+            .instructions
+            .update(cx, |area, cx| area.set_theme(theme, cx));
         // GPUI repaints the title bar from the system setting right after it tells us the
         // setting changed, so set it again once that message is handled.
         cx.spawn_in(window, async move |this, cx| {

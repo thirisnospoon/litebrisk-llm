@@ -30,6 +30,47 @@ impl Ownership {
     }
 }
 
+/// What a model's chat template lets the app set about its thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    /// Nothing: the model does not think, or thinks without a way to change it.
+    None,
+    /// Thinking on or off (Qwen3: `enable_thinking`).
+    Switch,
+    /// Low, medium or high effort (gpt-oss: `reasoning_effort`).
+    Levels,
+}
+
+impl Thinking {
+    /// Read from the chat template: what the template reads is what the runtime can set.
+    pub fn from_template(template: &str) -> Self {
+        if template.contains("reasoning_effort") {
+            Thinking::Levels
+        } else if template.contains("enable_thinking") {
+            Thinking::Switch
+        } else {
+            Thinking::None
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Thinking::None => "none",
+            Thinking::Switch => "switch",
+            Thinking::Levels => "levels",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "none" => Thinking::None,
+            "switch" => Thinking::Switch,
+            "levels" => Thinking::Levels,
+            _ => return None,
+        })
+    }
+}
+
 /// A model file as the list records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewModel {
@@ -45,6 +86,8 @@ pub struct NewModel {
     pub size_label: Option<String>,
     pub file_type: Option<String>,
     pub context_length: Option<u64>,
+    /// `None` for a model listed before the app read this from headers.
+    pub thinking: Option<Thinking>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +172,11 @@ pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
             .and_then(gguf::FileType::label)
             .map(str::to_owned),
         context_length: header.context_length(),
+        thinking: Some(
+            header
+                .string("tokenizer.chat_template")
+                .map_or(Thinking::None, Thinking::from_template),
+        ),
     })
 }
 
@@ -199,6 +247,24 @@ mod tests {
         assert!(!m.path.starts_with(r"\\?\"), "{}", m.path);
         assert!(Path::new(&m.path).is_absolute());
         assert!(m.modified_at > 1_700_000_000);
+    }
+
+    #[test]
+    fn the_chat_template_says_what_thinking_can_be_set() {
+        // Excerpts of the real templates.
+        let qwen3 = "{%- if enable_thinking is defined and enable_thinking is false %}";
+        let gpt_oss = "{%- if reasoning_effort is defined %}Reasoning: {{ reasoning_effort }}";
+        assert_eq!(Thinking::from_template(qwen3), Thinking::Switch);
+        assert_eq!(Thinking::from_template(gpt_oss), Thinking::Levels);
+        assert_eq!(
+            Thinking::from_template("{{ messages[0].content }}"),
+            Thinking::None
+        );
+        // A file without a template has nothing to set.
+        let dir = TestDir::new();
+        let path = dir.path().join("plain.gguf");
+        fs::write(&path, gguf_bytes(None)).unwrap();
+        assert_eq!(inspect(&path).unwrap().thinking, Some(Thinking::None));
     }
 
     #[test]

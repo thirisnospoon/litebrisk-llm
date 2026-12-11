@@ -1,4 +1,4 @@
-//! Chats and their messages (docs/adr/0006-database.md, schema 2).
+//! Chats and their messages (docs/adr/0006-database.md, schemas 2 and 3).
 
 use std::future::Future;
 
@@ -12,6 +12,8 @@ pub struct Chat {
     pub title: String,
     /// `None` once the model was removed from the list.
     pub model_id: Option<i64>,
+    /// What the model is told before the conversation (a system message), if anything.
+    pub instructions: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -101,7 +103,12 @@ pub struct MessageUpdate {
     pub tokens_per_second: Option<f64>,
 }
 
-const SELECT_CHAT: &str = "SELECT id, title, model_id, created_at, updated_at FROM chats";
+/// The longest instructions a chat keeps, in bytes: well past any useful system message,
+/// and short enough that they never crowd out the conversation by accident.
+pub(crate) const MAX_INSTRUCTIONS: usize = 16 * 1024;
+
+const SELECT_CHAT: &str =
+    "SELECT id, title, model_id, instructions, created_at, updated_at FROM chats";
 const SELECT_MESSAGE: &str = "SELECT id, chat_id, seq, role, content, reasoning, status, \
      tokens_per_second, created_at FROM messages";
 
@@ -120,12 +127,14 @@ impl Db {
         &self,
         title: String,
         model_id: Option<i64>,
+        instructions: Option<&str>,
     ) -> impl Future<Output = Result<Chat, DbError>> + use<> {
+        let instructions = instructions.and_then(clean_instructions);
         self.call(move |conn| {
             conn.execute(
-                "INSERT INTO chats (title, model_id, created_at, updated_at)
-                 VALUES (?1, ?2, unixepoch(), unixepoch())",
-                params![title, model_id],
+                "INSERT INTO chats (title, model_id, instructions, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, unixepoch(), unixepoch())",
+                params![title, model_id, instructions],
             )?;
             let id = conn.last_insert_rowid();
             Ok(conn.query_row(&format!("{SELECT_CHAT} WHERE id = ?1"), [id], chat_row)?)
@@ -157,6 +166,38 @@ impl Db {
                 params![id, model_id],
             )?;
             Ok(())
+        })
+    }
+
+    /// Sets what the model is told before the conversation; blank text removes it. Returns
+    /// the instructions as kept: trimmed and cut to [`MAX_INSTRUCTIONS`].
+    pub fn set_instructions(
+        &self,
+        id: i64,
+        instructions: &str,
+    ) -> impl Future<Output = Result<Option<String>, DbError>> + use<> {
+        let instructions = clean_instructions(instructions);
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE chats SET instructions = ?2 WHERE id = ?1",
+                params![id, instructions],
+            )?;
+            Ok(instructions)
+        })
+    }
+
+    /// Deletes the messages of a chat from `seq` on, to answer again or to replace a
+    /// message. Returns how many were deleted.
+    pub fn delete_messages_from(
+        &self,
+        chat_id: i64,
+        seq: i64,
+    ) -> impl Future<Output = Result<usize, DbError>> + use<> {
+        self.call(move |conn| {
+            Ok(conn.execute(
+                "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
+                params![chat_id, seq],
+            )?)
         })
     }
 
@@ -246,9 +287,23 @@ fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         id: row.get(0)?,
         title: row.get(1)?,
         model_id: row.get(2)?,
-        created_at: row.get(3)?,
-        updated_at: row.get(4)?,
+        instructions: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
     })
+}
+
+/// Trimmed, cut on a character boundary at [`MAX_INSTRUCTIONS`], and `None` when blank.
+fn clean_instructions(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut end = text.len().min(MAX_INSTRUCTIONS);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(text[..end].to_owned())
 }
 
 fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -289,7 +344,7 @@ mod tests {
     fn a_chat_keeps_its_messages_in_order() {
         let dir = TestDir::new();
         let db = open(&dir);
-        let chat = block_on(db.create_chat("New chat".into(), None)).unwrap();
+        let chat = block_on(db.create_chat("New chat".into(), None, None)).unwrap();
         let q =
             block_on(db.add_message(chat.id, Role::User, "Привет".into(), Status::Done)).unwrap();
         let a =
@@ -315,11 +370,55 @@ mod tests {
     }
 
     #[test]
+    fn instructions_are_kept_trimmed_and_bounded() {
+        let dir = TestDir::new();
+        let db = open(&dir);
+        let chat =
+            block_on(db.create_chat("c".into(), None, Some("  Answer in Ukrainian. "))).unwrap();
+        assert_eq!(chat.instructions.as_deref(), Some("Answer in Ukrainian."));
+        assert_eq!(
+            block_on(db.set_instructions(chat.id, " \n ")).unwrap(),
+            None
+        );
+        assert_eq!(block_on(db.chats()).unwrap()[0].instructions, None);
+        // Cut on a character boundary, never mid-letter.
+        let long = "\u{0436}".repeat(MAX_INSTRUCTIONS);
+        let kept = block_on(db.set_instructions(chat.id, &long))
+            .unwrap()
+            .unwrap();
+        assert!(kept.len() <= MAX_INSTRUCTIONS && kept.len() >= MAX_INSTRUCTIONS - 1);
+        assert_eq!(block_on(db.chats()).unwrap()[0].instructions, Some(kept));
+    }
+
+    #[test]
+    fn messages_from_a_point_on_are_deleted_and_numbering_continues() {
+        let dir = TestDir::new();
+        let db = open(&dir);
+        let chat = block_on(db.create_chat("c".into(), None, None)).unwrap();
+        let other = block_on(db.create_chat("o".into(), None, None)).unwrap();
+        for text in ["q1", "a1", "q2", "a2"] {
+            block_on(db.add_message(chat.id, Role::User, text.into(), Status::Done)).unwrap();
+        }
+        block_on(db.add_message(other.id, Role::User, "x".into(), Status::Done)).unwrap();
+        assert_eq!(block_on(db.delete_messages_from(chat.id, 2)).unwrap(), 2);
+        let next =
+            block_on(db.add_message(chat.id, Role::User, "q2 again".into(), Status::Done)).unwrap();
+        assert_eq!(next.seq, 2);
+        let texts: Vec<String> = block_on(db.messages(chat.id))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(texts, ["q1", "a1", "q2 again"]);
+        assert_eq!(block_on(db.messages(other.id)).unwrap().len(), 1);
+    }
+
+    #[test]
     fn the_most_recently_used_chat_comes_first() {
         let dir = TestDir::new();
         let db = open(&dir);
-        let old = block_on(db.create_chat("old".into(), None)).unwrap();
-        let new = block_on(db.create_chat("new".into(), None)).unwrap();
+        let old = block_on(db.create_chat("old".into(), None, None)).unwrap();
+        let new = block_on(db.create_chat("new".into(), None, None)).unwrap();
         let ids: Vec<i64> = block_on(db.chats()).unwrap().iter().map(|c| c.id).collect();
         assert_eq!(ids, [new.id, old.id]);
         block_on(db.rename_chat(old.id, "renamed".into())).unwrap();
@@ -331,7 +430,7 @@ mod tests {
     fn deleting_a_chat_deletes_its_messages_and_later_saves_miss() {
         let dir = TestDir::new();
         let db = open(&dir);
-        let chat = block_on(db.create_chat("c".into(), None)).unwrap();
+        let chat = block_on(db.create_chat("c".into(), None, None)).unwrap();
         let m = block_on(db.add_message(chat.id, Role::Assistant, "x".into(), Status::Streaming))
             .unwrap();
         block_on(db.delete_chat(chat.id)).unwrap();
@@ -360,11 +459,12 @@ mod tests {
             size_label: None,
             file_type: None,
             context_length: None,
+            thinking: None,
         };
         let Added::New(model) = block_on(db.add_model(model)).unwrap() else {
             panic!("new model expected");
         };
-        let chat = block_on(db.create_chat("c".into(), Some(model.id))).unwrap();
+        let chat = block_on(db.create_chat("c".into(), Some(model.id), None)).unwrap();
         block_on(db.remove_model(model.id)).unwrap();
         let chats = block_on(db.chats()).unwrap();
         assert_eq!(chats.len(), 1);
@@ -376,7 +476,7 @@ mod tests {
     fn a_reply_cut_off_by_a_crash_is_marked_interrupted() {
         let dir = TestDir::new();
         let db = open(&dir);
-        let chat = block_on(db.create_chat("c".into(), None)).unwrap();
+        let chat = block_on(db.create_chat("c".into(), None, None)).unwrap();
         block_on(db.add_message(chat.id, Role::Assistant, "half a".into(), Status::Streaming))
             .unwrap();
         drop(db);

@@ -15,8 +15,10 @@ use gpui::{
     uniform_list,
 };
 use net::{Cancel, LocalError};
-use runtime::{ChatError, Delta, Exited, Launch, Server, StartError, Target};
-use store::{Chat, Message, MessageUpdate, Model, Role, Status};
+use runtime::{
+    ChatError, Delta, Exited, Launch, Sampling, Server, StartError, Target, ThinkingArg,
+};
+use store::{Chat, Effort, Message, MessageUpdate, Model, Role, Status, Style, Thinking};
 
 use crate::format;
 use crate::icons::icon;
@@ -27,7 +29,7 @@ use crate::shell::{SettingsSection, Shell, secondary};
 use crate::text_area::{Submitted, TextArea};
 use crate::theme::Theme;
 use crate::widgets::{
-    ButtonKind, button, icon_button, menu, menu_item, nav_item, text_button, tooltip,
+    ButtonKind, button, heading, icon_button, menu, menu_item, nav_item, text_button, tooltip,
 };
 
 /// The runtime holds the model in memory; after this long without a message it stops and
@@ -58,19 +60,85 @@ pub(crate) struct Chats {
     /// Bumped by every reply, so only the last one's idle timer stops the server.
     idle_generation: u64,
     picking_model: bool,
+    answer_menu_open: bool,
     thinking_open: HashSet<i64>,
     problem: Option<SharedString>,
     confirm_delete: bool,
     chat_menu_open: bool,
     /// Move focus to the message box at the next render, which has the window.
     focus_composer: bool,
+    /// The sent message being rewritten in the message box; sending replaces it and the
+    /// messages after it.
+    editing: Option<i64>,
+    /// What the model is told before the conversation, edited for the shown chat.
+    pub(crate) instructions: Entity<TextArea>,
+    instructions_open: bool,
+    /// Instructions for the chat not created yet, saved with its first message.
+    instructions_new: Option<String>,
     show_log: bool,
     /// Parsed Markdown of finished replies, by message id; cleared when it grows past
     /// [`PARSED_CAP`].
-    parsed: RefCell<HashMap<i64, Rc<markdown::Document>>>,
+    parsed: RefCell<HashMap<i64, Parsed>>,
     /// The reply being written, parsed as it grows.
     live: RefCell<Option<(i64, markdown::Stream)>>,
-    _composer: [Subscription; 2],
+    _composer: [Subscription; 3],
+}
+
+/// What the request says about thinking, in the terms the model's template reads.
+fn thinking_arg(thinking: Option<Thinking>, effort: Effort) -> ThinkingArg {
+    match thinking {
+        Some(Thinking::Switch) => ThinkingArg::Enabled(effort != Effort::Off),
+        Some(Thinking::Levels) => ThinkingArg::Effort(match effort {
+            Effort::Off => "low",
+            Effort::Normal => "medium",
+            Effort::Deep => "high",
+        }),
+        Some(Thinking::None) | None => ThinkingArg::Default,
+    }
+}
+
+/// The answer button's text: the style, and thinking where the model offers a choice.
+fn answer_label(thinking: Option<Thinking>, settings: &store::Settings) -> SharedString {
+    let style = match settings.style {
+        Style::Precise => "Precise",
+        Style::Balanced => "Balanced",
+        Style::Creative => "Creative",
+    };
+    let think = match (thinking, settings.effort) {
+        (Some(Thinking::Switch), Effort::Off) => Some("no thinking"),
+        (Some(Thinking::Switch), _) => Some("thinking"),
+        (Some(Thinking::Levels), Effort::Off) => Some("low thinking"),
+        (Some(Thinking::Levels), Effort::Normal) => Some("medium thinking"),
+        (Some(Thinking::Levels), Effort::Deep) => Some("high thinking"),
+        _ => None,
+    };
+    match think {
+        Some(think) => format!("{style}, {think}").into(),
+        None => style.into(),
+    }
+}
+
+/// A finished reply's Markdown, with a hash of the text it was parsed from.
+struct Parsed {
+    hash: u64,
+    doc: Rc<markdown::Document>,
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What a reply answers.
+enum Ask {
+    /// A new message.
+    Send(String),
+    /// The conversation again, without the reply at `from_seq`.
+    Again { from_seq: i64 },
+    /// The message at `from_seq` rewritten: it and the messages after it are replaced.
+    Edit { from_seq: i64, text: String },
 }
 
 struct Reply {
@@ -120,6 +188,16 @@ impl Chats {
         let submitted = cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx));
         // The Send button follows whether there is text.
         let edited = cx.observe(&composer, |_, _, cx| cx.notify());
+        let instructions = cx.new(|cx| {
+            TextArea::new(
+                "For example: Answer briefly, in Ukrainian. You are a patient tutor.".into(),
+                theme,
+                cx,
+            )
+        });
+        let saved = cx.subscribe(&instructions, |this, _, _: &Submitted, cx| {
+            this.save_instructions(cx)
+        });
         Self {
             list: Vec::new(),
             loaded: false,
@@ -134,15 +212,20 @@ impl Chats {
             server_generation: 0,
             idle_generation: 0,
             picking_model: false,
+            answer_menu_open: false,
             thinking_open: HashSet::new(),
             problem: None,
             confirm_delete: false,
             chat_menu_open: false,
             focus_composer: false,
+            editing: None,
+            instructions,
+            instructions_open: false,
+            instructions_new: None,
             show_log: false,
             parsed: RefCell::new(HashMap::new()),
             live: RefCell::new(None),
-            _composer: [submitted, edited],
+            _composer: [submitted, edited, saved],
         }
     }
 }
@@ -160,20 +243,28 @@ fn title_for(text: &str) -> String {
     title
 }
 
-/// What the model is sent: the conversation so far, without replies that produced nothing
-/// and without the model's thinking.
-fn history(messages: &[Message]) -> Vec<runtime::Message> {
-    messages
-        .iter()
-        .filter(|m| !m.content.trim().is_empty())
-        .map(|m| runtime::Message {
-            role: match m.role {
-                Role::System => runtime::Role::System,
-                Role::User => runtime::Role::User,
-                Role::Assistant => runtime::Role::Assistant,
-            },
-            content: m.content.clone(),
-        })
+/// What the model is sent: the chat's instructions, then the conversation so far, without
+/// replies that produced nothing and without the model's thinking.
+fn history(instructions: Option<&str>, messages: &[Message]) -> Vec<runtime::Message> {
+    let instructions = instructions.map(|text| runtime::Message {
+        role: runtime::Role::System,
+        content: text.to_owned(),
+    });
+    instructions
+        .into_iter()
+        .chain(
+            messages
+                .iter()
+                .filter(|m| !m.content.trim().is_empty())
+                .map(|m| runtime::Message {
+                    role: match m.role {
+                        Role::System => runtime::Role::System,
+                        Role::User => runtime::Role::User,
+                        Role::Assistant => runtime::Role::Assistant,
+                    },
+                    content: m.content.clone(),
+                }),
+        )
         .collect()
 }
 
@@ -200,12 +291,15 @@ impl Shell {
     fn open_chat(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let chats = &mut self.chats;
         chats.picking_model = false;
+        chats.answer_menu_open = false;
         chats.confirm_delete = false;
         chats.chat_menu_open = false;
         window.focus(chats.composer.read(cx).focus_handle());
         if chats.current == Some(id) {
             return;
         }
+        self.leave_chat(cx);
+        let chats = &mut self.chats;
         chats.current = Some(id);
         chats.shown += 1;
         chats.messages.clear();
@@ -252,7 +346,147 @@ impl Shell {
         chats.confirm_delete = false;
         chats.chat_menu_open = false;
         chats.picking_model = false;
+        chats.instructions_new = None;
         window.focus(chats.composer.read(cx).focus_handle());
+        self.leave_chat(cx);
+        cx.notify();
+    }
+
+    /// Drops what belonged to the chat on screen: an edit in progress and the open
+    /// instructions.
+    fn leave_chat(&mut self, cx: &mut Context<Self>) {
+        if self.chats.editing.take().is_some() {
+            self.chats
+                .composer
+                .update(cx, |composer, cx| composer.set_text("", cx));
+        }
+        self.chats.instructions_open = false;
+    }
+
+    /// The instructions of the chat on screen, or of the new chat about to be created.
+    fn shown_instructions(&self) -> Option<&str> {
+        match self.chats.current {
+            Some(id) => self
+                .chats
+                .list
+                .iter()
+                .find(|c| c.id == id)?
+                .instructions
+                .as_deref(),
+            None => self.chats.instructions_new.as_deref(),
+        }
+    }
+
+    fn open_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.shown_instructions().unwrap_or_default().to_owned();
+        let chats = &mut self.chats;
+        chats.chat_menu_open = false;
+        chats.instructions_open = true;
+        chats
+            .instructions
+            .update(cx, |area, cx| area.set_text(&text, cx));
+        window.focus(chats.instructions.read(cx).focus_handle());
+        cx.notify();
+    }
+
+    fn close_instructions(&mut self, cx: &mut Context<Self>) {
+        self.chats.instructions_open = false;
+        self.chats.focus_composer = true;
+        cx.notify();
+    }
+
+    fn save_instructions(&mut self, cx: &mut Context<Self>) {
+        if !self.chats.instructions_open {
+            return;
+        }
+        let text = self.chats.instructions.read(cx).text().to_owned();
+        self.close_instructions(cx);
+        let Some(id) = self.chats.current else {
+            self.chats.instructions_new = Some(text).filter(|t| !t.trim().is_empty());
+            return;
+        };
+        let saved = self.db.set_instructions(id, &text);
+        cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(kept) => {
+                        if let Some(chat) = this.chats.list.iter_mut().find(|c| c.id == id) {
+                            chat.instructions = kept;
+                        }
+                    }
+                    Err(error) => {
+                        this.chats.problem =
+                            Some(format!("The instructions could not be saved: {error}.").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Puts a sent message back in the message box; sending it replaces it and the
+    /// messages after it.
+    fn edit_message(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.reply.is_some() {
+            return;
+        }
+        let Some(message) = self.chats.messages.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let text = message.content.clone();
+        self.chats.editing = Some(id);
+        self.chats
+            .composer
+            .update(cx, |composer, cx| composer.set_text(&text, cx));
+        window.focus(self.chats.composer.read(cx).focus_handle());
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        if self.chats.editing.take().is_some() {
+            self.chats
+                .composer
+                .update(cx, |composer, cx| composer.set_text("", cx));
+            cx.notify();
+        }
+    }
+
+    /// Writes the last reply again.
+    fn regenerate(&mut self, cx: &mut Context<Self>) {
+        if self.chats.reply.is_some() {
+            return;
+        }
+        let Some(last) = self
+            .chats
+            .messages
+            .last()
+            .filter(|m| m.role == Role::Assistant)
+        else {
+            return;
+        };
+        let from_seq = last.seq;
+        self.start_reply(Ask::Again { from_seq }, cx);
+    }
+
+    /// Takes the messages of chat `chat_id` from `seq` on off the screen, after they were
+    /// deleted.
+    fn drop_messages_from(&mut self, chat_id: i64, seq: i64, cx: &mut Context<Self>) {
+        if self.chats.current != Some(chat_id) {
+            return;
+        }
+        let len = self.chats.messages.len();
+        let Some(at) = self.chats.messages.iter().position(|m| m.seq >= seq) else {
+            return;
+        };
+        // SQLite gives the next message the id of the last one deleted, so nothing kept by
+        // id may outlive the message.
+        for gone in self.chats.messages.drain(at..) {
+            self.chats.parsed.borrow_mut().remove(&gone.id);
+            self.chats.thinking_open.remove(&gone.id);
+        }
+        self.chats.view.splice(at..len, 0);
         cx.notify();
     }
 
@@ -356,13 +590,22 @@ impl Shell {
 
     /// Stops the reply being written, or closes the model list. Bound to Esc.
     pub(crate) fn chat_escape(&mut self, cx: &mut Context<Self>) {
-        if self.chats.picking_model || self.chats.chat_menu_open || self.chats.confirm_delete {
+        if self.chats.picking_model
+            || self.chats.answer_menu_open
+            || self.chats.chat_menu_open
+            || self.chats.confirm_delete
+        {
             self.chats.picking_model = false;
+            self.chats.answer_menu_open = false;
             self.chats.chat_menu_open = false;
             self.chats.confirm_delete = false;
             cx.notify();
+        } else if self.chats.instructions_open {
+            self.close_instructions(cx);
         } else if let Some(reply) = &self.chats.reply {
             reply.cancel.cancel();
+        } else {
+            self.cancel_edit(cx);
         }
     }
 
@@ -374,6 +617,21 @@ impl Shell {
         if text.is_empty() {
             return;
         }
+        let edited = self
+            .chats
+            .editing
+            .and_then(|id| self.chats.messages.iter().find(|m| m.id == id));
+        let ask = match edited {
+            Some(message) => Ask::Edit {
+                from_seq: message.seq,
+                text,
+            },
+            None => Ask::Send(text),
+        };
+        self.start_reply(ask, cx);
+    }
+
+    fn start_reply(&mut self, ask: Ask, cx: &mut Context<Self>) {
         let Some(model) = self.chat_model().cloned() else {
             self.chats.problem = Some("Choose a model for this chat first.".into());
             cx.notify();
@@ -383,9 +641,12 @@ impl Shell {
             return;
         };
         let runtime_dir = runtime_dir.clone();
-        self.chats
-            .composer
-            .update(cx, |composer, cx| composer.set_text("", cx));
+        if !matches!(ask, Ask::Again { .. }) {
+            self.chats
+                .composer
+                .update(cx, |composer, cx| composer.set_text("", cx));
+        }
+        self.chats.editing = None;
         self.chats.problem = None;
         self.chats.confirm_delete = false;
         let cancel = Cancel::new();
@@ -412,8 +673,10 @@ impl Shell {
             cpu_only: self.cpu_only(),
             key_dir: self.folder_root().to_path_buf(),
         };
+        let sampling = self.sampling(&model);
         cx.spawn(async move |this, cx| {
-            let outcome = run_reply(&this, cx, text, model.id, (launch, target), cancel).await;
+            let outcome =
+                run_reply(&this, cx, ask, model.id, sampling, (launch, target), cancel).await;
             let _ = this.update(cx, |this, cx| this.finish_reply(outcome, cx));
         })
         .detach();
@@ -651,6 +914,7 @@ impl Shell {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .children(self.instructions_panel(cx))
                 .child(self.conversation(cx))
                 .child(self.composer_box(cx))
                 .into_any_element()
@@ -710,9 +974,51 @@ impl Shell {
             .current
             .and_then(|id| chats.list.iter().find(|c| c.id == id))
             .map_or("New chat".into(), |c| c.title.clone().into());
+        let has_instructions = self.shown_instructions().is_some();
+        let instructions_item = menu_item(
+            "chat-instructions",
+            Some("scroll-text"),
+            if has_instructions {
+                "Edit instructions"
+            } else {
+                "Add instructions"
+            },
+            &t,
+            cx.listener(|this, _, window, cx| this.open_instructions(window, cx)),
+        )
+        .into_any_element();
+        let delete_item = chats.current.map(|_| {
+            menu_item(
+                "chat-delete",
+                Some("trash-2"),
+                "Delete chat",
+                &t,
+                cx.listener(|this, _, _, cx| {
+                    this.chats.chat_menu_open = false;
+                    this.chats.confirm_delete = true;
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        });
+        let items: Vec<AnyElement> = std::iter::once(instructions_item)
+            .chain(delete_item)
+            .collect();
+        let badge = has_instructions.then(|| {
+            text_button(
+                "instructions-badge",
+                Some("scroll-text"),
+                "Instructions",
+                &t,
+                cx.listener(|this, _, window, cx| this.open_instructions(window, cx)),
+            )
+        });
         let right: AnyElement = match (chats.current, chats.confirm_delete) {
-            (None, _) => div().into_any_element(),
-            (Some(_), false) => div()
+            (_, false) => div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .children(badge)
                 .child(icon_button(
                     "chat-menu",
                     "ellipsis",
@@ -725,30 +1031,16 @@ impl Shell {
                 ))
                 .when(chats.chat_menu_open, |d| {
                     d.child(
-                        deferred(anchored().anchor(Corner::TopRight).child(
-                            div().mt(px(4.)).child(menu(
-                                &t,
-                                200.,
-                                vec![
-                                        menu_item(
-                                            "chat-delete",
-                                            Some("trash-2"),
-                                            "Delete chat",
-                                            &t,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.chats.chat_menu_open = false;
-                                                this.chats.confirm_delete = true;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .into_any_element(),
-                                    ],
-                            )),
-                        ))
+                        deferred(
+                            anchored()
+                                .anchor(Corner::TopRight)
+                                .child(div().mt(px(4.)).child(menu(&t, 200., items))),
+                        )
                         .with_priority(1),
                     )
                 })
                 .into_any_element(),
+            (None, true) => div().into_any_element(),
             (Some(id), true) => div()
                 .flex()
                 .items_center()
@@ -842,6 +1134,143 @@ impl Shell {
         .with_priority(1)
     }
 
+    /// How the next reply is asked for: the style, and thinking in the terms the model's
+    /// template reads.
+    fn sampling(&self, model: &Model) -> Sampling {
+        Sampling {
+            temperature: self.settings.style.temperature(),
+            thinking: thinking_arg(model.new.thinking, self.settings.effort),
+        }
+    }
+
+    fn set_answer(&mut self, effort: Option<Effort>, style: Option<Style>, cx: &mut Context<Self>) {
+        if let Some(effort) = effort {
+            self.settings.effort = effort;
+        }
+        if let Some(style) = style {
+            self.settings.style = style;
+        }
+        self.chats.answer_menu_open = false;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    fn answer_menu(&self, thinking: Option<Thinking>, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let (effort, style) = (self.settings.effort, self.settings.style);
+        let row = |id: &'static str,
+                   on: bool,
+                   label: &'static str,
+                   note: &'static str,
+                   cx: &mut Context<Self>,
+                   pick: (Option<Effort>, Option<Style>)| {
+            // The check is the cue, not color; a blank keeps the labels in line.
+            let mark = if on {
+                icon("check", 16., t.text).into_any_element()
+            } else {
+                div().size(px(16.)).flex_none().into_any_element()
+            };
+            menu_item(
+                id,
+                None,
+                div().flex().items_center().gap(px(8.)).child(mark).child(
+                    div().flex().flex_col().child(label).child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.text_muted)
+                            .child(note),
+                    ),
+                ),
+                &t,
+                cx.listener(move |this, _, _, cx| this.set_answer(pick.0, pick.1, cx)),
+            )
+            .py(px(4.))
+            .into_any_element()
+        };
+        let mut items: Vec<AnyElement> = Vec::new();
+        match thinking {
+            Some(Thinking::Switch) => {
+                items.push(heading(&t, "Thinking").into_any_element());
+                let thinks = effort != Effort::Off;
+                items.push(row(
+                    "think-on",
+                    thinks,
+                    "On",
+                    "Works it out before answering: better on hard questions, slower",
+                    cx,
+                    (Some(Effort::Normal), None),
+                ));
+                items.push(row(
+                    "think-off",
+                    !thinks,
+                    "Off",
+                    "Answers at once",
+                    cx,
+                    (Some(Effort::Off), None),
+                ));
+            }
+            Some(Thinking::Levels) => {
+                items.push(heading(&t, "Thinking").into_any_element());
+                items.push(row(
+                    "think-low",
+                    effort == Effort::Off,
+                    "Low",
+                    "A short look before answering: the fastest",
+                    cx,
+                    (Some(Effort::Off), None),
+                ));
+                items.push(row(
+                    "think-medium",
+                    effort == Effort::Normal,
+                    "Medium",
+                    "For most questions",
+                    cx,
+                    (Some(Effort::Normal), None),
+                ));
+                items.push(row(
+                    "think-high",
+                    effort == Effort::Deep,
+                    "High",
+                    "For hard problems: can think for minutes",
+                    cx,
+                    (Some(Effort::Deep), None),
+                ));
+            }
+            Some(Thinking::None) | None => {}
+        }
+        items.push(heading(&t, "Style").into_any_element());
+        items.push(row(
+            "style-precise",
+            style == Style::Precise,
+            "Precise",
+            "Facts and code: keeps to the likeliest answer",
+            cx,
+            (None, Some(Style::Precise)),
+        ));
+        items.push(row(
+            "style-balanced",
+            style == Style::Balanced,
+            "Balanced",
+            "For most chats",
+            cx,
+            (None, Some(Style::Balanced)),
+        ));
+        items.push(row(
+            "style-creative",
+            style == Style::Creative,
+            "Creative",
+            "Ideas and stories: more varied",
+            cx,
+            (None, Some(Style::Creative)),
+        ));
+        deferred(
+            anchored()
+                .anchor(Corner::BottomLeft)
+                .child(div().mb(px(4.)).child(menu(&t, 320., items))),
+        )
+        .with_priority(1)
+    }
+
     fn chat_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.theme;
         let mut banners = Vec::new();
@@ -926,6 +1355,84 @@ impl Shell {
                 .children(banners)
                 .into_any_element(),
         ]
+    }
+
+    /// The chat's instructions, open for editing.
+    fn instructions_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.chats.instructions_open {
+            return None;
+        }
+        let t = self.theme;
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(px(24.))
+                .pt(px(16.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(t.divider)
+                        .bg(t.panel)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Instructions for this chat"),
+                        )
+                        .child(secondary(
+                            &t,
+                            "The model reads these before every message: a role, a language, \
+                             how long to answer. They take part of the context. Leave empty \
+                             for none.",
+                        ))
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(t.divider)
+                                .bg(t.bg)
+                                .line_height(px(22.))
+                                .max_h(px(200.))
+                                .child(self.chats.instructions.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(button(
+                                    "instructions-save",
+                                    "Save",
+                                    ButtonKind::Primary,
+                                    &t,
+                                    cx.listener(|this, _, _, cx| this.save_instructions(cx)),
+                                ))
+                                .child(button(
+                                    "instructions-cancel",
+                                    "Cancel",
+                                    ButtonKind::Secondary,
+                                    &t,
+                                    cx.listener(|this, _, _, cx| this.close_instructions(cx)),
+                                ))
+                                .child(secondary(
+                                    &t,
+                                    "Enter saves, Shift+Enter adds a line. Applies from the next \
+                                     message.",
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn conversation(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1069,16 +1576,40 @@ impl Shell {
             )
             .ml(px(-6.))
         });
+        let idle = self.chats.reply.is_none();
+        let last = ix + 1 == self.chats.messages.len();
+        let again = (!user && last && idle).then(|| {
+            text_button(
+                ("again", id as u64),
+                Some("rotate-ccw"),
+                "Regenerate",
+                &t,
+                cx.listener(|this, _, _, cx| this.regenerate(cx)),
+            )
+        });
+        let editing = self.chats.editing == Some(id);
+        let edit = (user && idle && !editing).then(|| {
+            text_button(
+                ("edit", id as u64),
+                Some("pencil"),
+                "Edit",
+                &t,
+                cx.listener(move |this, _, window, cx| this.edit_message(id, window, cx)),
+            )
+            .mr(px(-6.))
+        });
         let footer =
-            (note.is_some() || copy.is_some()).then(|| {
+            (note.is_some() || copy.is_some() || again.is_some() || edit.is_some()).then(|| {
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .children(copy)
+                    .children(again)
                     .children(note.map(|(text, color)| {
                         div().text_size(px(12.)).text_color(color).child(text)
                     }))
+                    .children(edit)
             });
         let column = div().w_full().max_w(px(COLUMN)).flex().flex_col();
         let column = if user {
@@ -1090,7 +1621,7 @@ impl Shell {
                     .rounded(px(12.))
                     .bg(t.panel)
                     .border_1()
-                    .border_color(t.divider)
+                    .border_color(if editing { t.focus_ring } else { t.divider })
                     .child(body),
             )
         } else {
@@ -1124,10 +1655,20 @@ impl Shell {
         if parsed.len() >= PARSED_CAP && !parsed.contains_key(&id) {
             parsed.clear();
         }
-        let doc = parsed
-            .entry(id)
-            .or_insert_with(|| Rc::new(markdown::parse(text)))
-            .clone();
+        // Ids come back after deletes (SQLite reuses the highest one), so the text decides
+        // whether the parse still applies.
+        let hash = text_hash(text);
+        let entry = parsed.entry(id).or_insert_with(|| Parsed {
+            hash,
+            doc: Rc::new(markdown::parse(text)),
+        });
+        if entry.hash != hash {
+            *entry = Parsed {
+                hash,
+                doc: Rc::new(markdown::parse(text)),
+            };
+        }
+        let doc = entry.doc.clone();
         markdown_view::blocks(key, doc.blocks.iter(), t)
     }
 
@@ -1191,6 +1732,7 @@ impl Shell {
                     cx.listener(|this, _, _, cx| {
                         if this.chats.reply.is_none() {
                             this.chats.picking_model = !this.chats.picking_model;
+                            this.chats.answer_menu_open = false;
                             cx.notify();
                         }
                     }),
@@ -1199,6 +1741,30 @@ impl Shell {
                 .when(busy, |b| b.opacity(0.6)),
             )
             .when(self.chats.picking_model, |d| d.child(self.model_menu(cx)));
+        let thinking = self.chat_model().and_then(|m| m.new.thinking);
+        let answer = div()
+            .child(
+                text_button(
+                    "answer-options",
+                    Some("settings-2"),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(answer_label(thinking, &self.settings))
+                        .child(icon("chevron-down", 12., t.text_muted)),
+                    &t,
+                    cx.listener(|this, _, _, cx| {
+                        this.chats.answer_menu_open = !this.chats.answer_menu_open;
+                        this.chats.picking_model = false;
+                        cx.notify();
+                    }),
+                )
+                .text_color(t.text),
+            )
+            .when(self.chats.answer_menu_open, |d| {
+                d.child(self.answer_menu(thinking, cx))
+            });
         let hint = if busy {
             "Esc stops the reply"
         } else {
@@ -1225,6 +1791,29 @@ impl Shell {
                     .border_1()
                     .border_color(t.divider)
                     .bg(t.bg)
+                    .when(self.chats.editing.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(4.))
+                                .text_size(px(12.))
+                                .text_color(t.text_muted)
+                                .child(icon("pencil", 14., t.text_muted))
+                                .child(div().flex_1().min_w_0().child(
+                                    "Editing your message. Sending replaces it and everything \
+                                     after it.",
+                                ))
+                                .child(text_button(
+                                    "edit-cancel",
+                                    None,
+                                    "Cancel",
+                                    &t,
+                                    cx.listener(|this, _, _, cx| this.cancel_edit(cx)),
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .px(px(4.))
@@ -1237,6 +1826,7 @@ impl Shell {
                             .items_center()
                             .gap(px(8.))
                             .child(picker)
+                            .child(answer)
                             .child(
                                 div()
                                     .flex_1()
@@ -1396,24 +1986,44 @@ type Weak = gpui::WeakEntity<Shell>;
 async fn run_reply(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
-    text: String,
+    ask: Ask,
     model_id: i64,
+    sampling: Sampling,
     launch: (Launch, Option<Target>),
     cancel: Cancel,
 ) -> Outcome {
     let failed = |what: &str, error: &dyn std::fmt::Display| {
         Outcome::Failed(Some(format!("{what}: {error}.").into()))
     };
-    let Ok((db, chat_id)) = this.update(cx, |this, _| (this.db.clone(), this.chats.current)) else {
+    let Ok((db, chat_id, instructions)) = this.update(cx, |this, _| {
+        (
+            this.db.clone(),
+            this.chats.current,
+            this.chats.instructions_new.clone(),
+        )
+    }) else {
         return Outcome::Cancelled;
     };
 
+    let (from_seq, text) = match ask {
+        Ask::Send(text) => (None, Some(text)),
+        Ask::Again { from_seq } => (Some(from_seq), None),
+        Ask::Edit { from_seq, text } => (Some(from_seq), Some(text)),
+    };
     let chat_id = match chat_id {
         Some(id) => id,
-        None => match db.create_chat(title_for(&text), Some(model_id)).await {
+        None => match db
+            .create_chat(
+                title_for(text.as_deref().unwrap_or_default()),
+                Some(model_id),
+                instructions.as_deref(),
+            )
+            .await
+        {
             Ok(chat) => {
                 let id = chat.id;
                 let _ = this.update(cx, |this, cx| {
+                    this.chats.instructions_new = None;
                     this.chats.list.insert(0, chat);
                     if let Some(reply) = &mut this.chats.reply {
                         reply.chat_id = Some(id);
@@ -1429,14 +2039,22 @@ async fn run_reply(
             Err(error) => return failed("The chat could not be saved", &error),
         },
     };
-    let question = match db
-        .add_message(chat_id, Role::User, text, Status::Done)
-        .await
-    {
-        Ok(m) => m,
-        Err(error) => return failed("The message could not be saved", &error),
-    };
-    let _ = this.update(cx, |this, cx| this.show_message(question, cx));
+    if let Some(seq) = from_seq {
+        if let Err(error) = db.delete_messages_from(chat_id, seq).await {
+            return failed("The chat could not be saved", &error);
+        }
+        let _ = this.update(cx, |this, cx| this.drop_messages_from(chat_id, seq, cx));
+    }
+    if let Some(text) = text {
+        let question = match db
+            .add_message(chat_id, Role::User, text, Status::Done)
+            .await
+        {
+            Ok(m) => m,
+            Err(error) => return failed("The message could not be saved", &error),
+        };
+        let _ = this.update(cx, |this, cx| this.show_message(question, cx));
+    }
     let answer = match db
         .add_message(chat_id, Role::Assistant, String::new(), Status::Streaming)
         .await
@@ -1452,8 +2070,18 @@ async fn run_reply(
         }
         this.show_message(answer, cx);
     });
+    let instructions = this
+        .update(cx, |this, _| {
+            this.chats
+                .list
+                .iter()
+                .find(|c| c.id == chat_id)
+                .and_then(|c| c.instructions.clone())
+        })
+        .ok()
+        .flatten();
     let history = match db.messages(chat_id).await {
-        Ok(messages) => history(&messages),
+        Ok(messages) => history(instructions.as_deref(), &messages),
         Err(error) => return failed("The chat could not be read", &error),
     };
 
@@ -1470,6 +2098,7 @@ async fn run_reply(
             &this.net,
             server,
             &history,
+            sampling,
             move |delta| {
                 let _ = sender.unbounded_send(delta);
             },
@@ -1634,15 +2263,56 @@ mod tests {
 
     #[test]
     fn the_model_gets_the_conversation_without_empty_replies_or_thinking() {
-        let sent = history(&[
-            message(Role::User, "Hi", Status::Done),
-            message(Role::Assistant, "", Status::Failed),
-            message(Role::User, "Again", Status::Done),
-            message(Role::Assistant, "Half a rep", Status::Cancelled),
-            message(Role::Assistant, "", Status::Streaming),
-        ]);
+        let sent = history(
+            None,
+            &[
+                message(Role::User, "Hi", Status::Done),
+                message(Role::Assistant, "", Status::Failed),
+                message(Role::User, "Again", Status::Done),
+                message(Role::Assistant, "Half a rep", Status::Cancelled),
+                message(Role::Assistant, "", Status::Streaming),
+            ],
+        );
         let text: Vec<&str> = sent.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(text, ["Hi", "Again", "Half a rep"]);
+    }
+
+    #[test]
+    fn thinking_is_asked_for_in_the_terms_each_template_reads() {
+        assert_eq!(
+            thinking_arg(Some(Thinking::Switch), Effort::Off),
+            ThinkingArg::Enabled(false)
+        );
+        assert_eq!(
+            thinking_arg(Some(Thinking::Switch), Effort::Deep),
+            ThinkingArg::Enabled(true)
+        );
+        assert_eq!(
+            thinking_arg(Some(Thinking::Levels), Effort::Off),
+            ThinkingArg::Effort("low")
+        );
+        assert_eq!(
+            thinking_arg(Some(Thinking::Levels), Effort::Deep),
+            ThinkingArg::Effort("high")
+        );
+        // Not read yet, or nothing to set: the template decides.
+        assert_eq!(thinking_arg(None, Effort::Off), ThinkingArg::Default);
+        assert_eq!(
+            thinking_arg(Some(Thinking::None), Effort::Deep),
+            ThinkingArg::Default
+        );
+    }
+
+    #[test]
+    fn instructions_come_first_as_a_system_message() {
+        let sent = history(
+            Some("Answer in one word."),
+            &[message(Role::User, "Hi", Status::Done)],
+        );
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].role, runtime::Role::System);
+        assert_eq!(sent[0].content, "Answer in one word.");
+        assert_eq!(sent[1].role, runtime::Role::User);
     }
 
     #[test]

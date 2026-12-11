@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use net::{Cancel, Download, DownloadError, Net, Progress};
 
-pub use chat::{ChatError, Delta, Finished, Message, Role, reply};
+pub use chat::{ChatError, Delta, Finished, Message, Role, Sampling, ThinkingArg, reply};
 pub use models::{ModelDownloadError, PICKS, Pick, download_model};
 pub use package::{Backend, CPU, Package, VULKAN, for_machine};
 pub use planner::{Gpu, Plan, PlanError, Target, estimate, plan};
@@ -286,6 +286,10 @@ pub(crate) mod tests {
             &net,
             &server,
             &ask("Say hello in five words. /no_think"),
+            Sampling {
+                temperature: 0.7,
+                thinking: ThinkingArg::Enabled(false),
+            },
             move |d| {
                 if let Delta::Content(t) = d {
                     seen.lock().unwrap().push_str(&t);
@@ -306,6 +310,10 @@ pub(crate) mod tests {
             &net,
             &server,
             &ask("Count from 1 to 2000, one number per line. /no_think"),
+            Sampling {
+                temperature: 0.7,
+                thinking: ThinkingArg::Enabled(false),
+            },
             move |_| {
                 let mut n = seen.lock().unwrap();
                 *n += 1;
@@ -327,6 +335,10 @@ pub(crate) mod tests {
             &net,
             &server,
             &ask("Say OK. /no_think"),
+            Sampling {
+                temperature: 0.7,
+                thinking: ThinkingArg::Enabled(false),
+            },
             move |_| {
                 mark.lock().unwrap().get_or_insert(asked.elapsed());
             },

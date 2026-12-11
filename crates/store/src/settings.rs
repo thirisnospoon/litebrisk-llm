@@ -30,6 +30,41 @@ pub enum RunOn {
     Processor,
 }
 
+/// How much a model that can think is asked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// No thinking where it can be turned off; the lowest effort where it cannot.
+    Off,
+    /// The model's own default.
+    #[default]
+    Normal,
+    /// The most thinking the model offers: slower, for hard questions.
+    Deep,
+}
+
+/// How freely a model writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    /// Sticks to the likeliest words: facts and code.
+    Precise,
+    #[default]
+    Balanced,
+    /// More varied: ideas, stories, rewording.
+    Creative,
+}
+
+impl Style {
+    pub fn temperature(self) -> f64 {
+        match self {
+            Style::Precise => 0.2,
+            Style::Balanced => 0.7,
+            Style::Creative => 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -41,6 +76,8 @@ pub struct Settings {
     pub memory_limit_gb: Option<u32>,
     /// The context length, in tokens; `None` for the longest that fits.
     pub context_tokens: Option<u32>,
+    pub effort: Effort,
+    pub style: Style,
     /// Keys this version does not know, kept so that saving does not drop what a newer
     /// version wrote.
     #[serde(flatten)]

@@ -82,6 +82,50 @@ impl Shell {
                 this.models.loaded = true;
                 cx.notify();
                 this.estimate_next(cx);
+                this.read_thinking(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Models listed before the app read what their templates allow about thinking: read
+    /// it from each header once and record it.
+    fn read_thinking(&mut self, cx: &mut Context<Self>) {
+        let unread: Vec<(i64, String)> = self
+            .models
+            .rows
+            .iter()
+            .filter(|r| r.model.new.thinking.is_none() && r.file == FileState::Present)
+            .map(|r| (r.model.id, r.model.new.path.clone()))
+            .collect();
+        if unread.is_empty() {
+            return;
+        }
+        let db = self.db.clone();
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    unread
+                        .into_iter()
+                        .filter_map(|(id, path)| {
+                            let thinking = store::inspect(Path::new(&path)).ok()?.thinking?;
+                            Some((id, thinking))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            for &(id, thinking) in &read {
+                // Not recorded means it is read again next start; nothing else depends on it.
+                let _ = db.set_model_thinking(id, thinking).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                for (id, thinking) in read {
+                    if let Some(row) = this.models.rows.iter_mut().find(|r| r.model.id == id) {
+                        row.model.new.thinking = Some(thinking);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

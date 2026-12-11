@@ -7,10 +7,14 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::models::{Model, NewModel, Ownership};
+use crate::models::{Model, NewModel, Ownership, Thinking};
 
 /// Schema versions in order; `PRAGMA user_version` counts how many have been applied.
-const MIGRATIONS: &[&str] = &[include_str!("schema/1.sql"), include_str!("schema/2.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema/1.sql"),
+    include_str!("schema/2.sql"),
+    include_str!("schema/3.sql"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -130,8 +134,8 @@ impl Db {
             }
             tx.execute(
                 "INSERT INTO models (path, ownership, size_bytes, modified_at, header_bytes, name,
-                     architecture, size_label, file_type, context_length, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, unixepoch())",
+                     architecture, size_label, file_type, context_length, thinking, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, unixepoch())",
                 params![
                     model.path,
                     model.ownership.as_str(),
@@ -143,12 +147,29 @@ impl Db {
                     model.size_label,
                     model.file_type,
                     model.context_length,
+                    model.thinking.map(Thinking::as_str),
                 ],
             )?;
             let id = tx.last_insert_rowid();
             let added = tx.query_row(&format!("{SELECT_MODEL} WHERE id = ?1"), [id], model_row)?;
             tx.commit()?;
             Ok(Added::New(added))
+        })
+    }
+
+    /// Records what a model's template lets the app set about its thinking, for a model
+    /// listed before the app read it.
+    pub fn set_model_thinking(
+        &self,
+        id: i64,
+        thinking: Thinking,
+    ) -> impl Future<Output = Result<(), DbError>> + use<> {
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE models SET thinking = ?2 WHERE id = ?1",
+                params![id, thinking.as_str()],
+            )?;
+            Ok(())
         })
     }
 
@@ -162,7 +183,7 @@ impl Db {
 }
 
 const SELECT_MODEL: &str = "SELECT id, path, ownership, size_bytes, modified_at, header_bytes, \
-     name, architecture, size_label, file_type, context_length, added_at FROM models";
+     name, architecture, size_label, file_type, context_length, added_at, thinking FROM models";
 
 fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
     let ownership: String = row.get(2)?;
@@ -185,6 +206,18 @@ fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
             size_label: row.get(8)?,
             file_type: row.get(9)?,
             context_length: row.get(10)?,
+            thinking: row
+                .get::<_, Option<String>>(12)?
+                .map(|t| {
+                    Thinking::parse(&t).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            12,
+                            rusqlite::types::Type::Text,
+                            "unknown thinking".into(),
+                        )
+                    })
+                })
+                .transpose()?,
         },
         added_at: row.get(11)?,
     })
@@ -259,6 +292,7 @@ mod tests {
             size_label: Some("0.6B".into()),
             file_type: Some("Q8_0".into()),
             context_length: Some(40960),
+            thinking: Some(Thinking::Switch),
         }
     }
 
@@ -297,6 +331,21 @@ mod tests {
 
         block_on(db.remove_model(b.id)).unwrap();
         assert_eq!(block_on(db.models()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_a_model_can_think_is_filled_in_later_for_older_rows() {
+        let dir = TestDir::new();
+        let db = Db::open(&dir.path().join("app.sqlite3")).unwrap();
+        let mut old = new_model("D:\\m\\old.gguf");
+        old.thinking = None;
+        let Added::New(old) = block_on(db.add_model(old)).unwrap() else {
+            panic!("expected a new row");
+        };
+        assert_eq!(old.new.thinking, None);
+        block_on(db.set_model_thinking(old.id, Thinking::Levels)).unwrap();
+        let listed = block_on(db.models()).unwrap();
+        assert_eq!(listed[0].new.thinking, Some(Thinking::Levels));
     }
 
     #[test]

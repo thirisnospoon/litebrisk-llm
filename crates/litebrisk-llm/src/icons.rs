@@ -29,6 +29,8 @@ icons![
     "message-square",
     "pencil",
     "plus",
+    "rotate-ccw",
+    "scroll-text",
     "settings-2",
     "stop-solid",
     "trash-2",

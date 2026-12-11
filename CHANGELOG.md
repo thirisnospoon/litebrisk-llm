@@ -44,6 +44,13 @@ Nothing released yet.
   app closes is marked as such. The runtime starts with the first message and stops after
   30 minutes without one; the chat shows how much memory the model takes. If the runtime
   stops unexpectedly, the chat says so and shows its last log lines.
+- Regenerate under the last reply asks the model again. Edit under a message you sent puts
+  it back in the message box; sending replaces it and everything after it.
+- Instructions for a chat, from the chat menu: a role, a language, how long to answer. The
+  model reads them before every message.
+- The message box sets how the model answers. Thinking: on or off for Qwen3, low, medium
+  or high for gpt-oss, and not shown for models whose thinking cannot be changed. Style:
+  Precise, Balanced or Creative.
 - The app has its icon in the window, the taskbar and File Explorer.
 - With no model yet, the app offers the models that fit this computer, from nine: Qwen3
   0.6B to 32B, Phi-4 mini and gpt-oss 20B, each with what it needs from this computer
