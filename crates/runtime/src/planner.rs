@@ -48,6 +48,8 @@ pub enum PlanError {
     Unreadable,
     #[error("the memory planner's answer could not be read")]
     Unexpected,
+    #[error("the start of the file could not be laid out for the memory planner: {0}")]
+    Scratch(io::Error),
 }
 
 /// What a plan is for.

@@ -13,6 +13,9 @@ use crate::Server;
 /// prompt on a slow processor can take minutes before the first one.
 const IDLE: Duration = Duration::from_secs(300);
 const TOP_P: f64 = 0.95;
+/// Thinking at a low temperature goes round in circles: Qwen3 and others ask for at least
+/// this while the model thinks, whatever style the answer is in.
+const THINKING_TEMPERATURE: f64 = 0.6;
 
 /// How the model is asked to answer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,8 +29,9 @@ pub struct Sampling {
 pub enum ThinkingArg {
     /// Nothing: the template's own default.
     Default,
-    /// `enable_thinking` (Qwen3).
-    Enabled(bool),
+    /// `enable_thinking` (Qwen3), with at most `budget` tokens of thinking when on; the
+    /// server ends the thinking there and the model answers.
+    Enabled { on: bool, budget: Option<u32> },
     /// `reasoning_effort` (gpt-oss): "low", "medium" or "high".
     Effort(&'static str),
 }
@@ -36,8 +40,24 @@ impl ThinkingArg {
     fn kwargs(self) -> Option<Value> {
         match self {
             ThinkingArg::Default => None,
-            ThinkingArg::Enabled(on) => Some(serde_json::json!({ "enable_thinking": on })),
+            ThinkingArg::Enabled { on, .. } => Some(serde_json::json!({ "enable_thinking": on })),
             ThinkingArg::Effort(level) => Some(serde_json::json!({ "reasoning_effort": level })),
+        }
+    }
+
+    /// Whether the model is asked to think. With the template's default it may, but the
+    /// app cannot tell.
+    fn thinks(self) -> bool {
+        matches!(
+            self,
+            ThinkingArg::Enabled { on: true, .. } | ThinkingArg::Effort(_)
+        )
+    }
+
+    fn budget(self) -> Option<u32> {
+        match self {
+            ThinkingArg::Enabled { on: true, budget } => budget,
+            _ => None,
         }
     }
 }
@@ -62,6 +82,13 @@ pub enum Delta {
     /// Text the model marked as its thinking, kept apart by the runtime.
     Reasoning(String),
     Content(String),
+    /// How far the server has read the conversation before it starts the reply: `done` of
+    /// `total` tokens, `cached` of which it had read before.
+    Reading {
+        done: u32,
+        total: u32,
+        cached: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +96,8 @@ pub struct Finished {
     /// The context filled up before the model finished.
     pub cut_short: bool,
     pub tokens_per_second: Option<f64>,
+    /// Tokens of the context the conversation and the reply take.
+    pub context_used: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +173,9 @@ struct Request<'a> {
     top_p: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget_tokens: Option<u32>,
+    return_progress: bool,
 }
 
 fn request(messages: &[Message], sampling: Sampling) -> Request<'_> {
@@ -151,9 +183,15 @@ fn request(messages: &[Message], sampling: Sampling) -> Request<'_> {
         messages,
         stream: true,
         // Out-of-range values come only from a bug; the server would refuse them.
-        temperature: sampling.temperature.clamp(0.0, 2.0),
+        temperature: if sampling.thinking.thinks() {
+            sampling.temperature.clamp(THINKING_TEMPERATURE, 2.0)
+        } else {
+            sampling.temperature.clamp(0.0, 2.0)
+        },
         top_p: TOP_P,
         chat_template_kwargs: sampling.thinking.kwargs(),
+        thinking_budget_tokens: sampling.thinking.budget(),
+        return_progress: true,
     }
 }
 
@@ -179,6 +217,15 @@ fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta)) -> bool 
         state.error = Some(message.chars().take(500).collect());
         return false;
     }
+    let progress = &event["prompt_progress"];
+    let count = |key: &str| progress[key].as_u64().and_then(|n| u32::try_from(n).ok());
+    if let (Some(done), Some(total)) = (count("processed"), count("total")) {
+        on_delta(Delta::Reading {
+            done: done.min(total),
+            total,
+            cached: count("cache").unwrap_or(0).min(total),
+        });
+    }
     let choice = &event["choices"][0];
     let delta = &choice["delta"];
     if let Some(text) = delta["reasoning_content"]
@@ -196,6 +243,11 @@ fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta)) -> bool 
             tokens_per_second: event["timings"]["predicted_per_second"]
                 .as_f64()
                 .filter(|t| t.is_finite() && *t >= 0.),
+            context_used: ["prompt_n", "cache_n", "predicted_n"]
+                .iter()
+                .map(|key| event["timings"][key].as_u64())
+                .sum::<Option<u64>>()
+                .and_then(|n| u32::try_from(n).ok()),
         });
     }
     true
@@ -213,19 +265,42 @@ mod tests {
             role: Role::User,
             content: "Hi".into(),
         }];
-        let body = |thinking| {
+        let at = |temperature, thinking| {
             let r = request(
                 &messages,
                 Sampling {
-                    temperature: 9.0,
+                    temperature,
                     thinking,
                 },
             );
             serde_json::to_value(r).unwrap()
         };
-        let off = body(ThinkingArg::Enabled(false));
+        let body = |thinking| at(9.0, thinking);
+        let off = body(ThinkingArg::Enabled {
+            on: false,
+            budget: Some(5),
+        });
         assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(off["temperature"], 2.0);
+        assert!(off.get("thinking_budget_tokens").is_none());
+        let short = body(ThinkingArg::Enabled {
+            on: true,
+            budget: Some(1024),
+        });
+        assert_eq!(short["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(short["thinking_budget_tokens"], 1024);
+        // A precise answer still thinks warm enough not to loop.
+        assert_eq!(at(0.2, ThinkingArg::Effort("low"))["temperature"], 0.6);
+        assert_eq!(
+            at(
+                0.2,
+                ThinkingArg::Enabled {
+                    on: false,
+                    budget: None
+                }
+            )["temperature"],
+            0.2
+        );
         let high = body(ThinkingArg::Effort("high"));
         assert_eq!(high["chat_template_kwargs"]["reasoning_effort"], "high");
         assert!(
@@ -255,7 +330,7 @@ mod tests {
             "",
             r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"reasoning_content":"Okay"}}]}"#,
             r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":"Hi"}}]}"#,
-            r#"data: {"choices":[{"finish_reason":"stop","index":0,"delta":{}}],"timings":{"predicted_per_second":48.29}}"#,
+            r#"data: {"choices":[{"finish_reason":"stop","index":0,"delta":{}}],"timings":{"cache_n":0,"prompt_n":616,"predicted_n":15,"predicted_per_second":48.29}}"#,
             "data: [DONE]",
             r#"data: {"choices":[{"delta":{"content":"after the end"}}]}"#,
         ]);
@@ -268,8 +343,32 @@ mod tests {
             state.finish,
             Some(Finished {
                 cut_short: false,
-                tokens_per_second: Some(48.29)
+                tokens_per_second: Some(48.29),
+                context_used: Some(631),
             })
+        );
+    }
+
+    #[test]
+    fn reading_progress_comes_before_the_reply() {
+        let (_, deltas) = run(&[
+            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"role":"assistant","content":null}}],"prompt_progress":{"total":616,"cache":100,"processed":300,"time_ms":0}}"#,
+            r#"data: {"choices":[],"prompt_progress":{"total":616,"cache":0,"processed":9999}}"#,
+        ]);
+        assert_eq!(
+            deltas,
+            [
+                Delta::Reading {
+                    done: 300,
+                    total: 616,
+                    cached: 100
+                },
+                Delta::Reading {
+                    done: 616,
+                    total: 616,
+                    cached: 0
+                },
+            ]
         );
     }
 

@@ -13,7 +13,7 @@ pub use chats::{Chat, Message, MessageUpdate, Role, Status};
 pub use db::{Added, Db, DbError};
 pub use folder::{DataFolder, Environment, FolderError, Source};
 pub use lock::{FolderLock, LockError};
-pub use models::{ImportError, Model, NewModel, Ownership, Thinking, inspect};
+pub use models::{ImportError, MAX_LABEL, Model, NewModel, Ownership, Thinking, inspect};
 pub use settings::{
     Appearance, Effort, Loaded, RunOn, Settings, SettingsError, SettingsProblem, SettingsWriter,
     Style,

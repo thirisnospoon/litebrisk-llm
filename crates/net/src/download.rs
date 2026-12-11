@@ -184,12 +184,20 @@ async fn discard(part: &PathBuf, error: DownloadError) -> DownloadError {
 }
 
 fn network(host: &str, error: &reqwest::Error) -> DownloadError {
-    let reason = if error.is_timeout() {
+    DownloadError::Network {
+        host: host.to_owned(),
+        reason: network_reason(error),
+    }
+}
+
+/// What went wrong with a request, in words a person can act on.
+pub(crate) fn network_reason(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
         "no data arrived for 30 seconds".to_owned()
     } else if error.is_connect() {
         "could not connect; check the internet connection and any proxy".to_owned()
     } else if error.is_redirect() {
-        "it redirected to a host downloads are not allowed from".to_owned()
+        "it redirected to a host the app may not use".to_owned()
     } else {
         let mut text = error.to_string();
         let mut source = std::error::Error::source(error);
@@ -198,12 +206,8 @@ fn network(host: &str, error: &reqwest::Error) -> DownloadError {
             source = inner.source();
         }
         text
-    };
-    DownloadError::Network {
-        host: host.to_owned(),
-        reason,
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

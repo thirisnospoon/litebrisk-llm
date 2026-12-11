@@ -1,22 +1,23 @@
 //! Chats: the list of chats, the conversation, and the runtime that answers it
 //! (docs/adr/0002-inference-runtime.md).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use futures::channel::oneshot;
+use futures::future::{Either, FutureExt, Shared};
 use gpui::{
-    AnyElement, AppContext, Context, Corner, Entity, FontWeight, InteractiveElement, IntoElement,
-    ListAlignment, ListState, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, anchored, deferred, div, list, prelude::FluentBuilder, px, relative,
-    uniform_list,
+    AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ListAlignment, ListState, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, list, prelude::FluentBuilder, px, relative, uniform_list,
 };
-use net::{Cancel, LocalError};
+use net::{Cancel, LocalError, Progress};
 use runtime::{
-    ChatError, Delta, Exited, Launch, Sampling, Server, StartError, Target, ThinkingArg,
+    ChatError, Delta, Exited, Launch, Sampling, Server, Stage, StartError, Target, ThinkingArg,
 };
 use store::{Chat, Effort, Message, MessageUpdate, Model, Role, Status, Style, Thinking};
 
@@ -29,7 +30,8 @@ use crate::shell::{SettingsSection, Shell, secondary};
 use crate::text_area::{Submitted, TextArea};
 use crate::theme::Theme;
 use crate::widgets::{
-    ButtonKind, button, heading, icon_button, menu, menu_item, nav_item, text_button, tooltip,
+    ButtonKind, Opens, button, floating, icon_button, menu, menu_item, nav_item, popover, segment,
+    segments, text_button, tooltip,
 };
 
 /// The runtime holds the model in memory; after this long without a message it stops and
@@ -47,6 +49,9 @@ pub(crate) struct Chats {
     current: Option<i64>,
     messages: Vec<Message>,
     view: ListState,
+    /// The person scrolled away from the end; until they scroll back, new text does not
+    /// pull the conversation down.
+    scrolled_up: Rc<Cell<bool>>,
     /// Bumped when another chat is shown, so a late load of the previous one is dropped.
     shown: u64,
     /// The model a new chat runs on.
@@ -59,8 +64,12 @@ pub(crate) struct Chats {
     server_generation: u64,
     /// Bumped by every reply, so only the last one's idle timer stops the server.
     idle_generation: u64,
+    /// When the idle time last started.
+    idle_since: Instant,
     picking_model: bool,
     answer_menu_open: bool,
+    /// Where the press that last closed a popover was (see [`Shell::closed_by`]).
+    dismissed_by: Option<(Popup, gpui::Point<gpui::Pixels>)>,
     thinking_open: HashSet<i64>,
     problem: Option<SharedString>,
     confirm_delete: bool,
@@ -81,15 +90,29 @@ pub(crate) struct Chats {
     parsed: RefCell<HashMap<i64, Parsed>>,
     /// The reply being written, parsed as it grows.
     live: RefCell<Option<(i64, markdown::Stream)>>,
+    /// How much of the context the chat took when it was last sent: the chat, the tokens it
+    /// took and the context's size.
+    context_used: Option<(i64, u32, u32)>,
     _composer: [Subscription; 3],
 }
 
 /// What the request says about thinking, in the terms the model's template reads.
+/// Thinking budgets for models that can only turn thinking on or off, in tokens.
+const LOW_THINKING: u32 = 1024;
+const MEDIUM_THINKING: u32 = 4096;
+
 fn thinking_arg(thinking: Option<Thinking>, effort: Effort) -> ThinkingArg {
     match thinking {
-        Some(Thinking::Switch) => ThinkingArg::Enabled(effort != Effort::Off),
+        Some(Thinking::Switch) => ThinkingArg::Enabled {
+            on: effort != Effort::Off,
+            budget: match effort {
+                Effort::Low => Some(LOW_THINKING),
+                Effort::Normal => Some(MEDIUM_THINKING),
+                Effort::Off | Effort::Deep => None,
+            },
+        },
         Some(Thinking::Levels) => ThinkingArg::Effort(match effort {
-            Effort::Off => "low",
+            Effort::Off | Effort::Low => "low",
             Effort::Normal => "medium",
             Effort::Deep => "high",
         }),
@@ -106,15 +129,41 @@ fn answer_label(thinking: Option<Thinking>, settings: &store::Settings) -> Share
     };
     let think = match (thinking, settings.effort) {
         (Some(Thinking::Switch), Effort::Off) => Some("no thinking"),
-        (Some(Thinking::Switch), _) => Some("thinking"),
-        (Some(Thinking::Levels), Effort::Off) => Some("low thinking"),
-        (Some(Thinking::Levels), Effort::Normal) => Some("medium thinking"),
-        (Some(Thinking::Levels), Effort::Deep) => Some("high thinking"),
+        (Some(_), Effort::Off | Effort::Low) => Some("low thinking"),
+        (Some(_), Effort::Normal) => Some("medium thinking"),
+        (Some(_), Effort::Deep) => Some("high thinking"),
         _ => None,
     };
     match think {
         Some(think) => format!("{style}, {think}").into(),
         None => style.into(),
+    }
+}
+
+/// What a model is, for its tooltip: the file's own name, and its size and quantization.
+fn model_hint(m: &Model) -> String {
+    let mut hint = m.new.name.clone();
+    for part in [m.new.size_label.as_deref(), m.new.file_type.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        hint.push_str(", ");
+        hint.push_str(part);
+    }
+    if let Some(file) = std::path::Path::new(&m.new.path).file_name() {
+        hint.push('\n');
+        hint.push_str(&file.to_string_lossy());
+    }
+    hint
+}
+
+/// See [`Shell::keep_at_end`]; apart so it can run while the reply is borrowed.
+fn keep_at_end(view: &ListState, scrolled_up: &Cell<bool>) {
+    if !scrolled_up.get() {
+        view.scroll_to(gpui::ListOffset {
+            item_ix: view.item_count(),
+            offset_in_item: px(0.),
+        });
     }
 }
 
@@ -129,6 +178,14 @@ fn text_hash(text: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The popovers of the chat page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Popup {
+    Model,
+    Answer,
+    Chat,
 }
 
 /// What a reply answers.
@@ -148,20 +205,36 @@ struct Reply {
     cancel: Cancel,
     phase: Phase,
     last_save: Instant,
+    /// How much text the loop check had seen.
+    checked: usize,
+    /// It was stopped because the model kept writing the same text.
+    looped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Saving,
     Loading,
+    /// The runtime reads the conversation before it answers; the percent done.
+    Reading(u8),
     Thinking,
     Writing,
 }
+
+/// A read shorter than this is over before a percentage could be read.
+const READING_SHOWN: u32 = 1024;
+/// The loop check looks at the reply again after this many more bytes.
+const LOOP_CHECK_EVERY: usize = 256;
 
 enum ServerState {
     Stopped,
     Starting {
         model_id: i64,
+        /// Stops the load.
+        cancel: Cancel,
+        /// Resolves when the load ends, however it ends. A reply and the warm-up started
+        /// by typing wait on the same load.
+        done: Shared<oneshot::Receiver<StartEnd>>,
     },
     Ready {
         model_id: i64,
@@ -187,7 +260,10 @@ impl Chats {
         let composer = cx.new(|cx| TextArea::new("Ask anything".into(), theme, cx));
         let submitted = cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx));
         // The Send button follows whether there is text.
-        let edited = cx.observe(&composer, |_, _, cx| cx.notify());
+        let edited = cx.observe(&composer, |this, _, cx| {
+            this.warm_up(cx);
+            cx.notify();
+        });
         let instructions = cx.new(|cx| {
             TextArea::new(
                 "For example: Answer briefly, in Ukrainian. You are a patient tutor.".into(),
@@ -198,12 +274,18 @@ impl Chats {
         let saved = cx.subscribe(&instructions, |this, _, _: &Submitted, cx| {
             this.save_instructions(cx)
         });
+        let view = ListState::new(0, ListAlignment::Bottom, px(400.));
+        let scrolled_up = Rc::new(Cell::new(false));
+        let seen = scrolled_up.clone();
+        // The list itself is borrowed while this runs, so it only records what it is told.
+        view.set_scroll_handler(move |event, _, _| seen.set(event.is_scrolled));
         Self {
             list: Vec::new(),
             loaded: false,
             current: None,
             messages: Vec::new(),
-            view: ListState::new(0, ListAlignment::Bottom, px(400.)),
+            view,
+            scrolled_up,
             shown: 0,
             model_for_new: None,
             composer,
@@ -211,8 +293,10 @@ impl Chats {
             server: ServerState::Stopped,
             server_generation: 0,
             idle_generation: 0,
+            idle_since: Instant::now(),
             picking_model: false,
             answer_menu_open: false,
+            dismissed_by: None,
             thinking_open: HashSet::new(),
             problem: None,
             confirm_delete: false,
@@ -225,6 +309,7 @@ impl Chats {
             show_log: false,
             parsed: RefCell::new(HashMap::new()),
             live: RefCell::new(None),
+            context_used: None,
             _composer: [submitted, edited, saved],
         }
     }
@@ -257,11 +342,7 @@ fn history(instructions: Option<&str>, messages: &[Message]) -> Vec<runtime::Mes
                 .iter()
                 .filter(|m| !m.content.trim().is_empty())
                 .map(|m| runtime::Message {
-                    role: match m.role {
-                        Role::System => runtime::Role::System,
-                        Role::User => runtime::Role::User,
-                        Role::Assistant => runtime::Role::Assistant,
-                    },
+                    role: runtime_role(m.role),
                     content: m.content.clone(),
                 }),
         )
@@ -304,6 +385,7 @@ impl Shell {
         chats.shown += 1;
         chats.messages.clear();
         chats.view.reset(0);
+        chats.scrolled_up.set(false);
         let shown = chats.shown;
         let messages = self.db.messages(id);
         cx.spawn(async move |this, cx| {
@@ -315,6 +397,7 @@ impl Shell {
                 match result {
                     Ok(messages) => {
                         this.chats.view.reset(messages.len());
+                        this.chats.scrolled_up.set(false);
                         this.chats.messages = messages;
                     }
                     Err(error) => {
@@ -343,6 +426,7 @@ impl Shell {
         chats.shown += 1;
         chats.messages.clear();
         chats.view.reset(0);
+        chats.scrolled_up.set(false);
         chats.confirm_delete = false;
         chats.chat_menu_open = false;
         chats.picking_model = false;
@@ -487,6 +571,7 @@ impl Shell {
             self.chats.thinking_open.remove(&gone.id);
         }
         self.chats.view.splice(at..len, 0);
+        self.keep_at_end();
         cx.notify();
     }
 
@@ -542,7 +627,7 @@ impl Shell {
             reply.cancel.cancel();
         }
         let runs_it = match &self.chats.server {
-            ServerState::Starting { model_id } | ServerState::Ready { model_id, .. } => {
+            ServerState::Starting { model_id, .. } | ServerState::Ready { model_id, .. } => {
                 *model_id == id
             }
             _ => false,
@@ -568,7 +653,7 @@ impl Shell {
             reply.cancel.cancel();
         }
         let runs_it = match &self.chats.server {
-            ServerState::Starting { model_id } | ServerState::Ready { model_id, .. } => {
+            ServerState::Starting { model_id, .. } | ServerState::Ready { model_id, .. } => {
                 *model_id == id
             }
             _ => false,
@@ -580,12 +665,88 @@ impl Shell {
 
     fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.chats.server_generation += 1;
-        if let ServerState::Ready { server, .. } =
-            std::mem::replace(&mut self.chats.server, ServerState::Stopped)
-        {
-            server.stop();
+        match std::mem::replace(&mut self.chats.server, ServerState::Stopped) {
+            ServerState::Ready { server, .. } => server.stop(),
+            ServerState::Starting { cancel, .. } => cancel.cancel(),
+            ServerState::Stopped | ServerState::Crashed { .. } => {}
         }
         cx.notify();
+    }
+
+    /// Starts loading `model_id`, stopping whatever runs now. Returns the wait for it.
+    fn start_server(
+        &mut self,
+        model_id: i64,
+        launch: (Launch, Option<Target>),
+        cx: &mut Context<Self>,
+    ) -> Shared<oneshot::Receiver<StartEnd>> {
+        self.stop_server(cx);
+        let cancel = Cancel::new();
+        let (sender, done) = oneshot::channel();
+        let done = done.shared();
+        self.chats.server = ServerState::Starting {
+            model_id,
+            cancel: cancel.clone(),
+            done: done.clone(),
+        };
+        let generation = self.chats.server_generation;
+        cx.spawn(async move |this, cx| {
+            let end = load(&this, cx, model_id, launch, &cancel, generation).await;
+            let _ = sender.send(end);
+        })
+        .detach();
+        cx.notify();
+        done
+    }
+
+    /// Loads the chat's model while a message is being typed, so that it is ready, or
+    /// nearly, when it is sent. Unsent, it unloads after the same idle time as after a
+    /// reply. Nothing loads after the runtime stopped on its own: that waits for a message.
+    fn warm_up(&mut self, cx: &mut Context<Self>) {
+        if self.chats.reply.is_some() || self.chats.composer.read(cx).text().trim().is_empty() {
+            return;
+        }
+        let Some(model) = self.chat_model().cloned() else {
+            return;
+        };
+        match &self.chats.server {
+            ServerState::Ready { model_id, .. } if *model_id == model.id => {
+                // Typing counts as use: the idle time starts again, at most once a minute.
+                if self.chats.idle_since.elapsed() >= Duration::from_secs(60) {
+                    self.stop_when_idle(cx);
+                }
+                return;
+            }
+            ServerState::Starting { model_id, .. } if *model_id == model.id => return,
+            ServerState::Crashed { .. } => return,
+            _ => {}
+        }
+        if let Some(launch) = self.launch_for(&model) {
+            // The load runs on its own; whoever sends next joins it.
+            drop(self.start_server(model.id, launch, cx));
+        }
+    }
+
+    /// What starting `model` takes, or `None` without a runtime.
+    fn launch_for(&self, model: &Model) -> Option<(Launch, Option<Target>)> {
+        let RuntimeState::Installed(runtime_dir) = &self.runtime else {
+            return None;
+        };
+        let planned = self.planned_context(model.id);
+        // My models has not planned this model yet: plan it before it loads.
+        let target = match planned {
+            Some(_) => None,
+            None => self.model_memory().map(|m| self.plan_target(model, m)),
+        };
+        let launch = Launch {
+            runtime: runtime_dir.clone(),
+            model: PathBuf::from(&model.new.path),
+            model_size: model.new.size_bytes,
+            context: planned.unwrap_or(FALLBACK_CONTEXT),
+            cpu_only: self.cpu_only(),
+            key_dir: self.folder_root().to_path_buf(),
+        };
+        Some((launch, target))
     }
 
     /// Stops the reply being written, or closes the model list. Bound to Esc.
@@ -637,10 +798,9 @@ impl Shell {
             cx.notify();
             return;
         };
-        let RuntimeState::Installed(runtime_dir) = &self.runtime else {
+        let Some(launch) = self.launch_for(&model) else {
             return;
         };
-        let runtime_dir = runtime_dir.clone();
         if !matches!(ask, Ask::Again { .. }) {
             self.chats
                 .composer
@@ -657,26 +817,13 @@ impl Shell {
             cancel: cancel.clone(),
             phase: Phase::Saving,
             last_save: Instant::now(),
+            checked: 0,
+            looped: false,
         });
         cx.notify();
-        let planned = self.planned_context(model.id);
-        // My models has not planned this model yet: plan it before it loads.
-        let target = match planned {
-            Some(_) => None,
-            None => self.model_memory().map(|m| self.plan_target(&model, m)),
-        };
-        let launch = Launch {
-            runtime: runtime_dir,
-            model: PathBuf::from(&model.new.path),
-            model_size: model.new.size_bytes,
-            context: planned.unwrap_or(FALLBACK_CONTEXT),
-            cpu_only: self.cpu_only(),
-            key_dir: self.folder_root().to_path_buf(),
-        };
         let sampling = self.sampling(&model);
         cx.spawn(async move |this, cx| {
-            let outcome =
-                run_reply(&this, cx, ask, model.id, sampling, (launch, target), cancel).await;
+            let outcome = run_reply(&this, cx, ask, model.id, sampling, launch, cancel).await;
             let _ = this.update(cx, |this, cx| this.finish_reply(outcome, cx));
         })
         .detach();
@@ -691,7 +838,21 @@ impl Shell {
             ServerState::Ready { context, .. } => format::tokens(*context),
             _ => "its".to_owned(),
         };
+        if let (Outcome::Done(finished), Some(chat_id), ServerState::Ready { context, .. }) =
+            (&outcome, reply.chat_id, &self.chats.server)
+            && let Some(used) = finished.context_used
+        {
+            self.chats.context_used = Some((chat_id, used, *context));
+        }
         let (status, tokens_per_second, problem) = match outcome {
+            Outcome::Cancelled if reply.looped => (
+                Status::Cancelled,
+                None,
+                Some(SharedString::from(
+                    "The model kept writing the same text, so the reply was stopped. \
+                     Regenerate it, or try a larger model.",
+                )),
+            ),
             Outcome::Done(finished) => (
                 Status::Done,
                 finished.tokens_per_second,
@@ -718,6 +879,7 @@ impl Shell {
             };
             if let Some(ix) = self.chats.messages.iter().position(|m| m.id == id) {
                 self.chats.view.splice(ix..ix + 1, 1);
+                self.keep_at_end();
             }
             let saved = self.db.update_message(
                 id,
@@ -726,16 +888,19 @@ impl Shell {
                     reasoning,
                     status,
                     tokens_per_second,
+                    model_id: Some(reply.model_id),
                 },
             );
             cx.spawn(async move |this, cx| {
-                if let Err(error) = saved.await {
-                    let _ = this.update(cx, |this, cx| {
+                let result = saved.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(_) => this.load_speeds(cx),
+                    Err(error) => {
                         this.chats.problem =
                             Some(format!("The reply could not be saved: {error}.").into());
                         cx.notify();
-                    });
-                }
+                    }
+                });
             })
             .detach();
         }
@@ -753,6 +918,7 @@ impl Shell {
     }
 
     fn stop_when_idle(&mut self, cx: &mut Context<Self>) {
+        self.chats.idle_since = Instant::now();
         self.chats.idle_generation += 1;
         let generation = self.chats.idle_generation;
         let timer = cx.background_executor().timer(IDLE_STOP);
@@ -781,6 +947,19 @@ impl Shell {
         let message = &mut self.chats.messages[ix];
         for delta in deltas {
             match delta {
+                Delta::Reading {
+                    done,
+                    total,
+                    cached,
+                } => {
+                    let new = total - cached;
+                    if new >= READING_SHOWN
+                        && matches!(reply.phase, Phase::Loading | Phase::Reading(_))
+                    {
+                        let percent = u64::from(done.saturating_sub(cached)) * 100 / u64::from(new);
+                        reply.phase = Phase::Reading(u8::try_from(percent).unwrap_or(100));
+                    }
+                }
                 Delta::Reasoning(text) => {
                     message.reasoning.get_or_insert_default().push_str(&text);
                     reply.phase = Phase::Thinking;
@@ -791,7 +970,20 @@ impl Shell {
                 }
             }
         }
+        let written = message.content.len() + message.reasoning.as_ref().map_or(0, String::len);
+        if written >= reply.checked + LOOP_CHECK_EVERY {
+            reply.checked = written;
+            let tail = match reply.phase {
+                Phase::Thinking => message.reasoning.as_deref().unwrap_or_default(),
+                _ => &message.content,
+            };
+            if !reply.looped && runtime::repeating(tail) {
+                reply.looped = true;
+                reply.cancel.cancel();
+            }
+        }
         self.chats.view.splice(ix..ix + 1, 1);
+        keep_at_end(&self.chats.view, &self.chats.scrolled_up);
         if reply.last_save.elapsed() >= SAVE_EVERY {
             reply.last_save = Instant::now();
             let saved = self.db.update_message(
@@ -801,6 +993,7 @@ impl Shell {
                     reasoning: message.reasoning.clone(),
                     status: Status::Streaming,
                     tokens_per_second: None,
+                    model_id: None,
                 },
             );
             // A failed save shows when the final one fails too.
@@ -821,6 +1014,7 @@ impl Shell {
         let at = self.chats.messages.len();
         self.chats.messages.push(message);
         self.chats.view.splice(at..at, 1);
+        self.keep_at_end();
         cx.notify();
     }
 
@@ -859,6 +1053,7 @@ impl Shell {
         chats.shown += 1;
         chats.messages.clear();
         chats.view.reset(0);
+        chats.scrolled_up.set(false);
         chats.confirm_delete = false;
         chats.picking_model = false;
         chats.model_for_new = Some(id);
@@ -1015,6 +1210,7 @@ impl Shell {
         });
         let right: AnyElement = match (chats.current, chats.confirm_delete) {
             (_, false) => div()
+                .relative()
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -1024,20 +1220,21 @@ impl Shell {
                     "ellipsis",
                     "Chat options",
                     &t,
-                    cx.listener(|this, _, _, cx| {
-                        this.chats.chat_menu_open = !this.chats.chat_menu_open;
-                        cx.notify();
+                    cx.listener(|this, e, _, cx| {
+                        if !this.closed_by(Popup::Chat, e) {
+                            this.chats.chat_menu_open = !this.chats.chat_menu_open;
+                            cx.notify();
+                        }
                     }),
                 ))
                 .when(chats.chat_menu_open, |d| {
-                    d.child(
-                        deferred(
-                            anchored()
-                                .anchor(Corner::TopRight)
-                                .child(div().mt(px(4.)).child(menu(&t, 200., items))),
-                        )
-                        .with_priority(1),
-                    )
+                    d.child(popover(
+                        Opens::DownLeftward,
+                        menu(&t, 200., items),
+                        cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                            this.close_popups(e, cx)
+                        }),
+                    ))
                 })
                 .into_any_element(),
             (None, true) => div().into_any_element(),
@@ -1096,20 +1293,47 @@ impl Shell {
             .map(|m| {
                 let id = m.id;
                 let fit = self.fit_label(id);
+                // The user's name for it first; the file's own name beside it and on hover.
+                let own = m.label.is_some().then(|| m.new.name.clone());
                 menu_item(
                     ("model", id as u64),
                     Some(if current == Some(id) { "check" } else { "box" }),
                     div()
                         .flex()
                         .flex_col()
-                        .child(SharedString::from(m.new.name.clone()))
-                        .when_some(fit, |d, (label, color)| {
-                            d.child(div().text_size(px(12.)).text_color(color).child(label))
-                        }),
+                        .min_w_0()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(m.display_name().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .whitespace_nowrap()
+                                .when_some(fit, |d, (label, color)| {
+                                    d.child(div().text_color(color).child(label))
+                                })
+                                .when_some(own, |d, own| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_color(t.text_muted)
+                                            .child(own),
+                                    )
+                                }),
+                        ),
                     &t,
                     cx.listener(move |this, _, _, cx| this.pick_model(id, cx)),
                 )
                 .py(px(4.))
+                .tooltip(tooltip(model_hint(m), t))
                 .into_any_element()
             })
             .collect();
@@ -1126,12 +1350,11 @@ impl Shell {
             )
             .into_any_element(),
         );
-        deferred(
-            anchored()
-                .anchor(Corner::BottomLeft)
-                .child(div().mb(px(4.)).child(menu(&t, 300., items))),
+        popover(
+            Opens::Up,
+            menu(&t, 300., items),
+            cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| this.close_popups(e, cx)),
         )
-        .with_priority(1)
     }
 
     /// How the next reply is asked for: the style, and thinking in the terms the model's
@@ -1155,120 +1378,167 @@ impl Shell {
         cx.notify();
     }
 
-    fn answer_menu(&self, thinking: Option<Thinking>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn answer_menu(&self, thinking: Option<Thinking>, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let (effort, style) = (self.settings.effort, self.settings.style);
-        let row = |id: &'static str,
-                   on: bool,
-                   label: &'static str,
-                   note: &'static str,
-                   cx: &mut Context<Self>,
-                   pick: (Option<Effort>, Option<Style>)| {
-            // The check is the cue, not color; a blank keeps the labels in line.
-            let mark = if on {
-                icon("check", 16., t.text).into_any_element()
-            } else {
-                div().size(px(16.)).flex_none().into_any_element()
-            };
-            menu_item(
+        let pick = |id: &'static str,
+                    label: &'static str,
+                    on: bool,
+                    to: (Option<Effort>, Option<Style>),
+                    cx: &mut Context<Self>| {
+            segment(
                 id,
-                None,
-                div().flex().items_center().gap(px(8.)).child(mark).child(
-                    div().flex().flex_col().child(label).child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .child(note),
-                    ),
-                ),
+                label,
+                on,
                 &t,
-                cx.listener(move |this, _, _, cx| this.set_answer(pick.0, pick.1, cx)),
+                cx.listener(move |this, _, _, cx| this.set_answer(to.0, to.1, cx)),
             )
-            .py(px(4.))
-            .into_any_element()
+            .flex_1()
+            .justify_center()
         };
-        let mut items: Vec<AnyElement> = Vec::new();
+        let section = |title: &'static str, choices: gpui::Div, note: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .child(title),
+                )
+                .child(choices)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .child(note),
+                )
+        };
+        let mut panel = div().flex().flex_col().gap(px(16.)).p(px(12.));
         match thinking {
-            Some(Thinking::Switch) => {
-                items.push(heading(&t, "Thinking").into_any_element());
-                let thinks = effort != Effort::Off;
-                items.push(row(
-                    "think-on",
-                    thinks,
-                    "On",
-                    "Works it out before answering: better on hard questions, slower",
-                    cx,
-                    (Some(Effort::Normal), None),
-                ));
-                items.push(row(
-                    "think-off",
-                    !thinks,
-                    "Off",
-                    "Answers at once",
-                    cx,
-                    (Some(Effort::Off), None),
-                ));
-            }
-            Some(Thinking::Levels) => {
-                items.push(heading(&t, "Thinking").into_any_element());
-                items.push(row(
-                    "think-low",
-                    effort == Effort::Off,
-                    "Low",
-                    "A short look before answering: the fastest",
-                    cx,
-                    (Some(Effort::Off), None),
-                ));
-                items.push(row(
-                    "think-medium",
-                    effort == Effort::Normal,
-                    "Medium",
-                    "For most questions",
-                    cx,
-                    (Some(Effort::Normal), None),
-                ));
-                items.push(row(
-                    "think-high",
-                    effort == Effort::Deep,
-                    "High",
-                    "For hard problems: can think for minutes",
-                    cx,
-                    (Some(Effort::Deep), None),
+            Some(kind @ (Thinking::Switch | Thinking::Levels)) => {
+                // Only a switch can turn it off; a model with levels always thinks a little.
+                let can_stop = kind == Thinking::Switch;
+                let low = effort == Effort::Low || (effort == Effort::Off && !can_stop);
+                let mut choices = segments(&t);
+                if can_stop {
+                    choices = choices.child(pick(
+                        "think-off",
+                        "Off",
+                        effort == Effort::Off,
+                        (Some(Effort::Off), None),
+                        cx,
+                    ));
+                }
+                panel = panel.child(section(
+                    "Thinking",
+                    choices
+                        .child(pick("think-low", "Low", low, (Some(Effort::Low), None), cx))
+                        .child(pick(
+                            "think-medium",
+                            "Medium",
+                            effort == Effort::Normal,
+                            (Some(Effort::Normal), None),
+                            cx,
+                        ))
+                        .child(pick(
+                            "think-high",
+                            "High",
+                            effort == Effort::Deep,
+                            (Some(Effort::Deep), None),
+                            cx,
+                        )),
+                    match effort {
+                        Effort::Off if can_stop => "Answers at once.",
+                        Effort::Off | Effort::Low => "A short look first: fast.",
+                        Effort::Normal => "For most questions.",
+                        Effort::Deep => "For hard problems: can think for minutes.",
+                    },
                 ));
             }
             Some(Thinking::None) | None => {}
         }
-        items.push(heading(&t, "Style").into_any_element());
-        items.push(row(
-            "style-precise",
-            style == Style::Precise,
-            "Precise",
-            "Facts and code: keeps to the likeliest answer",
-            cx,
-            (None, Some(Style::Precise)),
+        panel = panel.child(section(
+            "Style",
+            segments(&t)
+                .child(pick(
+                    "style-precise",
+                    "Precise",
+                    style == Style::Precise,
+                    (None, Some(Style::Precise)),
+                    cx,
+                ))
+                .child(pick(
+                    "style-balanced",
+                    "Balanced",
+                    style == Style::Balanced,
+                    (None, Some(Style::Balanced)),
+                    cx,
+                ))
+                .child(pick(
+                    "style-creative",
+                    "Creative",
+                    style == Style::Creative,
+                    (None, Some(Style::Creative)),
+                    cx,
+                )),
+            match style {
+                Style::Precise => "Facts and code: keeps to the likeliest answer.",
+                Style::Balanced => "For most chats.",
+                Style::Creative => "Ideas and stories: more varied.",
+            },
         ));
-        items.push(row(
-            "style-balanced",
-            style == Style::Balanced,
-            "Balanced",
-            "For most chats",
-            cx,
-            (None, Some(Style::Balanced)),
-        ));
-        items.push(row(
-            "style-creative",
-            style == Style::Creative,
-            "Creative",
-            "Ideas and stories: more varied",
-            cx,
-            (None, Some(Style::Creative)),
-        ));
-        deferred(
-            anchored()
-                .anchor(Corner::BottomLeft)
-                .child(div().mb(px(4.)).child(menu(&t, 320., items))),
+        popover(
+            Opens::Up,
+            floating(
+                div()
+                    .w(px(340.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.divider)
+                    .child(panel),
+                &t,
+            ),
+            cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| this.close_popups(e, cx)),
         )
-        .with_priority(1)
+        .into_any_element()
+    }
+
+    /// After the conversation changed at its end: show the end, unless the person scrolled
+    /// up to read. A changed item's height is known only at the next layout, so the list
+    /// is told to start from the end then rather than from where it is now.
+    fn keep_at_end(&self) {
+        keep_at_end(&self.chats.view, &self.chats.scrolled_up);
+    }
+
+    /// A press outside an open popover closes it. The press is kept so that the control
+    /// that opened the popover does not open it again with the same press.
+    fn close_popups(&mut self, press: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
+        let chats = &mut self.chats;
+        let open = if chats.picking_model {
+            Popup::Model
+        } else if chats.answer_menu_open {
+            Popup::Answer
+        } else if chats.chat_menu_open {
+            Popup::Chat
+        } else {
+            return;
+        };
+        chats.picking_model = false;
+        chats.answer_menu_open = false;
+        chats.chat_menu_open = false;
+        chats.dismissed_by = Some((open, press.position));
+        cx.notify();
+    }
+
+    /// Whether `click`, on the control that opens `popup`, is the press that just closed it.
+    fn closed_by(&self, popup: Popup, click: &ClickEvent) -> bool {
+        match click {
+            ClickEvent::Mouse(m) => self.chats.dismissed_by == Some((popup, m.down.position)),
+            ClickEvent::Keyboard(_) => false,
+        }
     }
 
     fn chat_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1443,7 +1713,7 @@ impl Shell {
                     "What can I help with?".into(),
                     format!(
                         "{} runs on this computer. Nothing you type here leaves it.",
-                        m.new.name
+                        m.display_name()
                     )
                     .into(),
                 ),
@@ -1547,6 +1817,11 @@ impl Shell {
             });
         } else if matches!(live, Some(Phase::Loading)) {
             body = body.child(secondary(&t, "Loading the model\u{2026}"));
+        } else if let Some(Phase::Reading(percent)) = live {
+            body = body.child(secondary(
+                &t,
+                format!("Reading the conversation\u{2026} {percent}%"),
+            ));
         } else if matches!(live, Some(Phase::Saving)) {
             body = body.child(secondary(&t, "Reading your message\u{2026}"));
         }
@@ -1611,7 +1886,9 @@ impl Shell {
                     }))
                     .children(edit)
             });
-        let column = div().w_full().max_w(px(COLUMN)).flex().flex_col();
+        // A width the layout knows before it measures the text: "full, at most 720" is
+        // resolved after a first pass that measures the text at the wider width.
+        let column = div().w(px(COLUMN)).max_w_full().flex().flex_col();
         let column = if user {
             column.items_end().child(
                 div()
@@ -1627,14 +1904,52 @@ impl Shell {
         } else {
             column.gap(px(6.)).child(body)
         };
+        // A column, not a row: in a row the text's height is measured at its one-line width
+        // before the column's width limit applies, so long replies came out too short for
+        // the list and their end hid under the message box.
         div()
             .w_full()
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .px(px(24.))
             .py(px(10.))
+            .children(self.context_start(ix))
             .child(column.children(footer))
             .into_any_element()
+    }
+
+    /// Above the first message the model is still sent, once older ones no longer fit.
+    fn context_start(&self, ix: usize) -> Option<AnyElement> {
+        let t = self.theme;
+        let from = self
+            .chats
+            .list
+            .iter()
+            .find(|c| Some(c.id) == self.chats.current)?
+            .context_from?;
+        let message = self.chats.messages.get(ix)?;
+        let first = self.chats.messages.first()?;
+        if message.seq != from || first.seq >= from {
+            return None;
+        }
+        let rule = || div().flex_1().h(px(1.)).bg(t.divider);
+        Some(
+            div()
+                .w(px(COLUMN))
+                .max_w_full()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .pb(px(16.))
+                .child(rule())
+                .child(secondary(
+                    &t,
+                    "The model no longer sees the messages above: they do not fit its context.",
+                ))
+                .child(rule())
+                .into_any_element(),
+        )
     }
 
     /// A reply drawn as Markdown: a finished one parsed once, the one being written parsed
@@ -1674,30 +1989,8 @@ impl Shell {
 
     fn composer_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        match &self.runtime {
-            RuntimeState::Installed(_) => {}
-            RuntimeState::Checking => return div().into_any_element(),
-            RuntimeState::Installing { .. } => {
-                return centered_note(&t, "Installing the runtime that runs models\u{2026}", None);
-            }
-            RuntimeState::Missing { .. } => {
-                return centered_note(
-                    &t,
-                    "Chats need the runtime that runs models, about 26 MB to download.",
-                    Some(
-                        button(
-                            "go-runtime",
-                            "Install the runtime",
-                            ButtonKind::Primary,
-                            &t,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_settings(SettingsSection::Runtime, cx)
-                            }),
-                        )
-                        .into_any_element(),
-                    ),
-                );
-            }
+        if let Some(note) = self.runtime_note(cx) {
+            return note;
         }
         let busy = self.chats.reply.is_some();
         let empty = self.chats.composer.read(cx).text().trim().is_empty();
@@ -1714,10 +2007,12 @@ impl Shell {
             round_button("send", "arrow-up", "Send (Enter)", fg, bg, &t)
                 .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
         };
-        let model_name: SharedString = self
-            .chat_model()
-            .map_or("Choose a model".into(), |m| m.new.name.clone().into());
+        let model_name: SharedString = self.chat_model().map_or("Choose a model".into(), |m| {
+            m.display_name().to_owned().into()
+        });
+        let hint = self.chat_model().map(model_hint);
         let picker = div()
+            .relative()
             .child(
                 text_button(
                     "pick-model",
@@ -1729,8 +2024,8 @@ impl Shell {
                         .child(model_name)
                         .child(icon("chevron-down", 12., t.text_muted)),
                     &t,
-                    cx.listener(|this, _, _, cx| {
-                        if this.chats.reply.is_none() {
+                    cx.listener(|this, e, _, cx| {
+                        if this.chats.reply.is_none() && !this.closed_by(Popup::Model, e) {
                             this.chats.picking_model = !this.chats.picking_model;
                             this.chats.answer_menu_open = false;
                             cx.notify();
@@ -1738,11 +2033,15 @@ impl Shell {
                     }),
                 )
                 .text_color(t.text)
-                .when(busy, |b| b.opacity(0.6)),
+                .when(busy, |b| b.opacity(0.6))
+                .when_some(hint.filter(|_| !self.chats.picking_model), |b, hint| {
+                    b.tooltip(tooltip(hint, t))
+                }),
             )
             .when(self.chats.picking_model, |d| d.child(self.model_menu(cx)));
         let thinking = self.chat_model().and_then(|m| m.new.thinking);
         let answer = div()
+            .relative()
             .child(
                 text_button(
                     "answer-options",
@@ -1754,10 +2053,12 @@ impl Shell {
                         .child(answer_label(thinking, &self.settings))
                         .child(icon("chevron-down", 12., t.text_muted)),
                     &t,
-                    cx.listener(|this, _, _, cx| {
-                        this.chats.answer_menu_open = !this.chats.answer_menu_open;
-                        this.chats.picking_model = false;
-                        cx.notify();
+                    cx.listener(|this, e, _, cx| {
+                        if !this.closed_by(Popup::Answer, e) {
+                            this.chats.answer_menu_open = !this.chats.answer_menu_open;
+                            this.chats.picking_model = false;
+                            cx.notify();
+                        }
                     }),
                 )
                 .text_color(t.text),
@@ -1765,11 +2066,6 @@ impl Shell {
             .when(self.chats.answer_menu_open, |d| {
                 d.child(self.answer_menu(thinking, cx))
             });
-        let hint = if busy {
-            "Esc stops the reply"
-        } else {
-            "Enter sends, Shift+Enter adds a line"
-        };
         div()
             .w_full()
             .flex()
@@ -1827,21 +2123,129 @@ impl Shell {
                             .gap(px(8.))
                             .child(picker)
                             .child(answer)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.))
-                                    .text_color(t.text_muted)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(hint),
-                            )
+                            .child(div().flex_1())
+                            .children(self.context_meter())
                             .child(action),
                     ),
             )
             .into_any_element()
+    }
+
+    /// "3.2K of 32K tokens": how much of the model's context the chat on screen took when
+    /// it was last sent.
+    fn context_meter(&self) -> Option<AnyElement> {
+        let t = self.theme;
+        let (chat_id, used, context) = self.chats.context_used?;
+        if self.chats.current != Some(chat_id) {
+            return None;
+        }
+        let share = f64::from(used) / f64::from(context.max(1));
+        let color = if share >= 0.9 {
+            t.warning
+        } else {
+            t.text_muted
+        };
+        Some(
+            div()
+                .id("context-meter")
+                .text_size(px(12.))
+                .text_color(color)
+                .child(format!(
+                    "{} of {} tokens",
+                    format::thousands(used),
+                    format::tokens(context)
+                ))
+                .tooltip(tooltip(
+                    "How much of the model's context this chat takes. When it is full, the \
+                     oldest messages are no longer sent to the model.",
+                    t,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// In place of the message box while llama.cpp, which runs models, is not installed:
+    /// what it is, its size, and the download with its progress. `None` once it is there.
+    fn runtime_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.theme;
+        let package = self.runtime_package();
+        let note = match &self.runtime {
+            RuntimeState::Installed(_) => return None,
+            RuntimeState::Checking => div().into_any_element(),
+            RuntimeState::Installing {
+                stage: Stage::Downloading(Progress { done, total }),
+                ..
+            } => centered_note(
+                &t,
+                format!(
+                    "Downloading llama.cpp, which runs models: {} of {}",
+                    format::bytes(*done),
+                    format::bytes(*total)
+                ),
+                Some(
+                    button(
+                        "runtime-cancel",
+                        "Cancel",
+                        ButtonKind::Secondary,
+                        &t,
+                        cx.listener(|this, _, _, cx| {
+                            this.cancel_install();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                ),
+            ),
+            RuntimeState::Installing { .. } => {
+                centered_note(&t, "Unpacking llama.cpp\u{2026}", None)
+            }
+            RuntimeState::Missing { .. } if self.settings.work_offline => centered_note(
+                &t,
+                "Chats need llama.cpp, the program that runs models. Work offline is on, so it                  cannot be downloaded.",
+                Some(
+                    button(
+                        "runtime-network",
+                        "Network settings",
+                        ButtonKind::Secondary,
+                        &t,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_settings(SettingsSection::Network, cx)
+                        }),
+                    )
+                    .into_any_element(),
+                ),
+            ),
+            RuntimeState::Missing { downloaded } => {
+                let text = match &self.runtime_error {
+                    Some(error) => format!("{error} Try again, or check the network."),
+                    None => format!(
+                        "Chats need llama.cpp, the program that runs models: {} from GitHub, \
+                         downloaded once.",
+                        format::bytes(package.size)
+                    ),
+                };
+                let label = if *downloaded > 0 {
+                    "Resume download"
+                } else {
+                    "Download"
+                };
+                centered_note(
+                    &t,
+                    text,
+                    Some(
+                        button(
+                            "runtime-download",
+                            label,
+                            ButtonKind::Primary,
+                            &t,
+                            cx.listener(|this, _, _, cx| this.install_runtime(cx)),
+                        )
+                        .into_any_element(),
+                    ),
+                )
+            }
+        };
+        Some(note)
     }
 
     fn server_exited(&mut self, generation: u64, exited: Exited, cx: &mut Context<Self>) {
@@ -1861,10 +2265,10 @@ impl Shell {
         let name = |id: i64| {
             self.usable_models()
                 .find(|m| m.id == id)
-                .map_or_else(|| "The model".to_owned(), |m| m.new.name.clone())
+                .map_or_else(|| "The model".to_owned(), |m| m.display_name().to_owned())
         };
         match &self.chats.server {
-            ServerState::Starting { model_id } => {
+            ServerState::Starting { model_id, .. } => {
                 Some(format!("Loading {}\u{2026}", name(*model_id)).into())
             }
             ServerState::Ready {
@@ -1913,7 +2317,11 @@ fn banner(t: &Theme, color: gpui::Hsla, bg: gpui::Hsla, text: SharedString) -> g
         .text_color(t.text)
 }
 
-fn centered_note(t: &Theme, text: &'static str, action: Option<AnyElement>) -> AnyElement {
+fn centered_note(
+    t: &Theme,
+    text: impl Into<SharedString>,
+    action: Option<AnyElement>,
+) -> AnyElement {
     div()
         .w_full()
         .flex()
@@ -1937,7 +2345,7 @@ fn centered_note(t: &Theme, text: &'static str, action: Option<AnyElement>) -> A
                         .flex_1()
                         .min_w_0()
                         .text_color(t.text_muted)
-                        .child(text),
+                        .child(text.into()),
                 )
                 .children(action),
         )
@@ -1971,6 +2379,15 @@ fn round_button(
         .focus(move |s| s.border_color(ring))
         .tooltip(tooltip(label, *t))
         .child(icon(icon_name, 16., fg))
+}
+
+/// How a load ended, for whoever waits on it.
+#[derive(Clone)]
+enum StartEnd {
+    Ready,
+    Cancelled,
+    /// The reason, unless a banner already shows it.
+    Failed(Option<SharedString>),
 }
 
 enum Outcome {
@@ -2070,18 +2487,19 @@ async fn run_reply(
         }
         this.show_message(answer, cx);
     });
-    let instructions = this
+    let (instructions, context_from) = this
         .update(cx, |this, _| {
             this.chats
                 .list
                 .iter()
                 .find(|c| c.id == chat_id)
-                .and_then(|c| c.instructions.clone())
+                .map(|c| (c.instructions.clone(), c.context_from))
         })
         .ok()
-        .flatten();
-    let history = match db.messages(chat_id).await {
-        Ok(messages) => history(instructions.as_deref(), &messages),
+        .flatten()
+        .unwrap_or_default();
+    let messages = match db.messages(chat_id).await {
+        Ok(messages) => messages,
         Err(error) => return failed("The chat could not be read", &error),
     };
 
@@ -2091,6 +2509,25 @@ async fn run_reply(
     if cancel.is_cancelled() {
         return Outcome::Cancelled;
     }
+    let sent = Sent {
+        chat_id,
+        instructions: instructions.as_deref(),
+        messages: &messages,
+    };
+    let history = match fit_context(
+        this,
+        cx,
+        &db,
+        sent,
+        context_from,
+        sampling.thinking,
+        &cancel,
+    )
+    .await
+    {
+        Ok(history) => history,
+        Err(outcome) => return outcome,
+    };
 
     let (sender, mut deltas) = futures::channel::mpsc::unbounded();
     let Ok(Some(done)) = this.update(cx, |this, _| match &this.chats.server {
@@ -2121,39 +2558,191 @@ async fn run_reply(
     match result {
         Ok(finished) => Outcome::Done(finished),
         Err(ChatError::Local(LocalError::Cancelled)) => Outcome::Cancelled,
+        Err(ChatError::Local(LocalError::Status { body, .. }))
+            if body.contains("exceed_context_size_error") =>
+        {
+            Outcome::Failed(Some(
+                "The chat no longer fits the model's context. Start a new chat, or choose a \
+                 longer context in Settings > Models."
+                    .into(),
+            ))
+        }
         Err(error) => Outcome::Failed(Some(
             format!("{}.", format::sentence(&error.to_string())).into(),
         )),
     }
 }
 
-/// Starts the runtime with `model_id` unless it already runs it.
+/// A chat's conversation as it is sent to the model.
+#[derive(Clone, Copy)]
+struct Sent<'a> {
+    chat_id: i64,
+    instructions: Option<&'a str>,
+    /// All its messages, in order.
+    messages: &'a [Message],
+}
+
+/// The conversation to send: from where it was last trimmed, and trimmed further when it
+/// and room for the reply no longer fit the context. Many turns go at once, so the runtime
+/// can keep reusing what it read of the conversation's start; a trim makes it read the
+/// whole conversation again.
+async fn fit_context(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    db: &store::Db,
+    sent: Sent<'_>,
+    saved_from: Option<i64>,
+    thinking: ThinkingArg,
+    cancel: &Cancel,
+) -> Result<Vec<runtime::Message>, Outcome> {
+    let Sent {
+        chat_id,
+        instructions,
+        messages,
+    } = sent;
+    let mut from = saved_from;
+    // A few rounds: the first trim is an estimate from the count, the next one checks it.
+    for _ in 0..4 {
+        let start = messages
+            .iter()
+            .position(|m| from.is_none_or(|seq| m.seq >= seq))
+            .unwrap_or(messages.len());
+        let history = history(instructions, &messages[start..]);
+        let Ok(Some((count, context))) = this.update(cx, |this, _| match &this.chats.server {
+            ServerState::Ready {
+                server, context, ..
+            } => Some((
+                runtime::count_tokens(&this.net, server, &history, cancel),
+                *context,
+            )),
+            _ => None,
+        }) else {
+            return Ok(history);
+        };
+        let tokens = match count.await {
+            Ok(tokens) => tokens,
+            Err(ChatError::Local(LocalError::Cancelled)) => return Err(Outcome::Cancelled),
+            // Counting helps but is not needed: the runtime refuses a conversation that does
+            // not fit, and the reply says so.
+            Err(_) => return Ok(history),
+        };
+        let room = context.saturating_sub(runtime::reply_room(context, thinking));
+        if tokens <= room {
+            if from != saved_from {
+                // Not saved, the chat is trimmed again next time: the same, from the start.
+                let _ = db.set_context_from(chat_id, from).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this.chats.list.iter_mut().find(|c| c.id == chat_id) {
+                    chat.context_from = from;
+                }
+                this.chats.context_used = Some((chat_id, tokens, context));
+                // The divider moves above the first message still sent.
+                if from != saved_from
+                    && this.chats.current == Some(chat_id)
+                    && let Some(ix) = this.chats.messages.iter().position(|m| Some(m.seq) == from)
+                {
+                    this.chats.view.splice(ix..ix + 1, 1);
+                }
+                cx.notify();
+            });
+            return Ok(history);
+        }
+        let kept: Vec<(i64, runtime::Turn)> = messages[start..]
+            .iter()
+            .filter(|m| !m.content.trim().is_empty())
+            .map(|m| {
+                let turn = runtime::Turn {
+                    role: runtime_role(m.role),
+                    len: m.content.len(),
+                };
+                (m.seq, turn)
+            })
+            .collect();
+        let turns: Vec<runtime::Turn> = kept.iter().map(|(_, turn)| *turn).collect();
+        let fixed = instructions.map_or(0, str::len);
+        match runtime::trim_point(&turns, fixed, tokens, room) {
+            Some(ix) if ix > 0 => from = Some(kept[ix].0),
+            _ => break,
+        }
+    }
+    let context = this
+        .update(cx, |this, _| match &this.chats.server {
+            ServerState::Ready { context, .. } => format::tokens(*context),
+            _ => "its".to_owned(),
+        })
+        .unwrap_or_else(|_| "its".to_owned());
+    Err(Outcome::Failed(Some(
+        format!(
+            "This message is too long for the model's context of {context} tokens, with room \
+             left for the reply. Shorten it, or choose a longer context in Settings > Models."
+        )
+        .into(),
+    )))
+}
+
+fn runtime_role(role: Role) -> runtime::Role {
+    match role {
+        Role::System => runtime::Role::System,
+        Role::User => runtime::Role::User,
+        Role::Assistant => runtime::Role::Assistant,
+    }
+}
+
+/// Waits until the runtime runs `model_id`: joins a load already under way for it, or
+/// starts one. Stopping the reply while it loads stops the load too.
 async fn ensure_server(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    model_id: i64,
+    launch: (Launch, Option<Target>),
+    cancel: &Cancel,
+) -> Result<(), Outcome> {
+    let done = this
+        .update(cx, |this, cx| match &this.chats.server {
+            ServerState::Ready {
+                model_id: running, ..
+            } if *running == model_id => None,
+            ServerState::Starting {
+                model_id: loading,
+                done,
+                ..
+            } if *loading == model_id => Some(done.clone()),
+            // Another model, a crashed runtime or none: start afresh.
+            _ => Some(this.start_server(model_id, launch, cx)),
+        })
+        .map_err(|_| Outcome::Cancelled)?;
+    let Some(done) = done else {
+        return Ok(());
+    };
+    let stopped = cancel.cancelled();
+    futures::pin_mut!(stopped);
+    match futures::future::select(done, stopped).await {
+        Either::Left((Ok(StartEnd::Ready), _)) => Ok(()),
+        Either::Left((Ok(StartEnd::Failed(reason)), _)) => Err(Outcome::Failed(reason)),
+        Either::Left((Ok(StartEnd::Cancelled) | Err(_), _)) => Err(Outcome::Cancelled),
+        Either::Right(((), _)) => {
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.chats.server, ServerState::Starting { model_id: m, .. } if m == model_id)
+                {
+                    this.stop_server(cx);
+                }
+            });
+            Err(Outcome::Cancelled)
+        }
+    }
+}
+
+/// Plans and starts the runtime with `model_id`. `generation` is the server generation
+/// the load belongs to: once it changes, the load is no longer wanted.
+async fn load(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
     model_id: i64,
     (mut launch, target): (Launch, Option<Target>),
     cancel: &Cancel,
-) -> Result<(), Outcome> {
-    let running = this
-        .update(cx, |this, cx| {
-            if let ServerState::Ready {
-                model_id: running, ..
-            } = &this.chats.server
-                && *running == model_id
-            {
-                return true;
-            }
-            // Another model, a crashed runtime or none: start afresh.
-            this.stop_server(cx);
-            this.chats.server = ServerState::Starting { model_id };
-            cx.notify();
-            false
-        })
-        .map_err(|_| Outcome::Cancelled)?;
-    if running {
-        return Ok(());
-    }
+    generation: u64,
+) -> StartEnd {
     if let Some(target) = target {
         let (runtime_dir, model) = (launch.runtime.clone(), launch.model.clone());
         let planned = cx
@@ -2164,73 +2753,64 @@ async fn ensure_server(
         if let Ok(plan) = planned {
             launch.context = plan.estimate.context;
         }
-        if cancel.is_cancelled() {
-            let _ = this.update(cx, |this, _| {
-                if matches!(this.chats.server, ServerState::Starting { .. }) {
-                    this.chats.server = ServerState::Stopped;
-                }
-            });
-            return Err(Outcome::Cancelled);
-        }
     }
     let (context, cpu_only) = (launch.context, launch.cpu_only);
-    let (generation, start) = this
-        .update(cx, |this, _| {
-            (
-                this.chats.server_generation,
-                runtime::start(&this.net, launch, cancel),
-            )
-        })
-        .map_err(|_| Outcome::Cancelled)?;
+    let Ok(start) = this.update(cx, |this, _| {
+        (this.chats.server_generation == generation && !cancel.is_cancelled())
+            .then(|| runtime::start(&this.net, launch, cancel))
+    }) else {
+        return StartEnd::Cancelled;
+    };
+    let Some(start) = start else {
+        return StartEnd::Cancelled;
+    };
     let result = start.await;
     let mut exited_watch = None;
-    let outcome = this
-        .update(cx, |this, cx| {
-            let current = this.chats.server_generation == generation;
-            let outcome = match result {
-                Ok((server, exited)) if current => {
-                    this.chats.server = ServerState::Ready {
-                        model_id,
-                        fell_back: server.on_processor() && !cpu_only,
-                        server,
-                        context,
-                        memory: None,
-                    };
-                    this.sample_runtime_memory();
-                    exited_watch = Some(exited);
-                    Ok(())
-                }
-                Ok((server, _)) => {
-                    server.stop();
-                    Err(Outcome::Cancelled)
-                }
-                Err(StartError::Cancelled) => Err(Outcome::Cancelled),
-                Err(StartError::Exited(exited)) => {
-                    if current {
-                        this.chats.server = ServerState::Crashed {
-                            exited,
-                            loading: true,
-                        };
-                    }
-                    // The banner for the stopped runtime says what happened.
-                    Err(Outcome::Failed(None))
-                }
-                Err(error) => Err(Outcome::Failed(Some(
-                    format!("{}.", format::sentence(&error.to_string())).into(),
-                ))),
-            };
-            if current
-                && !matches!(
-                    this.chats.server,
-                    ServerState::Ready { .. } | ServerState::Crashed { .. }
-                )
-            {
-                this.chats.server = ServerState::Stopped;
+    let end = this.update(cx, |this, cx| {
+        let current = this.chats.server_generation == generation;
+        let end = match result {
+            Ok((server, exited)) if current => {
+                this.chats.server = ServerState::Ready {
+                    model_id,
+                    fell_back: server.on_processor() && !cpu_only,
+                    server,
+                    context,
+                    memory: None,
+                };
+                this.sample_runtime_memory();
+                // A load nobody sends to unloads like a model nobody talks to.
+                this.stop_when_idle(cx);
+                exited_watch = Some(exited);
+                StartEnd::Ready
             }
-            cx.notify();
-            outcome
-        })
-        .map_err(|_| Outcome::Cancelled)?;
+            Ok((server, _)) => {
+                server.stop();
+                StartEnd::Cancelled
+            }
+            Err(StartError::Cancelled) => StartEnd::Cancelled,
+            Err(StartError::Exited(exited)) => {
+                if current {
+                    this.chats.server = ServerState::Crashed {
+                        exited,
+                        loading: true,
+                    };
+                }
+                // The banner for the stopped runtime says what happened.
+                StartEnd::Failed(None)
+            }
+            Err(error) => StartEnd::Failed(Some(
+                format!("{}.", format::sentence(&error.to_string())).into(),
+            )),
+        };
+        if current && matches!(this.chats.server, ServerState::Starting { .. }) {
+            this.chats.server = ServerState::Stopped;
+        }
+        cx.notify();
+        end
+    });
+    let Ok(end) = end else {
+        return StartEnd::Cancelled;
+    };
     if let Some(exited) = exited_watch {
         let this = this.clone();
         cx.spawn(async move |cx| {
@@ -2240,7 +2820,7 @@ async fn ensure_server(
         })
         .detach();
     }
-    outcome
+    end
 }
 
 #[cfg(test)]
@@ -2281,11 +2861,24 @@ mod tests {
     fn thinking_is_asked_for_in_the_terms_each_template_reads() {
         assert_eq!(
             thinking_arg(Some(Thinking::Switch), Effort::Off),
-            ThinkingArg::Enabled(false)
+            ThinkingArg::Enabled {
+                on: false,
+                budget: None
+            }
         );
         assert_eq!(
             thinking_arg(Some(Thinking::Switch), Effort::Deep),
-            ThinkingArg::Enabled(true)
+            ThinkingArg::Enabled {
+                on: true,
+                budget: None
+            }
+        );
+        assert_eq!(
+            thinking_arg(Some(Thinking::Switch), Effort::Low),
+            ThinkingArg::Enabled {
+                on: true,
+                budget: Some(LOW_THINKING)
+            }
         );
         assert_eq!(
             thinking_arg(Some(Thinking::Levels), Effort::Off),

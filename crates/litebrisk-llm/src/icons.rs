@@ -16,11 +16,13 @@ macro_rules! icons {
 }
 
 icons![
+    "arrow-left",
     "arrow-up",
     "box",
     "check",
     "chevron-down",
     "chevron-right",
+    "compass",
     "copy",
     "download",
     "ellipsis",
@@ -31,6 +33,7 @@ icons![
     "plus",
     "rotate-ccw",
     "scroll-text",
+    "search",
     "settings-2",
     "stop-solid",
     "trash-2",

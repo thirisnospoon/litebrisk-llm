@@ -2,10 +2,10 @@
 //! text, 6 px corners. Each takes the theme it draws with.
 
 use gpui::{
-    AnyElement, App, AppContext, BoxShadow, ClickEvent, Div, ElementId, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, hsla, point, prelude::FluentBuilder, px,
-    transparent_black,
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Corner, Div, ElementId, FontWeight,
+    InteractiveElement, IntoElement, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, hsla, point,
+    prelude::FluentBuilder, px, transparent_black,
 };
 
 use crate::icons::icon;
@@ -152,14 +152,18 @@ pub(crate) fn text_button(
 }
 
 pub(crate) fn tooltip(
-    label: &'static str,
+    label: impl Into<SharedString>,
     theme: Theme,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
-    move |_, cx| cx.new(|_| Tooltip { label, theme }).into()
+    let label = label.into();
+    move |_, cx| {
+        let label = label.clone();
+        cx.new(|_| Tooltip { label, theme }).into()
+    }
 }
 
 struct Tooltip {
-    label: &'static str,
+    label: SharedString,
     theme: Theme,
 }
 
@@ -174,7 +178,7 @@ impl gpui::Render for Tooltip {
                 .border_1()
                 .border_color(self.theme.divider)
                 .text_color(self.theme.text)
-                .child(self.label),
+                .child(self.label.clone()),
             &self.theme,
         )
     }
@@ -191,6 +195,58 @@ pub(crate) fn floating<E: Styled>(e: E, theme: &Theme) -> E {
     };
     e.rounded(px(8.))
         .shadow(vec![layer(0.32, 12., 32.), layer(0.22, 2., 6.)])
+}
+
+/// Where a popover opens from the control that opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opens {
+    /// Above, left edges in line: for controls near the bottom of the window.
+    Up,
+    /// Below, right edges in line: for controls in a header.
+    DownLeftward,
+}
+
+/// A popover for the control it is placed next to, whose parent must be `relative()`. It
+/// is drawn above everything else, kept inside the window, and a press anywhere outside
+/// it calls `dismiss` with the press.
+pub(crate) fn popover(
+    opens: Opens,
+    content: impl IntoElement,
+    dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let (pin, corner) = match opens {
+        Opens::Up => (div().absolute().top_0().left_0(), Corner::BottomLeft),
+        Opens::DownLeftward => (div().absolute().bottom_0().right_0(), Corner::TopRight),
+    };
+    let gap = |d: Div| match opens {
+        Opens::Up => d.mb(px(6.)),
+        Opens::DownLeftward => d.mt(px(6.)),
+    };
+    pin.child(
+        deferred(
+            anchored()
+                .anchor(corner)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    gap(div())
+                        .occlude()
+                        .on_mouse_down_out(dismiss)
+                        .child(content),
+                ),
+        )
+        .with_priority(1),
+    )
+}
+
+/// A row of [`segment`]s.
+pub(crate) fn segments(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.divider)
 }
 
 /// A menu: a floating panel of `items`.

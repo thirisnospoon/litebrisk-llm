@@ -3,13 +3,17 @@
 use std::path::PathBuf;
 
 use domain::fit::{Assessment, Device, Estimate, Memory, Reason, Usage, Verdict, assess};
-use gpui::{Context, Div, Hsla, ParentElement, SharedString, Styled, div, px, relative};
+use gpui::{
+    Context, Div, Hsla, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
+};
 
 use super::{FileState, Row};
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
 use crate::theme::Theme;
+use crate::widgets::tooltip;
 
 /// The context a chat starts with when the planner could not say what fits.
 pub(crate) const FALLBACK_CONTEXT: u32 = 4096;
@@ -51,6 +55,7 @@ impl Shell {
         for row in &mut self.models.rows {
             row.fit = Fit::Pending;
         }
+        self.forget_remote_fits(cx);
         self.estimate_next(cx);
     }
 
@@ -148,7 +153,8 @@ impl Shell {
             (Fit::Pending, RuntimeState::Missing { .. } | RuntimeState::Installing { .. }) => (
                 "? Unknown",
                 t.text_muted,
-                "Install the runtime in Settings > Runtime to see whether this model fits.".into(),
+                "Known once llama.cpp, which runs models, is installed: open a chat to install it."
+                    .into(),
             ),
             (Fit::Pending | Fit::Checking, _) => {
                 return Some(small(t.text_muted, "Checking whether it fits..."));
@@ -162,27 +168,70 @@ impl Shell {
                 },
                 _,
             ) => {
-                return Some(fit_summary(estimate, *memory, assessment, t));
+                return Some(fit_summary(
+                    ("model-fit", row.model.id as u64),
+                    estimate,
+                    *memory,
+                    assessment,
+                    self.model_speed(row.model.id),
+                    t,
+                ));
             }
         };
         Some(verdict_line(label, color, reason, t))
     }
 }
 
-/// The verdict line and one memory line per pool.
+/// The verdict, a memory bar per pool with the estimate against the room for models, and a
+/// short line only when there is something to do about it. The breakdown into weights,
+/// context and overhead is in each bar's tooltip. `id` tells the tooltips apart.
 pub(crate) fn fit_summary(
+    id: (&'static str, u64),
     estimate: &Estimate,
     memory: Memory,
     assessment: &Assessment,
+    speed: Option<f64>,
     t: &Theme,
 ) -> Div {
     let (label, color) = verdict(assessment.verdict, t);
+    let shown = pools(estimate, memory);
+    let named = shown.len() > 1;
+    let line = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(12.))
+        .child(div().flex_none().text_color(color).child(label))
+        .children(
+            shown
+                .into_iter()
+                .enumerate()
+                .map(|(i, (pool, usage, room))| {
+                    div()
+                        .id((id.0, id.1 * 4 + i as u64))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(named, |d| d.child(small(t.text_muted, pool)))
+                        .child(bar(usage, room, t))
+                        .child(small(
+                            t.text_muted,
+                            format!("\u{2248} {}", amount(usage.total(), room)),
+                        ))
+                        .tooltip(tooltip(breakdown(pool, usage, estimate), *t))
+                }),
+        )
+        .when_some(speed, |d, speed| {
+            d.child(small(t.text_muted, format!("{speed:.0} tok/s measured")))
+        });
     div()
         .flex()
         .flex_col()
         .gap(px(4.))
-        .child(verdict_line(label, color, reason(assessment, estimate), t))
-        .children(usage_lines(estimate, memory, t))
+        .child(line)
+        .when_some(advice(assessment), |d, advice| {
+            d.child(small(t.text_muted, advice))
+        })
 }
 
 pub(crate) fn verdict(v: Verdict, t: &Theme) -> (&'static str, Hsla) {
@@ -195,128 +244,111 @@ pub(crate) fn verdict(v: Verdict, t: &Theme) -> (&'static str, Hsla) {
 }
 
 fn verdict_line(label: &'static str, color: Hsla, reason: SharedString, t: &Theme) -> Div {
-    // The reason wraps: it is the one line that says why, and its end is often the advice.
     div()
         .flex()
-        .items_start()
-        .gap(px(8.))
+        .items_center()
+        .gap(px(12.))
         .child(div().flex_none().text_color(color).child(label))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pt(px(2.))
-                .text_size(px(12.))
-                .text_color(t.text_muted)
-                .child(reason),
-        )
+        .child(small(t.text_muted, reason))
 }
 
-fn reason(a: &Assessment, e: &Estimate) -> SharedString {
+/// What to do, or what it costs, when it is not simply "fits"; nothing when it is.
+fn advice(a: &Assessment) -> Option<String> {
     let b = format::bytes;
-    let ctx = format::tokens(e.context);
     match a.reason {
-        Reason::Fits { needed, limit } => format!(
-            "Estimated: needs about {} of the {} for models, with a {ctx}-token context.",
-            b(needed),
-            b(limit)
-        ),
-        Reason::OnGpu { needed } => format!(
-            "Estimated: runs on the graphics card and needs about {} of its memory with a \
-             {ctx}-token context.",
-            b(needed)
-        ),
-        Reason::TightNow { needed, available } => format!(
-            "Estimated: needs about {} with a {ctx}-token context, and {} is free now. Close \
-             other programs before you load it.",
-            b(needed),
+        Reason::Fits { .. } | Reason::OnGpu { .. } => None,
+        Reason::TightNow { available, .. } => Some(format!(
+            "Only {} free now: close other programs before you load it.",
             b(available)
-        ),
-        Reason::Split => "Estimated: only part fits on the graphics card; the rest runs on the \
-                          processor, which is slower."
-            .to_owned(),
-        Reason::ShortContext { context } => format!(
-            "Estimated: fits with a {}-token context instead of {}, so it keeps less of the \
-             chat in mind.",
-            format::tokens(context),
-            format::tokens(e.wanted)
-        ),
-        Reason::OverLimit { needed, limit } => format!(
-            "Estimated: needs about {}, more than the {} for models. Raise it in Settings > \
-             Models.",
-            b(needed),
+        )),
+        Reason::Split => Some("Part of it runs on the processor, which is slower.".to_owned()),
+        Reason::ShortContext { context } => Some(format!(
+            "Fits with a {}-token context, so it keeps less of the chat in mind.",
+            format::tokens(context)
+        )),
+        Reason::OverLimit { limit, .. } => Some(format!(
+            "More than the {} for models. Raise it in Settings > Models.",
             b(limit)
-        ),
-        Reason::TooLarge { needed, total } => format!(
-            "Estimated: needs about {} with a {ctx}-token context; this computer has {} of \
-             memory.",
-            b(needed),
-            b(total)
-        ),
-        Reason::TooLargeEvenSplit => "Estimated: too large for the graphics card's memory, even \
-                                      with part of it on the processor."
-            .to_owned(),
+        )),
+        Reason::TooLarge { total, .. } => {
+            Some(format!("More than the {} this computer has.", b(total)))
+        }
+        Reason::TooLargeEvenSplit => {
+            Some("Too large even with part of it on the processor.".to_owned())
+        }
     }
-    .into()
 }
 
-/// One line per memory pool, with a bar against the memory for models. A graphics card
-/// that shares system memory is part of that pool, so it is one line; a card with memory of
-/// its own is a pool apart, never added to it.
-fn usage_lines(e: &Estimate, memory: Memory, t: &Theme) -> Vec<Div> {
-    if memory.discrete_gpu.is_none() {
-        let all = e.devices.iter().fold(Usage::default(), |sum, d| Usage {
-            weights: sum.weights.saturating_add(d.usage.weights),
-            context: sum.context.saturating_add(d.usage.context),
-            compute: sum.compute.saturating_add(d.usage.compute),
-        });
+/// The pools a model uses, with what it takes from each and the room there. A graphics
+/// card that shares system memory is part of that one pool; a card with memory of its own
+/// is a pool apart, never added to it.
+fn pools(e: &Estimate, memory: Memory) -> Vec<(&'static str, Usage, u64)> {
+    let sum = |usages: &mut dyn Iterator<Item = Usage>| {
+        usages.fold(Usage::default(), |sum, u| Usage {
+            weights: sum.weights.saturating_add(u.weights),
+            context: sum.context.saturating_add(u.context),
+            compute: sum.compute.saturating_add(u.compute),
+        })
+    };
+    let Some(gpu_memory) = memory.discrete_gpu else {
         let label = if e.uses_gpu() {
-            "Memory, shared with the graphics card"
+            "Shared memory"
         } else {
             "Memory"
         };
-        return vec![
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(bar(all, memory.limit, t))
-                .child(small(t.text_muted, format!("{label}: {}", parts(all)))),
-        ];
-    }
-    e.devices
+        return vec![(
+            label,
+            sum(&mut e.devices.iter().map(|d| d.usage)),
+            memory.limit,
+        )];
+    };
+    let gpu = sum(&mut e
+        .devices
         .iter()
-        .filter(|d| d.usage.total() > 0)
-        .map(|d| match &d.device {
-            Device::Host => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(bar(d.usage, memory.limit, t))
-                .child(small(t.text_muted, format!("Memory: {}", parts(d.usage)))),
-            Device::Gpu(name) => small(
-                t.text_muted,
-                format!("Graphics card ({name}): {}", parts(d.usage)),
-            ),
-        })
-        .collect()
+        .filter(|d| matches!(d.device, Device::Gpu(_)))
+        .map(|d| d.usage));
+    let host = sum(&mut e
+        .devices
+        .iter()
+        .filter(|d| d.device == Device::Host)
+        .map(|d| d.usage));
+    [
+        ("Graphics card", gpu, gpu_memory),
+        ("Memory", host, memory.limit),
+    ]
+    .into_iter()
+    .filter(|(_, u, _)| u.total() > 0)
+    .collect()
 }
 
-fn parts(u: Usage) -> String {
-    [
-        ("weights", u.weights),
-        ("context", u.context),
-        ("overhead", u.compute),
+/// "4.6 / 24.0 GB", or both units when they differ.
+fn amount(used: u64, room: u64) -> String {
+    let (used, room) = (format::bytes(used), format::bytes(room));
+    match (used.rsplit_once(' '), room.rsplit_once(' ')) {
+        (Some((n, u1)), Some((_, u2))) if u1 == u2 => format!("{n} / {room}"),
+        _ => format!("{used} / {room}"),
+    }
+}
+
+fn breakdown(pool: &str, u: Usage, e: &Estimate) -> String {
+    let parts = [
+        ("Weights", u.weights),
+        ("Context", u.context),
+        ("Overhead", u.compute),
     ]
     .into_iter()
     .filter(|(_, bytes)| *bytes > 0)
     .map(|(what, bytes)| format!("{what} {}", format::bytes(bytes)))
     .collect::<Vec<_>>()
-    .join(", ")
+    .join(", ");
+    format!(
+        "{pool}, estimated: {parts}.\nFor a {}-token context.",
+        format::tokens(e.context)
+    )
 }
 
 /// Weights, context and overhead as three shades of the accent over the pool's size. The
-/// numbers beside it carry the same information, so the shades are not the only cue.
+/// numbers beside it and in its tooltip carry the same information.
 fn bar(u: Usage, capacity: u64, t: &Theme) -> Div {
     let scale = capacity.max(u.total()).max(1) as f32;
     let segment = |bytes: u64, alpha: f32| {
@@ -327,9 +359,9 @@ fn bar(u: Usage, capacity: u64, t: &Theme) -> Div {
     };
     div()
         .flex_none()
-        .w(px(200.))
-        .h(px(8.))
-        .rounded(px(4.))
+        .w(px(120.))
+        .h(px(6.))
+        .rounded(px(3.))
         .overflow_hidden()
         .flex()
         .bg(t.press)

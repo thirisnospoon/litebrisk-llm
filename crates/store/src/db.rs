@@ -7,13 +7,15 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::models::{Model, NewModel, Ownership, Thinking};
+use crate::models::{Model, NewModel, Ownership, Thinking, clean_label};
 
 /// Schema versions in order; `PRAGMA user_version` counts how many have been applied.
 const MIGRATIONS: &[&str] = &[
     include_str!("schema/1.sql"),
     include_str!("schema/2.sql"),
     include_str!("schema/3.sql"),
+    include_str!("schema/4.sql"),
+    include_str!("schema/5.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -173,6 +175,26 @@ impl Db {
         })
     }
 
+    /// Gives a model a name of the user's; a blank name, or the model's own, removes it.
+    /// Returns the name kept.
+    pub fn set_model_label(
+        &self,
+        id: i64,
+        text: &str,
+    ) -> impl Future<Output = Result<Option<String>, DbError>> + use<> {
+        let text = text.to_owned();
+        self.call(move |conn| {
+            let own: String =
+                conn.query_row("SELECT name FROM models WHERE id = ?1", [id], |r| r.get(0))?;
+            let label = clean_label(&text, &own);
+            conn.execute(
+                "UPDATE models SET label = ?2 WHERE id = ?1",
+                params![id, label],
+            )?;
+            Ok(label)
+        })
+    }
+
     /// Removes a model from the list. The file is not touched.
     pub fn remove_model(&self, id: i64) -> impl Future<Output = Result<(), DbError>> + use<> {
         self.call(move |conn| {
@@ -183,7 +205,7 @@ impl Db {
 }
 
 const SELECT_MODEL: &str = "SELECT id, path, ownership, size_bytes, modified_at, header_bytes, \
-     name, architecture, size_label, file_type, context_length, added_at, thinking FROM models";
+     name, architecture, size_label, file_type, context_length, added_at, thinking, label FROM models";
 
 fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
     let ownership: String = row.get(2)?;
@@ -220,6 +242,7 @@ fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
                 .transpose()?,
         },
         added_at: row.get(11)?,
+        label: row.get(13)?,
     })
 }
 
@@ -346,6 +369,31 @@ mod tests {
         block_on(db.set_model_thinking(old.id, Thinking::Levels)).unwrap();
         let listed = block_on(db.models()).unwrap();
         assert_eq!(listed[0].new.thinking, Some(Thinking::Levels));
+    }
+
+    #[test]
+    fn a_model_keeps_the_name_it_was_given() {
+        let dir = TestDir::new();
+        let db = Db::open(&dir.path().join("app.sqlite3")).unwrap();
+        let Added::New(m) = block_on(db.add_model(new_model(r"D:\m\q.gguf"))).unwrap() else {
+            panic!("expected a new row");
+        };
+        assert_eq!(m.display_name(), "Qwen3 0.6B");
+        let kept = block_on(db.set_model_label(m.id, "  Quick\nhelper  ")).unwrap();
+        assert_eq!(kept.as_deref(), Some("Quick helper"));
+        let listed = &block_on(db.models()).unwrap()[0];
+        assert_eq!(listed.display_name(), "Quick helper");
+        assert_eq!(listed.new.name, "Qwen3 0.6B");
+        let long = "x".repeat(200);
+        let kept = block_on(db.set_model_label(m.id, &long)).unwrap();
+        assert_eq!(
+            kept.map(|l| l.chars().count()),
+            Some(crate::models::MAX_LABEL)
+        );
+        for clear in ["   ", "Qwen3 0.6B"] {
+            assert_eq!(block_on(db.set_model_label(m.id, clear)).unwrap(), None);
+            assert_eq!(block_on(db.models()).unwrap()[0].label, None);
+        }
     }
 
     #[test]

@@ -1,0 +1,38 @@
+[
+ {
+  "id": "unsloth/Qwen3.8-27B-GGUF",
+  "likes": 6207,
+  "private": false,
+  "downloads": 9231356,
+  "tags": [
+   "gguf",
+   "qwen3_5",
+   "unsloth",
+   "qwen",
+   "base_model:Qwen/Qwen3.8-27B",
+   "base_model:quantized:Qwen/Qwen3.8-27B",
+   "license:apache-2.0",
+   "endpoints_compatible"
+  ],
+  "modelId": "unsloth/Qwen3.8-27B-GGUF"
+ },
+ {
+  "id": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+  "likes": 1258,
+  "private": false,
+  "downloads": 8198414,
+  "tags": [
+   "gguf",
+   "gsq",
+   "rco",
+   "quantization",
+   "mixed-precision",
+   "ist-daslab",
+   "moe",
+   "multimodal"
+  ],
+  "pipeline_tag": "image-text-to-text",
+  "library_name": "gguf",
+  "modelId": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+ }
+]

@@ -1,0 +1,47 @@
+[
+ {
+  "type": "directory",
+  "oid": "c8952f5e7d1c817e59f2d2f9c10121b5e81cc1e3",
+  "size": 0,
+  "path": "BF16"
+ },
+ {
+  "type": "file",
+  "oid": "c31194894c64179b28472378f4e6bf55d2fbb907",
+  "size": 4238,
+  "path": ".gitattributes"
+ },
+ {
+  "type": "file",
+  "oid": "6d2baf8fc599e207662ad3039f2699efc6688119",
+  "size": 16056478688,
+  "lfs": {
+   "oid": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d",
+   "size": 16056478688,
+   "pointerSize": 136
+  },
+  "path": "Qwen3.8-27B-Q4_0.gguf"
+ },
+ {
+  "type": "file",
+  "oid": "b07beb29ef0730d04cf4384ccea3721ab3999674",
+  "size": 17540705248,
+  "lfs": {
+   "oid": "3e020514545c310dfc511dc8d3ddc23482b645189cb9287816d84bed6eddd4ac",
+   "size": 17540705248,
+   "pointerSize": 136
+  },
+  "path": "Qwen3.8-27B-Q4_1.gguf"
+ },
+ {
+  "type": "file",
+  "oid": "35ac97ff5397c87e482b6ea8fab31c02696ad1f6",
+  "size": 29047086048,
+  "lfs": {
+   "oid": "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348",
+   "size": 29047086048,
+   "pointerSize": 136
+  },
+  "path": "Qwen3.8-27B-Q8_0.gguf"
+ }
+]

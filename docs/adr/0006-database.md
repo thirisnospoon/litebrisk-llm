@@ -103,8 +103,29 @@ template reads `enable_thinking` (Qwen3), `levels` when it reads `reasoning_effo
 schema 2 have NULL, and the app reads their headers once on start and fills it in; a file
 that cannot be read stays NULL and the request leaves thinking to the template.
 
+### Schema 4
+
+`crates/store/src/schema/4.sql` adds `models.label`, a name the user gave the model. It
+is one line, trimmed, at most 64 characters; blank or equal to the model's own name means
+none, stored as NULL. The model's own name (`models.name`, from the header) is not
+changed and is still shown next to the label.
+
 Regenerating a reply or editing a message deletes the messages from that point on and
 writes new ones; `seq` continues from the last kept message.
+
+### Schema 5
+
+`crates/store/src/schema/5.sql` adds two columns.
+
+- `messages.model_id`: the model that wrote a reply, set when the reply finishes. My
+  models shows a model's speed on this computer as the average of its last 20 finished
+  replies. It is NULL for replies written before this version and after the model is
+  removed.
+- `chats.context_from`: the `seq` of the first message the model is sent, once older ones
+  no longer fit its context; NULL sends all of them. The app sets it when it trims a
+  conversation and keeps it between sends, so what the model reads starts the same way
+  each time and the runtime can reuse its work. Deleting messages from that point or
+  before it, to regenerate or edit, sets it back to NULL in the same transaction.
 
 ## Why
 

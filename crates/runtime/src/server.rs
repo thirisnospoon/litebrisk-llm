@@ -252,6 +252,10 @@ fn arguments(launch: &Launch, port: u16, key_file: &Path) -> Vec<OsString> {
     add("--no-cors-credentials");
     add("--parallel");
     add("1");
+    // Said in the model's thinking when a reply's thinking budget runs out, so that it
+    // answers instead of stopping mid-thought.
+    add("--reasoning-budget-message");
+    add("\n\nTime is up; I will answer now with what I have.\n");
     add("-c");
     add(&launch.context.to_string());
     if launch.cpu_only {

@@ -9,16 +9,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
-use store::{Added, Db, Model, Ownership};
+use store::{Added, Db, MAX_LABEL, Model, Ownership};
 
 use self::fit::Fit;
 use crate::format;
 use crate::icons::icon;
-use crate::shell::Shell;
+use crate::shell::{Shell, secondary};
+use crate::text_area::{Submitted, TextArea};
 use crate::widgets::{ButtonKind, button, icon_button, text_button};
 
 /// What the list knows about a model's file right now.
@@ -38,9 +39,13 @@ struct Row {
 }
 
 /// The list as shown, and the imports in flight.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ModelList {
     rows: Vec<Row>,
+    /// Each model's measured writing speed, tokens per second, by model id.
+    speeds: Vec<(i64, f64)>,
+    /// The model being renamed, the field with the new name, and its Enter.
+    renaming: Option<(i64, Entity<TextArea>, Subscription)>,
     loaded: bool,
     importing: usize,
     /// A planner run is in flight; they run one at a time.
@@ -86,6 +91,31 @@ impl Shell {
             });
         })
         .detach();
+        self.load_speeds(cx);
+    }
+
+    /// Reads each model's measured speed; after a reply, the new one counts.
+    pub(crate) fn load_speeds(&mut self, cx: &mut Context<Self>) {
+        let speeds = self.db.model_speeds();
+        cx.spawn(async move |this, cx| {
+            // Without them the cards just show no speed.
+            if let Ok(speeds) = speeds.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.models.speeds = speeds;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Model `id`'s measured speed, if it has written any replies.
+    pub(crate) fn model_speed(&self, id: i64) -> Option<f64> {
+        self.models
+            .speeds
+            .iter()
+            .find(|(model, _)| *model == id)
+            .map(|(_, speed)| *speed)
     }
 
     /// Models listed before the app read what their templates allow about thinking: read
@@ -129,6 +159,61 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    fn start_rename(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.models.rows.iter().find(|r| r.model.id == id) else {
+            return;
+        };
+        let current = row.model.display_name().to_owned();
+        let own = row.model.new.name.clone();
+        let theme = self.theme;
+        let field = cx.new(|cx| {
+            let mut field = TextArea::new(SharedString::from(own), theme, cx);
+            field.set_text(&current, cx);
+            field.select_everything(cx);
+            field
+        });
+        let enter = cx.subscribe(&field, |this, _, _: &Submitted, cx| this.finish_rename(cx));
+        window.focus(field.read(cx).focus_handle());
+        self.models.renaming = Some((id, field, enter));
+        cx.notify();
+    }
+
+    /// Ends renaming without saving. Returns whether there was anything to end.
+    pub(crate) fn cancel_rename(&mut self, cx: &mut Context<Self>) -> bool {
+        let renaming = self.models.renaming.take().is_some();
+        if renaming {
+            cx.notify();
+        }
+        renaming
+    }
+
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, field, _)) = self.models.renaming.take() else {
+            return;
+        };
+        let text = field.read(cx).text().to_owned();
+        let saved = self.db.set_model_label(id, &text);
+        cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(label) => {
+                        if let Some(row) = this.models.rows.iter_mut().find(|r| r.model.id == id) {
+                            row.model.label = label;
+                        }
+                    }
+                    Err(error) => this
+                        .models
+                        .messages
+                        .push(format!("The name could not be saved: {error}.").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn pick_models(&mut self, cx: &mut Context<Self>) {
@@ -338,10 +423,9 @@ impl Shell {
                 format!("{n} {}", if n == 1 { "model" } else { "models" }).into()
             }
             n => format!(
-                "{n} {}, {} downloaded into {}",
+                "{n} {}, {} downloaded",
                 if n == 1 { "model" } else { "models" },
                 format::bytes(downloaded),
-                self.layout.models.display()
             )
             .into(),
         };
@@ -423,7 +507,29 @@ impl Shell {
                 .gap(px(8.))
                 .children(list.rows.iter().map(|row| self.model_row(row, cx)))
         });
-        let more = list.loaded.then(|| self.more_models(cx)).flatten();
+        let more = list.loaded.then(|| {
+            div()
+                .pt(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(button(
+                    "models-discover",
+                    "Find more models",
+                    if list.rows.is_empty() {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    &t,
+                    cx.listener(|this, _, _, cx| this.show_discover(cx)),
+                ))
+                .child(secondary(
+                    &t,
+                    "Discover searches Hugging Face and shows whether each file fits \
+                     before you download it.",
+                ))
+        });
 
         div()
             .id("models-page")
@@ -454,6 +560,95 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The model's name, the user's if they gave one with the file's own beside it, and
+    /// the way to rename it; or the field while it is being renamed.
+    fn model_title(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let id = row.model.id;
+        if let Some((_, field, _)) = self.models.renaming.as_ref().filter(|r| r.0 == id) {
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(t.focus_ring)
+                        .bg(t.bg)
+                        .child(field.clone()),
+                )
+                .child(button(
+                    ("rename-save", id as u64),
+                    "Save",
+                    ButtonKind::Primary,
+                    &t,
+                    cx.listener(|this, _, _, cx| this.finish_rename(cx)),
+                ))
+                .child(button(
+                    ("rename-cancel", id as u64),
+                    "Cancel",
+                    ButtonKind::Secondary,
+                    &t,
+                    cx.listener(|this, _, _, cx| {
+                        this.cancel_rename(cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .child(format!(
+                            "Up to {MAX_LABEL} characters; empty for its own name"
+                        )),
+                )
+                .into_any_element();
+        }
+        let own = row.model.new.name.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(row.model.display_name().to_owned()),
+            )
+            .when(row.model.label.is_some(), |d| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(own),
+                )
+            })
+            .child(
+                icon_button(
+                    ("rename", id as u64),
+                    "pencil",
+                    "Rename",
+                    &t,
+                    cx.listener(move |this, _, window, cx| this.start_rename(id, window, cx)),
+                )
+                .flex_none(),
+            )
+            .into_any_element()
+    }
+
     fn model_row(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let m = &row.model.new;
@@ -463,23 +658,22 @@ impl Shell {
             m.size_label.as_deref(),
             m.file_type.as_deref(),
             Some(&format::bytes(m.size_bytes)),
-            Some(if managed {
-                "Downloaded"
-            } else {
-                "Imported, stays where it is"
-            }),
+            (!managed).then_some("Imported, stays where it is"),
         ]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" \u{00b7} ");
-        let (where_color, where_text) = match row.file {
-            FileState::Present => (t.text_muted, m.path.clone()),
-            FileState::Missing => (t.error, format!("File not found: {}", m.path)),
-            FileState::Changed => (
+        // A downloaded file lives in the data folder, behind Show in folder; an imported
+        // one's place is worth seeing, and so is a file that is gone or changed.
+        let file_line = match row.file {
+            FileState::Present if managed => None,
+            FileState::Present => Some((t.text_muted, m.path.clone())),
+            FileState::Missing => Some((t.error, format!("File not found: {}", m.path))),
+            FileState::Changed => Some((
                 t.warning,
                 format!("The file changed since it was added: {}", m.path),
-            ),
+            )),
         };
         let path = PathBuf::from(&m.path);
         let confirming = self.models.confirm_delete == Some(id);
@@ -580,29 +774,24 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(m.name.clone()),
-                            )
+                            .child(self.model_title(row, cx))
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(t.text_muted)
                                     .child(details),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(where_color)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(where_text),
-                            ),
+                            .when_some(file_line, |d, (color, text)| {
+                                d.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(color)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(text),
+                                )
+                            }),
                     )
                     .child(actions),
             )

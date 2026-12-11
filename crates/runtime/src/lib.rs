@@ -4,9 +4,11 @@
 //! from it (ADR 0002).
 
 mod chat;
+mod context;
 mod models;
 mod package;
 mod planner;
+mod remote;
 mod server;
 mod unpack;
 
@@ -17,9 +19,11 @@ use std::path::PathBuf;
 use net::{Cancel, Download, DownloadError, Net, Progress};
 
 pub use chat::{ChatError, Delta, Finished, Message, Role, Sampling, ThinkingArg, reply};
-pub use models::{ModelDownloadError, PICKS, Pick, download_model};
+pub use context::{Turn, count_tokens, repeating, reply_room, trim_point};
+pub use models::{ModelDownloadError, PICKS, Pick, Source, download_model};
 pub use package::{Backend, CPU, Package, VULKAN, for_machine};
 pub use planner::{Gpu, Plan, PlanError, Target, estimate, plan};
+pub use remote::{HeaderCache, plan_header};
 pub use server::{Exited, Launch, Server, StartError, start};
 pub use unpack::UnpackError;
 
@@ -288,7 +292,10 @@ pub(crate) mod tests {
             &ask("Say hello in five words. /no_think"),
             Sampling {
                 temperature: 0.7,
-                thinking: ThinkingArg::Enabled(false),
+                thinking: ThinkingArg::Enabled {
+                    on: false,
+                    budget: None,
+                },
             },
             move |d| {
                 if let Delta::Content(t) = d {
@@ -312,7 +319,10 @@ pub(crate) mod tests {
             &ask("Count from 1 to 2000, one number per line. /no_think"),
             Sampling {
                 temperature: 0.7,
-                thinking: ThinkingArg::Enabled(false),
+                thinking: ThinkingArg::Enabled {
+                    on: false,
+                    budget: None,
+                },
             },
             move |_| {
                 let mut n = seen.lock().unwrap();
@@ -337,7 +347,10 @@ pub(crate) mod tests {
             &ask("Say OK. /no_think"),
             Sampling {
                 temperature: 0.7,
-                thinking: ThinkingArg::Enabled(false),
+                thinking: ThinkingArg::Enabled {
+                    on: false,
+                    budget: None,
+                },
             },
             move |_| {
                 mark.lock().unwrap().get_or_insert(asked.elapsed());

@@ -155,6 +155,11 @@ impl DataFolder {
     pub fn runtimes_dir(&self) -> PathBuf {
         self.root.join("runtimes")
     }
+
+    /// Things the app can fetch again, such as model headers from Hugging Face; capped.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
 }
 
 /// The path in the pointer file, or `None` when there is no pointer.

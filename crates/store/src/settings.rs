@@ -36,6 +36,8 @@ pub enum RunOn {
 pub enum Effort {
     /// No thinking where it can be turned off; the lowest effort where it cannot.
     Off,
+    /// A short look first.
+    Low,
     /// The model's own default.
     #[default]
     Normal,

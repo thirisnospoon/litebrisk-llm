@@ -162,12 +162,62 @@ pub static PICKS: [Pick; 9] = [
 
 const MIB: u64 = 1024 * 1024;
 
-impl Pick {
+/// A model file at one commit of a Hugging Face repository, with the size and SHA-256
+/// Hugging Face lists for it: everything a download is pinned to (ADR 0008, ADR 0010).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Source {
+    pub author: String,
+    pub repo: String,
+    pub revision: String,
+    /// The path inside the repository, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Source {
     pub fn url(&self) -> String {
         format!(
             "https://huggingface.co/{}/{}/resolve/{}/{}",
-            self.author, self.repo, self.revision, self.file
+            self.author, self.repo, self.revision, self.path
         )
+    }
+
+    /// The parts of the path under `models\`, if each is a plain name. Names come from
+    /// Hugging Face, which is checked before this, so this only refuses what slipped past.
+    fn segments(&self) -> Option<Vec<&str>> {
+        let ok = |part: &str| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.len() <= 255
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        let parts: Vec<&str> = [self.author.as_str(), self.repo.as_str()]
+            .into_iter()
+            .chain(self.path.split('/'))
+            .collect();
+        (parts.iter().all(|p| ok(p)) && self.path.to_ascii_lowercase().ends_with(".gguf"))
+            .then_some(parts)
+    }
+}
+
+impl Pick {
+    pub fn url(&self) -> String {
+        self.source().url()
+    }
+
+    pub fn source(&self) -> Source {
+        Source {
+            author: self.author.to_owned(),
+            repo: self.repo.to_owned(),
+            revision: self.revision.to_owned(),
+            path: self.file.to_owned(),
+            size: self.size,
+            sha256: self.sha256,
+        }
     }
 
     /// The planner's numbers for this file before it is downloaded, at the longest context
@@ -228,49 +278,66 @@ pub enum ModelDownloadError {
     Download(#[from] DownloadError),
     #[error("cannot write to the data folder: {0}")]
     Disk(io::Error),
+    #[error("the file's name cannot be used as a file name here")]
+    BadName,
 }
 
 impl Layout {
-    /// Where a downloaded pick lives: `models\<author>\<repo>\<file>` (ADR 0005).
-    pub fn model_file(&self, pick: &Pick) -> PathBuf {
-        self.models
-            .join(pick.author)
-            .join(pick.repo)
-            .join(pick.file)
+    /// Where a downloaded model lives: `models\<author>\<repo>\<path>` (ADR 0005), or
+    /// `None` for a name that cannot be a path there.
+    pub fn model_file(&self, source: &Source) -> Option<PathBuf> {
+        let mut path = self.models.clone();
+        path.extend(source.segments()?);
+        Some(path)
     }
 
-    /// Bytes an earlier, unfinished download of `pick` left.
-    pub fn model_downloaded(&self, pick: &Pick) -> u64 {
-        std::fs::metadata(self.model_part(pick)).map_or(0, |m| m.len().min(pick.size))
+    /// Bytes an earlier, unfinished download of `source` left.
+    pub fn model_downloaded(&self, source: &Source) -> u64 {
+        self.model_part(source)
+            .and_then(|part| std::fs::metadata(part).ok())
+            .map_or(0, |m| m.len().min(source.size))
     }
 
-    fn model_part(&self, pick: &Pick) -> PathBuf {
-        self.downloads.join(format!(
-            "{}--{}--{}.part",
-            pick.author, pick.repo, pick.file
-        ))
+    /// Deletes what an unfinished download of `source` left. Call it only while no
+    /// download of it runs.
+    pub fn discard_download(&self, source: &Source) -> io::Result<()> {
+        let Some(part) = self.model_part(source) else {
+            return Ok(());
+        };
+        match std::fs::remove_file(part) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    fn model_part(&self, source: &Source) -> Option<PathBuf> {
+        Some(
+            self.downloads
+                .join(format!("{}.part", source.segments()?.join("--"))),
+        )
     }
 }
 
-/// Downloads and checks `pick`, then moves it into `models\`, returning its path. An
+/// Downloads and checks `source`, then moves it into `models\`, returning its path. An
 /// interrupted download resumes next time.
 pub fn download_model<P>(
     net: &Net,
     layout: &Layout,
-    pick: &'static Pick,
+    source: Source,
     progress: P,
     cancel: &Cancel,
 ) -> impl Future<Output = Result<PathBuf, ModelDownloadError>> + use<P>
 where
     P: Fn(Progress) + Send + Sync + 'static,
 {
-    fetch(net, layout, pick, pick.url(), progress, cancel)
+    let url = source.url();
+    fetch(net, layout, source, url, progress, cancel)
 }
 
 fn fetch<P>(
     net: &Net,
     layout: &Layout,
-    pick: &'static Pick,
+    source: Source,
     url: String,
     progress: P,
     cancel: &Cancel,
@@ -282,8 +349,11 @@ where
     let layout = layout.clone();
     let cancel = cancel.clone();
     async move {
-        let target = layout.model_file(pick);
-        if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == pick.size) {
+        let (Some(target), Some(part)) = (layout.model_file(&source), layout.model_part(&source))
+        else {
+            return Err(ModelDownloadError::BadName);
+        };
+        if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == source.size) {
             return Ok(target);
         }
         let folder = target
@@ -292,18 +362,17 @@ where
         for dir in [folder, layout.downloads.as_path()] {
             std::fs::create_dir_all(dir).map_err(ModelDownloadError::Disk)?;
         }
-        let needed = pick.size - layout.model_downloaded(pick);
+        let needed = source.size - layout.model_downloaded(&source);
         let free =
             platform::disk::free_space(&layout.downloads).map_err(ModelDownloadError::Disk)?;
         if free < needed {
             return Err(ModelDownloadError::NoSpace { needed, free });
         }
-        let part = layout.model_part(pick);
         net.download(
             Download {
                 url,
-                size: pick.size,
-                sha256: pick.sha256,
+                size: source.size,
+                sha256: source.sha256,
                 part: part.clone(),
             },
             progress,
@@ -408,10 +477,45 @@ mod tests {
         };
         let pick = PICKS.iter().find(|p| p.name == "Qwen3 4B").unwrap();
         assert_eq!(
-            layout.model_file(pick),
-            PathBuf::from(r"D:\L\models\Qwen\Qwen3-4B-GGUF\Qwen3-4B-Q4_K_M.gguf")
+            layout.model_file(&pick.source()),
+            Some(PathBuf::from(
+                r"D:\L\models\Qwen\Qwen3-4B-GGUF\Qwen3-4B-Q4_K_M.gguf"
+            ))
         );
-        assert!(layout.model_part(pick).starts_with(r"D:\L\downloads"));
+        let part = layout.model_part(&pick.source()).unwrap();
+        assert!(part.starts_with(r"D:\L\downloads"));
+        // A file in a folder of its repository keeps the folder.
+        let nested = Source {
+            path: "Q4/model.gguf".into(),
+            ..pick.source()
+        };
+        assert_eq!(
+            layout.model_file(&nested),
+            Some(PathBuf::from(
+                r"D:\L\models\Qwen\Qwen3-4B-GGUF\Q4\model.gguf"
+            ))
+        );
+        // Names that would leave models\ are refused.
+        for path in [
+            "../x.gguf",
+            "a/../../x.gguf",
+            "x.bin",
+            "a\\b.gguf",
+            "C:x.gguf",
+            "",
+        ] {
+            let bad = Source {
+                path: path.into(),
+                ..pick.source()
+            };
+            assert_eq!(layout.model_file(&bad), None, "{path}");
+            assert_eq!(layout.model_part(&bad), None, "{path}");
+        }
+        let bad_author = Source {
+            author: "..".into(),
+            ..pick.source()
+        };
+        assert_eq!(layout.model_file(&bad_author), None);
     }
 
     #[test]
@@ -423,19 +527,14 @@ mod tests {
 
         let dir = Dir::new("model");
         let bytes = b"GGUF and then the weights".to_vec();
-        let pick: &'static Pick = Box::leak(Box::new(Pick {
-            name: "Test",
-            about: "",
-            license: "MIT",
-            author: "a",
-            repo: "r",
-            revision: "0",
-            file: "m.gguf",
+        let source = Source {
+            author: "a".into(),
+            repo: "r".into(),
+            revision: "0".into(),
+            path: "m.gguf".into(),
             size: bytes.len() as u64,
             sha256: sha2::Sha256::digest(&bytes).into(),
-            context_max: 4096,
-            usage_mib: [[0, 0, 0], [0, 0, 0]],
-        }));
+        };
         let layout = Layout {
             runtimes: dir.0.join("runtimes"),
             downloads: dir.0.join("downloads"),
@@ -446,7 +545,7 @@ mod tests {
         let path = block_on(fetch(
             &net,
             &layout,
-            pick,
+            source.clone(),
             url.clone(),
             |_| {},
             &Cancel::new(),
@@ -454,12 +553,12 @@ mod tests {
         .unwrap();
         assert_eq!(path, dir.0.join(r"models\a\r\m.gguf"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(layout.model_downloaded(pick), 0, "no part file is left");
+        assert_eq!(layout.model_downloaded(&source), 0, "no part file is left");
         // A second request finds the file in place and does not fetch it again.
         let again = block_on(fetch(
             &net,
             &layout,
-            pick,
+            source.clone(),
             "http://127.0.0.1:9/x".into(),
             |_| {},
             &Cancel::new(),
@@ -467,11 +566,11 @@ mod tests {
         assert_eq!(again.unwrap(), path);
 
         // Bytes that are not the pinned file are refused and nothing reaches models\.
-        let wrong: &'static Pick = Box::leak(Box::new(Pick {
-            file: "w.gguf",
+        let wrong = Source {
+            path: "w.gguf".into(),
             sha256: [0; 32],
-            ..*pick
-        }));
+            ..source
+        };
         let result = block_on(fetch(&net, &layout, wrong, url, |_| {}, &Cancel::new()));
         assert!(
             matches!(

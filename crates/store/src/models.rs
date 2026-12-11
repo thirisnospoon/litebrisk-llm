@@ -95,6 +95,30 @@ pub struct Model {
     pub id: i64,
     pub new: NewModel,
     pub added_at: i64,
+    /// A name the user gave it.
+    pub label: Option<String>,
+}
+
+/// The longest name the user may give a model, in characters.
+pub const MAX_LABEL: usize = 64;
+
+impl Model {
+    /// The user's name for it, or the file's own.
+    pub fn display_name(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.new.name)
+    }
+}
+
+/// A name as the user typed it, made fit to keep: one line, trimmed, at most
+/// [`MAX_LABEL`] characters. `None` when nothing is left or it is the model's own name.
+pub(crate) fn clean_label(text: &str, own: &str) -> Option<String> {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed: String = line.trim().chars().take(MAX_LABEL).collect();
+    let trimmed = trimmed.trim_end();
+    (!trimmed.is_empty() && trimmed != own).then(|| trimmed.to_owned())
 }
 
 #[derive(Debug, thiserror::Error)]

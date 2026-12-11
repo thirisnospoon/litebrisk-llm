@@ -20,10 +20,11 @@ Nothing released yet.
   `.gguf` file with Import a GGUF file or by dropping it on the window; the file stays
   where it is and is never moved or deleted. Partial or damaged files are refused with the
   reason. A listed file that is gone or has changed size is marked as such.
-- Settings > Runtime downloads llama.cpp from GitHub: the build for graphics cards
-  (Vulkan, 36.8 MB) when the computer has one, the processor build (24.4 MB) when not. It
-  is checked against the hash the app carries and unpacked. The download shows its progress, can
-  be cancelled, and resumes where it stopped.
+- The app downloads llama.cpp from GitHub when it is first needed, with the first model or
+  from the chat: the build for graphics cards (Vulkan, 36.8 MB) when the computer has one,
+  the processor build (24.4 MB) when not. It is checked against the hash the app carries
+  and unpacked. The download shows its progress, can be cancelled, and resumes where it
+  stopped.
 - Settings > Network has Work offline, which stops all network access. The app connects
   only to download something you asked for, and only to GitHub.
 - My models shows whether each model fits this computer: Runs well, Runs with reduced
@@ -48,17 +49,49 @@ Nothing released yet.
   it back in the message box; sending replaces it and everything after it.
 - Instructions for a chat, from the chat menu: a role, a language, how long to answer. The
   model reads them before every message.
-- The message box sets how the model answers. Thinking: on or off for Qwen3, low, medium
-  or high for gpt-oss, and not shown for models whose thinking cannot be changed. Style:
-  Precise, Balanced or Creative.
+- The message box sets how the model answers. Thinking: off, low, medium or high for
+  Qwen3, where low and medium end the thinking after about 1,000 and 4,000 tokens and the
+  model then answers; low, medium or high for gpt-oss; not shown for models whose thinking
+  cannot be changed. Style: Precise, Balanced or Creative.
 - The app has its icon in the window, the taskbar and File Explorer.
 - With no model yet, the app offers the models that fit this computer, from nine: Qwen3
   0.6B to 32B, Phi-4 mini and gpt-oss 20B, each with what it needs from this computer
-  before you download it, and one marked as recommended. Download shows progress, can be
-  cancelled and resumes; the file is checked against the hash the app carries. My models
-  offers the ones not downloaded yet.
+  before you download it, and one marked as recommended. Download shows progress and can
+  be paused and resumed later, or cancelled, which deletes what was downloaded; the file
+  is checked against the hash the app carries. My models offers the ones not downloaded
+  yet.
+- The chat's model starts loading as soon as you start typing, so it is ready, or nearly,
+  when you send. If nothing is sent it unloads after the same 30 minutes as after a reply.
+- A model can be given a name of your own with the pencil next to it in My models. The
+  model's own name is shown beside it, and in the model menu; hovering over the model
+  in the message box shows its own name, size and file.
 - A downloaded model can be deleted from My models, which removes its file. Imported models
   are only taken off the list; their files stay where they are.
+- Discover, in the side panel, searches Hugging Face for GGUF models: by name, sorted by
+  downloads, trending or likes, filtered by size (up to 8B, 9B to 20B, over 20B) and by
+  kind (uncensored, coding, reasoning, reads images, roleplay). Models that do not answer
+  in text, such as image and speech models, are left out. With nothing searched it starts
+  with three of the built-in models picked for this computer.
+- Opening a model in Discover lists its files with quantization and size, the license,
+  and whether it needs a Hugging Face account. The suggested file, Q4_K_M where there is
+  one, comes first with its verdict; Will it fit? gets the verdict for any other. The app
+  reads only the file's header for this, a few megabytes, keeps it in the cache folder
+  (50 MB at most) and asks llama.cpp's planner, so the verdict means the same as for a
+  file on disk. Download pins the file to the commit and checks its SHA-256, pauses and
+  resumes like the built-in models, and puts it in `models\<author>\<repo>\`.
+- My models has Find more models, which opens Discover, in place of the list of built-in
+  models.
+- A chat that outgrows the model's context keeps going: the oldest messages are no longer
+  sent to the model, many at once so it can keep reusing what it already read, and a line
+  in the chat shows where the model's view starts. The instructions are always sent. A
+  message too long for the context on its own is refused with the reason. The message box
+  shows how much of the context the chat takes, such as "3.2K of 32K tokens".
+- While the model reads a long conversation before it answers, the reply shows how far it
+  has got.
+- A reply in which the model keeps writing the same text over and over is stopped, with a
+  note to regenerate it or try a larger model.
+- Thinking runs at a temperature of at least 0.6 whatever the style, as Qwen3 recommends;
+  colder thinking goes round in circles.
 - Replies are shown as Markdown: headings, lists, quotes, tables and code blocks with a
   Copy button. Links in a reply are shown but not opened, and images are not loaded.
 - New look: one side panel with New chat (Ctrl+N), My models, the chats and Settings; the
@@ -67,6 +100,10 @@ Nothing released yet.
 
 ### Fixed
 
+- The end of a long reply, and the Copy and Regenerate buttons under it, were hidden under
+  the message box.
+- Menus in a chat close when you click outside them or press Esc, and open above the
+  message box instead of over it.
 - The memory estimate left out most of the weights of Q4_K models on the processor
   runtime, so such models looked smaller than they are.
 - Starting a second copy of the app on the same data folder shows that it is already

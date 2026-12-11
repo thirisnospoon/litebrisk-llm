@@ -10,13 +10,15 @@ use crate::{Cancel, Hosts};
 type Handler = dyn Fn(Option<u64>, &mut TcpStream) + Send + Sync;
 
 /// A one-thread HTTP/1.1 server on the loopback address.
-struct Server {
-    url: String,
+pub(crate) struct Server {
+    pub(crate) url: String,
     requests: Arc<Mutex<Vec<Option<u64>>>>,
 }
 
 impl Server {
-    fn start(handler: impl Fn(Option<u64>, &mut TcpStream) + Send + Sync + 'static) -> Self {
+    pub(crate) fn start(
+        handler: impl Fn(Option<u64>, &mut TcpStream) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file.zip", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -76,7 +78,7 @@ fn serve(bytes: Vec<u8>) -> impl Fn(Option<u64>, &mut TcpStream) + Send + Sync {
 }
 
 /// Polls a future to completion on this thread; the network thread wakes it.
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
+pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     use std::task::{Context, Poll, Wake, Waker};
     struct Unpark(std::thread::Thread);
     impl Wake for Unpark {

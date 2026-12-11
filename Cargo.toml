@@ -17,6 +17,7 @@ store = { path = "crates/store" }
 domain = { path = "crates/domain" }
 gguf = { path = "crates/gguf" }
 net = { path = "crates/net" }
+hub = { path = "crates/hub" }
 runtime = { path = "crates/runtime" }
 markdown = { path = "crates/markdown" }
 

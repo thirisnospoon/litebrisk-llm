@@ -14,6 +14,7 @@ use store::{
 };
 
 use crate::chat_page::Chats;
+use crate::discover::Discover;
 use crate::icons::icon;
 use crate::models_page::ModelList;
 use crate::picks::Fetch;
@@ -26,6 +27,7 @@ use crate::{Escape, FocusNext, FocusPrevious, NewChat, OpenSettings};
 enum Place {
     Chats,
     Models,
+    Discover,
     Settings(SettingsSection),
 }
 
@@ -33,7 +35,6 @@ enum Place {
 pub(crate) enum SettingsSection {
     Appearance,
     Models,
-    Runtime,
     Network,
     Storage,
 }
@@ -70,6 +71,7 @@ pub(crate) struct Shell {
     /// The graphics cards the planner last found; empty until it has run.
     pub(crate) gpus: Vec<runtime::Gpu>,
     pub(crate) chats: Chats,
+    pub(crate) discover: Discover,
     pub(crate) fetch: Fetch,
     logo: Arc<Image>,
     focus: FocusHandle,
@@ -103,6 +105,7 @@ impl Shell {
         };
         let theme = Theme::for_window(settings.appearance, window.appearance());
         let chats = Chats::new(theme, cx);
+        let discover = Discover::new(theme, cx);
         let mut shell = Self {
             theme,
             place: Place::Chats,
@@ -120,6 +123,7 @@ impl Shell {
             has_gpu: false,
             gpus: Vec::new(),
             chats,
+            discover,
             fetch: Fetch::default(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -148,6 +152,9 @@ impl Shell {
         self.chats
             .instructions
             .update(cx, |area, cx| area.set_theme(theme, cx));
+        self.discover
+            .search
+            .update(cx, |area, cx| area.set_theme(theme, cx));
         // GPUI repaints the title bar from the system setting right after it tells us the
         // setting changed, so set it again once that message is handled.
         cx.spawn_in(window, async move |this, cx| {
@@ -159,10 +166,28 @@ impl Shell {
 
     fn go(&mut self, place: Place, cx: &mut Context<Self>) {
         if self.place != place {
+            if self.place == Place::Discover {
+                self.discover_closed();
+            }
             self.place = place;
+            if place == Place::Discover {
+                self.discover_opened(cx);
+            }
             cx.notify();
         }
         self.estimate_next(cx);
+    }
+
+    pub(crate) fn show_discover(&mut self, cx: &mut Context<Self>) {
+        self.go(Place::Discover, cx);
+    }
+
+    pub(crate) fn showing_discover(&self) -> bool {
+        self.place == Place::Discover
+    }
+
+    pub(crate) fn folder_cache(&self) -> std::path::PathBuf {
+        self.folder.cache_dir()
     }
 
     pub(crate) fn show_models(&mut self, cx: &mut Context<Self>) {
@@ -299,6 +324,14 @@ impl Shell {
                 t,
                 cx.listener(|this, _, _, cx| this.go(Place::Models, cx)),
             ))
+            .child(nav_item(
+                "nav-discover",
+                Some("compass"),
+                "Discover",
+                self.place == Place::Discover,
+                t,
+                cx.listener(|this, _, _, cx| this.go(Place::Discover, cx)),
+            ))
             .when(!self.chats_listed().is_empty(), |d| {
                 d.child(heading(t, "Chats"))
             })
@@ -345,6 +378,7 @@ impl Shell {
         match self.place {
             Place::Chats => self.chats_page(cx),
             Place::Models => self.models_page(cx),
+            Place::Discover => self.discover_page(cx),
             Place::Settings(section) => self.settings_page(section, cx),
         }
     }
@@ -365,7 +399,6 @@ impl Shell {
         let body = match section {
             SettingsSection::Appearance => self.appearance(cx),
             SettingsSection::Models => self.models_section(cx),
-            SettingsSection::Runtime => self.runtime_section(cx),
             SettingsSection::Network => self.network_section(cx),
             SettingsSection::Storage => self.storage(),
         };
@@ -391,12 +424,6 @@ impl Shell {
                         cx,
                     ))
                     .child(entry("set-models", "Models", SettingsSection::Models, cx))
-                    .child(entry(
-                        "set-runtime",
-                        "Runtime",
-                        SettingsSection::Runtime,
-                        cx,
-                    ))
                     .child(entry(
                         "set-network",
                         "Network",
@@ -540,7 +567,11 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.start_new_chat(window, cx)))
-            .on_action(cx.listener(|this, _: &Escape, _, cx| this.chat_escape(cx)))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                if !this.cancel_rename(cx) && !this.discover_escape(cx) {
+                    this.chat_escape(cx);
+                }
+            }))
             .on_action(|_: &FocusNext, window, _| window.focus_next())
             .on_action(|_: &FocusPrevious, window, _| window.focus_prev())
             .size_full()

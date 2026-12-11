@@ -10,7 +10,7 @@ use store::{Model, RunOn, Settings};
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{Shell, secondary, title};
-use crate::widgets::{ButtonKind, button, segment};
+use crate::widgets::{ButtonKind, button, segment, segments};
 
 const GIB: u64 = 1 << 30;
 /// Below this no model in the picks runs with a useful context.
@@ -108,15 +108,7 @@ impl Shell {
 
     pub(crate) fn models_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
-        let group = || {
-            div()
-                .flex()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(t.divider)
-        };
+        let group = || segments(t);
         let run_on = |id: &'static str, label: &str, value: RunOn, cx: &mut Context<Self>| {
             segment(
                 id,

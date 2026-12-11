@@ -11,7 +11,9 @@ publish.workspace = true
 [dependencies]
 domain.workspace = true
 futures.workspace = true
+gguf.workspace = true
 gpui.workspace = true
+hub.workspace = true
 net.workspace = true
 platform.workspace = true
 # Already in the build through gpui; gives the window handle the title bar call needs.

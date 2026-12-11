@@ -33,6 +33,15 @@ pub(crate) fn tokens(n: u32) -> String {
     }
 }
 
+/// A count of tokens in use, in the units of [`tokens`]: "850", "3.2K", "31K".
+pub(crate) fn thousands(n: u32) -> String {
+    match n {
+        0..1024 => n.to_string(),
+        1024..10_240 => format!("{:.1}K", f64::from(n) / 1024.0),
+        _ => format!("{}K", n / 1024),
+    }
+}
+
 /// `text` with its first letter capitalized, for an error message that starts a sentence.
 pub(crate) fn sentence(text: &str) -> String {
     let mut chars = text.chars();

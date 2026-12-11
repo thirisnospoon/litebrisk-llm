@@ -14,6 +14,9 @@ pub struct Chat {
     pub model_id: Option<i64>,
     /// What the model is told before the conversation (a system message), if anything.
     pub instructions: Option<String>,
+    /// The `seq` of the first message the model is sent, once the older ones no longer fit
+    /// its context; `None` sends them all.
+    pub context_from: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -101,14 +104,19 @@ pub struct MessageUpdate {
     pub reasoning: Option<String>,
     pub status: Status,
     pub tokens_per_second: Option<f64>,
+    /// The model writing it; `None` leaves the one recorded.
+    pub model_id: Option<i64>,
 }
+
+/// How many recent replies a model's speed is the average of.
+const SPEED_REPLIES: i64 = 20;
 
 /// The longest instructions a chat keeps, in bytes: well past any useful system message,
 /// and short enough that they never crowd out the conversation by accident.
 pub(crate) const MAX_INSTRUCTIONS: usize = 16 * 1024;
 
 const SELECT_CHAT: &str =
-    "SELECT id, title, model_id, instructions, created_at, updated_at FROM chats";
+    "SELECT id, title, model_id, instructions, created_at, updated_at, context_from FROM chats";
 const SELECT_MESSAGE: &str = "SELECT id, chat_id, seq, role, content, reasoning, status, \
      tokens_per_second, created_at FROM messages";
 
@@ -186,18 +194,41 @@ impl Db {
         })
     }
 
+    /// Where the conversation the model is sent starts; `None` sends all of it.
+    pub fn set_context_from(
+        &self,
+        id: i64,
+        seq: Option<i64>,
+    ) -> impl Future<Output = Result<(), DbError>> + use<> {
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE chats SET context_from = ?2 WHERE id = ?1",
+                params![id, seq],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Deletes the messages of a chat from `seq` on, to answer again or to replace a
-    /// message. Returns how many were deleted.
+    /// message. Returns how many were deleted. If the conversation sent to the model started
+    /// among them, it is sent whole again and trimmed anew.
     pub fn delete_messages_from(
         &self,
         chat_id: i64,
         seq: i64,
     ) -> impl Future<Output = Result<usize, DbError>> + use<> {
         self.call(move |conn| {
-            Ok(conn.execute(
+            let tx = conn.transaction()?;
+            let deleted = tx.execute(
                 "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
                 params![chat_id, seq],
-            )?)
+            )?;
+            tx.execute(
+                "UPDATE chats SET context_from = NULL WHERE id = ?1 AND context_from >= ?2",
+                params![chat_id, seq],
+            )?;
+            tx.commit()?;
+            Ok(deleted)
         })
     }
 
@@ -267,17 +298,38 @@ impl Db {
         self.call(move |conn| {
             let changed = conn.execute(
                 "UPDATE messages SET content = ?2, reasoning = ?3, status = ?4,
-                     tokens_per_second = ?5
+                     tokens_per_second = ?5, model_id = COALESCE(?6, model_id)
                  WHERE id = ?1",
                 params![
                     id,
                     update.content,
                     update.reasoning,
                     update.status.as_str(),
-                    update.tokens_per_second
+                    update.tokens_per_second,
+                    update.model_id
                 ],
             )?;
             Ok(changed == 1)
+        })
+    }
+
+    /// Each model's writing speed on this computer, in tokens per second: the average of
+    /// its last finished replies. Models with none are left out.
+    pub fn model_speeds(&self) -> impl Future<Output = Result<Vec<(i64, f64)>, DbError>> + use<> {
+        self.call(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT model_id, AVG(tps) FROM (
+                     SELECT model_id, tokens_per_second AS tps, ROW_NUMBER() OVER (
+                         PARTITION BY model_id ORDER BY id DESC) AS recent
+                     FROM messages
+                     WHERE model_id IS NOT NULL AND status = 'done'
+                         AND tokens_per_second > 0)
+                 WHERE recent <= ?1 GROUP BY model_id",
+            )?;
+            let speeds = statement
+                .query_map([SPEED_REPLIES], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(speeds)
         })
     }
 }
@@ -290,6 +342,7 @@ fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         instructions: row.get(3)?,
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
+        context_from: row.get(6)?,
     })
 }
 
@@ -358,6 +411,7 @@ mod tests {
                 reasoning: Some("Okay".into()),
                 status: Status::Done,
                 tokens_per_second: Some(48.3),
+                model_id: None,
             },
         ))
         .unwrap();
@@ -367,6 +421,23 @@ mod tests {
         assert_eq!(messages[0].content, "Привет");
         assert_eq!(messages[1].reasoning.as_deref(), Some("Okay"));
         assert_eq!(messages[1].status, Status::Done);
+    }
+
+    #[test]
+    fn deleting_where_the_sent_conversation_starts_sends_it_whole_again() {
+        let dir = TestDir::new();
+        let db = open(&dir);
+        let chat = block_on(db.create_chat("New chat".into(), None, None)).unwrap();
+        for text in ["a", "b", "c", "d"] {
+            block_on(db.add_message(chat.id, Role::User, text.into(), Status::Done)).unwrap();
+        }
+        assert_eq!(chat.context_from, None);
+        block_on(db.set_context_from(chat.id, Some(2))).unwrap();
+        block_on(db.delete_messages_from(chat.id, 3)).unwrap();
+        assert_eq!(block_on(db.chats()).unwrap()[0].context_from, Some(2));
+        block_on(db.delete_messages_from(chat.id, 2)).unwrap();
+        assert_eq!(block_on(db.chats()).unwrap()[0].context_from, None);
+        assert_eq!(block_on(db.messages(chat.id)).unwrap().len(), 2);
     }
 
     #[test]
@@ -440,6 +511,7 @@ mod tests {
             reasoning: None,
             status: Status::Done,
             tokens_per_second: None,
+            model_id: None,
         };
         assert!(!block_on(db.update_message(m.id, update)).unwrap());
     }
@@ -470,6 +542,61 @@ mod tests {
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].id, chat.id);
         assert_eq!(chats[0].model_id, None);
+    }
+
+    #[test]
+    fn a_models_speed_is_the_average_of_its_last_finished_replies() {
+        let dir = TestDir::new();
+        let db = open(&dir);
+        let model = |path: &str| NewModel {
+            path: path.into(),
+            ownership: Ownership::Imported,
+            size_bytes: 1,
+            modified_at: 1,
+            header_bytes: 1,
+            name: "M".into(),
+            architecture: None,
+            size_label: None,
+            file_type: None,
+            context_length: None,
+            thinking: None,
+        };
+        let (Added::New(a), Added::New(b)) = (
+            block_on(db.add_model(model("D:/a.gguf"))).unwrap(),
+            block_on(db.add_model(model("D:/b.gguf"))).unwrap(),
+        ) else {
+            panic!("new models expected");
+        };
+        let chat = block_on(db.create_chat("c".into(), None, None)).unwrap();
+        let reply = |model_id: Option<i64>, status: Status, tps: Option<f64>| {
+            let m =
+                block_on(db.add_message(chat.id, Role::Assistant, String::new(), status)).unwrap();
+            let update = MessageUpdate {
+                content: "x".into(),
+                reasoning: None,
+                status,
+                tokens_per_second: tps,
+                model_id,
+            };
+            block_on(db.update_message(m.id, update)).unwrap();
+        };
+        reply(Some(a.id), Status::Done, Some(40.0));
+        reply(Some(a.id), Status::Done, Some(60.0));
+        // A stopped reply, one without a speed and one from before models were recorded
+        // do not count.
+        reply(Some(a.id), Status::Cancelled, Some(5.0));
+        reply(Some(a.id), Status::Done, None);
+        reply(None, Status::Done, Some(1.0));
+        for _ in 0..25 {
+            reply(Some(b.id), Status::Done, Some(10.0));
+        }
+        reply(Some(b.id), Status::Done, Some(1000.0));
+        let mut speeds = block_on(db.model_speeds()).unwrap();
+        speeds.sort_by_key(|(id, _)| *id);
+        assert_eq!(speeds[0], (a.id, 50.0));
+        // Only the last 20 of b's: nineteen at 10 and the newest at 1,000.
+        assert_eq!(speeds[1], (b.id, (19.0 * 10.0 + 1000.0) / 20.0));
+        assert_eq!(speeds.len(), 2);
     }
 
     #[test]

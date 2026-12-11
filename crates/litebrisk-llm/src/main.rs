@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chat_page;
+mod discover;
 mod format;
 mod icons;
 mod markdown_view;

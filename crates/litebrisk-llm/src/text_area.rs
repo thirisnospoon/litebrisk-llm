@@ -142,6 +142,11 @@ impl TextArea {
         &self.focus
     }
 
+    /// Selects the whole text, so that typing replaces it.
+    pub(crate) fn select_everything(&mut self, cx: &mut Context<Self>) {
+        self.select_all(&SelectAll, cx);
+    }
+
     pub(crate) fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.text = edit::clip(&edit::normalize(text), MAX_TEXT).to_owned();
         self.selection = self.text.len()..self.text.len();
@@ -300,7 +305,11 @@ impl TextArea {
         self.select_to(edit::line_end(&self.text, self.cursor()), cx);
     }
 
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_all_action(&mut self, action: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(action, cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, cx: &mut Context<Self>) {
         self.selection = 0..self.text.len();
         self.reversed = false;
         cx.notify();
@@ -556,7 +565,7 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_home))
             .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::select_all_action))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::paste))

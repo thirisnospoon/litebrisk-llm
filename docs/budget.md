@@ -6,10 +6,10 @@ a bug unless the pull request makes the case for raising it.
 
 | Measure | Limit | Measured 2026-12-11 |
 |---|---|---|
-| `litebrisk-llm.exe` size | 20 MB | 10.6 MB |
-| Process start to visible window, median of 5 | 500 ms | 438 ms |
+| `litebrisk-llm.exe` size | 20 MB | 11.1 MB |
+| Process start to visible window, median of 5 | 500 ms | 256 ms |
 | Idle private working set, 5 s after start | 80 MB | 23.9 MB |
-| Idle CPU over 10 s | 10 M cycles | 0.7 M cycles |
+| Idle CPU over 10 s | 10 M cycles | 0 cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.

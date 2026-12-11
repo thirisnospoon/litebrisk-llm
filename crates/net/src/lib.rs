@@ -2,6 +2,7 @@
 //! one HTTP client on one background thread that starts with the first request.
 
 mod download;
+mod fetch;
 mod hosts;
 mod local;
 
@@ -13,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 pub use download::{Download, DownloadError, Progress};
+pub use fetch::{Fetch, FetchError};
 pub use hosts::Hosts;
 pub use local::{LocalError, LocalPost};
 
@@ -95,6 +97,34 @@ impl Net {
             answer
                 .await
                 .map_err(|_| DownloadError::Unavailable("the network thread stopped".into()))?
+        }
+    }
+
+    /// Reads a small answer into memory (see [`Fetch`]).
+    pub fn fetch(
+        &self,
+        fetch: Fetch,
+        cancel: &Cancel,
+    ) -> impl Future<Output = Result<Vec<u8>, FetchError>> + use<> {
+        let net = self.clone();
+        let mut cancelled = cancel.0.subscribe();
+        let (reply, answer) = futures_channel::oneshot::channel();
+        let spawned = self.started().map(|started| {
+            let client = started.client.clone();
+            started.runtime.spawn(async move {
+                let work = fetch::run(&net, &client, fetch);
+                let result = tokio::select! {
+                    result = work => result,
+                    _ = cancelled.wait_for(|c| *c) => Err(FetchError::Cancelled),
+                };
+                let _ = reply.send(result);
+            });
+        });
+        async move {
+            spawned.map_err(FetchError::Unavailable)?;
+            answer
+                .await
+                .map_err(|_| FetchError::Unavailable("the network thread stopped".into()))?
         }
     }
 
@@ -194,6 +224,13 @@ impl Cancel {
 
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
+    }
+
+    /// Resolves once it is cancelled. Works on any executor.
+    pub async fn cancelled(&self) {
+        let mut seen = self.0.subscribe();
+        // The sender lives in `self`, so the wait ends only by cancelling.
+        let _ = seen.wait_for(|cancelled| *cancelled).await;
     }
 }
 

@@ -32,6 +32,21 @@ The app starts it like this:
 - The app kills only the process it started, by handle, never by name: the user may run
   other copies of llama-server.
 
+A conversation is fitted to the context by the app, not the server. Context shift stays
+off (the default), so the server refuses a prompt that does not fit with
+`exceed_context_size_error` instead of quietly dropping its first tokens, the instructions
+among them. Before each reply the app lays the conversation out with `/apply-template`,
+counts it with `/tokenize`, and leaves room for the reply: 2,048 tokens, or the thinking
+budget and 2,048, or 8,192 for unbounded thinking, at most half the context. If it does not
+fit, the oldest turns are dropped until it takes about 60% of the room, starting at a
+message of the user; the point is kept in the chat (ADR 0006), so the prompt starts the
+same way at every send and the server keeps reusing its cache. One trim makes the server
+read the whole conversation again; dropping a turn per message would make it do so every
+time. Earlier thinking is never sent back: it is shown, not part of the conversation.
+
+Every request asks for `return_progress`, so the chat can show how far the server has read
+a long conversation, and the final `timings` give the context the chat now takes.
+
 ## Why
 
 - A crash in the runtime (a driver fault, a bad model file) does not take the app down. The
@@ -77,6 +92,13 @@ Measured with build b12977 on the reference laptop, Qwen3-0.6B Q8_0, context 409
 - The model is removed from the list while the server runs it: the reply is cancelled and
   the server stopped. While a reply streams, the chat's model cannot be changed; another
   model starts only with the next message, after the old server is stopped.
+- Counting the conversation fails: it is sent as it is. If it does not fit, the server
+  refuses it and the chat says the conversation no longer fits the context.
+- A single message is too long for the context with room for a reply: it is saved but not
+  sent, and the chat says so.
+- The model repeats the same text: the app checks the end of the reply every 256 bytes for
+  one piece, up to 400 bytes long, repeated over at least 1,200 bytes, and stops the reply
+  if it finds one. A reply asked to repeat something that much is stopped too.
 - A reply is cut off by a crash of the app or the computer: it is saved every 2 seconds
   while it streams, and found marked as streaming at the next start it is marked as cut
   off. It is never sent again on its own.

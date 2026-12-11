@@ -1,5 +1,5 @@
-//! The three models offered to someone who has none yet: what each costs this computer, and
-//! downloading one (docs/adr/0008-model-downloads.md).
+//! The models the app offers, what each costs this computer, and downloading a model file,
+//! one of these or one found in Discover (docs/adr/0008-model-downloads.md).
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use gpui::{
     prelude::FluentBuilder, px, relative,
 };
 use net::{Cancel, DownloadError, Progress};
-use runtime::{ModelDownloadError, PICKS, Pick};
+use runtime::{ModelDownloadError, PICKS, Pick, Source};
 use store::{Added, Ownership};
 
 use crate::format;
@@ -26,34 +26,67 @@ use crate::widgets::{ButtonKind, button, text_button};
 #[derive(Default)]
 pub(crate) struct Fetch {
     active: Option<Active>,
-    /// The pick whose download last failed, and why, until the next attempt.
-    failed: Option<(usize, SharedString)>,
+    /// The download that last failed, and why, until the next attempt.
+    failed: Option<(Wanted, SharedString)>,
+}
+
+/// A model file to download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Pick(usize),
+    /// A file found in Discover; `name` is what the status bar calls it.
+    File {
+        source: Box<Source>,
+        name: String,
+    },
+}
+
+impl Wanted {
+    fn source(&self) -> Option<Source> {
+        match self {
+            Wanted::Pick(ix) => PICKS.get(*ix).map(Pick::source),
+            Wanted::File { source, .. } => Some((**source).clone()),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Wanted::Pick(ix) => PICKS.get(*ix).map_or("the model", |p| p.name),
+            Wanted::File { name, .. } => name,
+        }
+    }
 }
 
 struct Active {
-    pick: usize,
+    wanted: Wanted,
     progress: Progress,
     cancel: Cancel,
     /// The file is in place and being added to the list.
     adding: bool,
+    /// Cancel was pressed: what arrived is deleted once the transfer has stopped.
+    discard: bool,
 }
 
 impl Shell {
-    fn pick_path_tail(pick: &Pick) -> String {
-        format!(r"models\{}\{}\{}", pick.author, pick.repo, pick.file)
-    }
-
-    fn pick_listed(&self, pick: &Pick) -> Option<i64> {
-        self.model_ending_with(&Self::pick_path_tail(pick))
-            .map(|m| m.id)
+    /// The listed model downloaded from `source`, if any.
+    pub(crate) fn source_listed(&self, source: &Source) -> Option<i64> {
+        let tail = format!(
+            r"models\{}\{}\{}",
+            source.author,
+            source.repo,
+            source.path.replace('/', r"\")
+        );
+        self.model_ending_with(&tail).map(|m| m.id)
     }
 
     pub(crate) fn downloading(&self) -> bool {
         self.fetch.active.is_some()
     }
 
-    fn download_pick(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(pick) = PICKS.get(ix) else { return };
+    pub(crate) fn start_download(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
+        let Some(source) = wanted.source() else {
+            return;
+        };
         if self.fetch.active.is_some() {
             return;
         }
@@ -63,10 +96,12 @@ impl Shell {
         }
         let cancel = Cancel::new();
         let (report, mut reports) = futures::channel::mpsc::unbounded();
+        let downloaded = self.layout.model_downloaded(&source);
+        let total = source.size;
         let download = cx.background_executor().spawn(runtime::download_model(
             &self.net,
             &self.layout,
-            pick,
+            source,
             move |p| {
                 let _ = report.unbounded_send(p);
             },
@@ -74,13 +109,14 @@ impl Shell {
         ));
         self.fetch.failed = None;
         self.fetch.active = Some(Active {
-            pick: ix,
+            wanted: wanted.clone(),
             progress: Progress {
-                done: self.layout.model_downloaded(pick),
-                total: pick.size,
+                done: downloaded,
+                total,
             },
             cancel,
             adding: false,
+            discard: false,
         });
         cx.notify();
 
@@ -101,27 +137,30 @@ impl Shell {
         .detach();
         cx.spawn(async move |this, cx| {
             let result = download.await;
-            let _ = this.update(cx, |this, cx| this.pick_downloaded(ix, result, cx));
+            let _ = this.update(cx, |this, cx| this.downloaded(wanted, result, cx));
         })
         .detach();
     }
 
-    fn pick_downloaded(
+    fn downloaded(
         &mut self,
-        ix: usize,
+        wanted: Wanted,
         result: Result<PathBuf, ModelDownloadError>,
         cx: &mut Context<Self>,
     ) {
         let path = match result {
             Ok(path) => path,
             Err(error) => {
-                self.fetch.active = None;
+                let discard = self.fetch.active.take().is_some_and(|a| a.discard);
+                if discard {
+                    self.discard(wanted.clone(), cx);
+                }
                 if !matches!(
                     error,
                     ModelDownloadError::Download(DownloadError::Cancelled)
                 ) {
                     let message = format!("{}.", format::sentence(&error.to_string()));
-                    self.fetch.failed = Some((ix, message.into()));
+                    self.fetch.failed = Some((wanted, message.into()));
                 }
                 cx.notify();
                 return;
@@ -153,7 +192,7 @@ impl Shell {
                     Ok(Added::AlreadyListed(model)) => this.use_model_for_new_chat(model.id, cx),
                     Err(error) => {
                         this.fetch.failed = Some((
-                            ix,
+                            wanted,
                             format!(
                                 "The model was downloaded but could not be added to the list: {}.",
                                 format::sentence(&error)
@@ -171,23 +210,58 @@ impl Shell {
     /// The download in progress, for the status bar.
     pub(crate) fn download_status(&self) -> Option<SharedString> {
         let active = self.fetch.active.as_ref()?;
-        let pick = PICKS.get(active.pick)?;
         let p = active.progress;
         let percent = (p.done.saturating_mul(100))
             .checked_div(p.total)
             .unwrap_or(0);
-        Some(format!("Downloading {}: {percent}%", pick.name).into())
+        Some(format!("Downloading {}: {percent}%", active.wanted.name()).into())
     }
 
-    fn cancel_pick(&mut self) {
-        if let Some(active) = &self.fetch.active {
+    /// Stops the download. Paused, what arrived stays for a later resume; otherwise it is
+    /// deleted once the transfer has stopped.
+    fn stop_download(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if let Some(active) = &mut self.fetch.active {
+            active.discard = !keep;
             active.cancel.cancel();
+            cx.notify();
         }
+    }
+
+    /// Deletes what an unfinished download left.
+    fn discard(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
+        let Some(source) = wanted.source() else {
+            return;
+        };
+        if self
+            .fetch
+            .active
+            .as_ref()
+            .is_some_and(|a| a.wanted == wanted)
+        {
+            return;
+        }
+        let layout = self.layout.clone();
+        let removed = cx
+            .background_executor()
+            .spawn(async move { layout.discard_download(&source) });
+        cx.spawn(async move |this, cx| {
+            let result = removed.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.fetch.failed = Some((
+                        wanted,
+                        format!("The partial download could not be deleted: {error}.").into(),
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The pick to suggest first: the largest that runs well and leaves most of the memory
     /// for models free, so it answers quickly and the computer stays usable.
-    fn recommended(&self, memory: Option<Memory>) -> Option<usize> {
+    pub(crate) fn recommended(&self, memory: Option<Memory>) -> Option<usize> {
         let memory = memory?;
         let choice = context_choice(&self.settings);
         PICKS
@@ -292,37 +366,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The picks not downloaded yet, for the bottom of My models.
-    pub(crate) fn more_models(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = self.theme;
-        let memory = self.model_memory();
-        let recommended = self.recommended(memory);
-        let cards: Vec<AnyElement> = PICKS
-            .iter()
-            .enumerate()
-            .filter(|(_, pick)| self.pick_listed(pick).is_none())
-            .map(|(ix, pick)| self.pick_card(ix, pick, memory, recommended, &t, cx))
-            .collect();
-        if cards.is_empty() {
-            return None;
-        }
-        Some(
-            div()
-                .pt(px(8.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Download a model"),
-                )
-                .children(cards)
-                .into_any_element(),
-        )
-    }
-
-    fn pick_card(
+    pub(crate) fn pick_card(
         &self,
         ix: usize,
         pick: &'static Pick,
@@ -334,99 +378,11 @@ impl Shell {
         let choice = context_choice(&self.settings);
         let fit = memory.map(|m| {
             let (estimate, assessment) = pick.assess(m, choice);
-            fit_summary(&estimate, m, &assessment, t)
+            fit_summary(("pick-fit", ix as u64), &estimate, m, &assessment, None, t)
         });
-        let active = self.fetch.active.as_ref().filter(|a| a.pick == ix);
-        let busy_elsewhere = self.fetch.active.is_some() && active.is_none();
-        let listed = self.pick_listed(pick);
-        let action: AnyElement = if let Some(active) = active {
-            let p = active.progress;
-            let share = if p.total == 0 {
-                0.
-            } else {
-                p.done as f32 / p.total as f32
-            };
-            let line: SharedString = if active.adding {
-                "Checking the file\u{2026}".into()
-            } else {
-                format!("{} of {}", format::bytes(p.done), format::bytes(p.total)).into()
-            };
-            div()
-                .w(px(200.))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .overflow_hidden()
-                        .bg(t.press)
-                        .child(div().h_full().w(relative(share)).bg(t.fill)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.text_muted)
-                                .child(line),
-                        )
-                        .when(!active.adding, |d| {
-                            d.child(text_button(
-                                ("pick-cancel", ix),
-                                None,
-                                "Cancel",
-                                t,
-                                cx.listener(|this, _, _, _| this.cancel_pick()),
-                            ))
-                        }),
-                )
-                .into_any_element()
-        } else if let Some(id) = listed {
-            button(
-                ("pick-use", ix),
-                "Start a chat",
-                ButtonKind::Primary,
-                t,
-                cx.listener(move |this, _, _, cx| this.use_model_for_new_chat(id, cx)),
-            )
-            .into_any_element()
-        } else {
-            let resumes = self.layout.model_downloaded(pick) > 0;
-            let label = if resumes {
-                format!("Resume download ({})", format::bytes(pick.size))
-            } else {
-                format!("Download {}", format::bytes(pick.size))
-            };
-            button(
-                ("pick-download", ix),
-                label,
-                if recommended == Some(ix) {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-                t,
-                cx.listener(move |this, _, _, cx| this.download_pick(ix, cx)),
-            )
-            .when(busy_elsewhere, |b| b.opacity(0.5))
-            .into_any_element()
-        };
-        let failed = self
-            .fetch
-            .failed
-            .as_ref()
-            .filter(|(i, _)| *i == ix)
-            .map(|(_, message)| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(t.error)
-                    .child(message.clone())
-            });
+        let action =
+            self.download_action(&Wanted::Pick(ix), ix as u64, recommended == Some(ix), t, cx);
+        let failed = self.download_failure(&Wanted::Pick(ix), t);
         div()
             .flex()
             .flex_col()
@@ -475,6 +431,142 @@ impl Shell {
             )
             .children(fit)
             .children(failed)
+            .into_any_element()
+    }
+
+    /// Why the last download of `wanted` failed, until the next attempt.
+    pub(crate) fn download_failure(&self, wanted: &Wanted, t: &Theme) -> Option<gpui::Div> {
+        let (_, message) = self.fetch.failed.as_ref().filter(|(w, _)| w == wanted)?;
+        Some(
+            div()
+                .text_size(px(12.))
+                .text_color(t.error)
+                .child(message.clone()),
+        )
+    }
+
+    /// What a model file offers: its download in progress with Pause and Cancel, Start a
+    /// chat once it is listed, or Download. `key` tells the buttons of one file from
+    /// another's.
+    pub(crate) fn download_action(
+        &self,
+        wanted: &Wanted,
+        key: u64,
+        primary: bool,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(source) = wanted.source() else {
+            return div().into_any_element();
+        };
+        let active = self.fetch.active.as_ref().filter(|a| a.wanted == *wanted);
+        let busy_elsewhere = self.fetch.active.is_some() && active.is_none();
+        if let Some(active) = active {
+            let p = active.progress;
+            let share = if p.total == 0 {
+                0.
+            } else {
+                p.done as f32 / p.total as f32
+            };
+            let line: SharedString = if active.adding {
+                "Checking the file\u{2026}".into()
+            } else {
+                format!("{} of {}", format::bytes(p.done), format::bytes(p.total)).into()
+            };
+            return div()
+                .w(px(200.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .overflow_hidden()
+                        .bg(t.press)
+                        .child(div().h_full().w(relative(share)).bg(t.fill)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text_muted)
+                                .child(line),
+                        )
+                        .when(!active.adding, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .gap(px(2.))
+                                    .child(text_button(
+                                        ("download-pause", key),
+                                        None,
+                                        "Pause",
+                                        t,
+                                        cx.listener(|this, _, _, cx| this.stop_download(true, cx)),
+                                    ))
+                                    .child(text_button(
+                                        ("download-cancel", key),
+                                        None,
+                                        "Cancel",
+                                        t,
+                                        cx.listener(|this, _, _, cx| this.stop_download(false, cx)),
+                                    )),
+                            )
+                        }),
+                )
+                .into_any_element();
+        }
+        if let Some(id) = self.source_listed(&source) {
+            return button(
+                ("download-use", key),
+                "Start a chat",
+                ButtonKind::Primary,
+                t,
+                cx.listener(move |this, _, _, cx| this.use_model_for_new_chat(id, cx)),
+            )
+            .into_any_element();
+        }
+        let have = self.layout.model_downloaded(&source);
+        let resumes = have > 0;
+        let label = if resumes {
+            format!("Resume download ({})", format::bytes(source.size))
+        } else {
+            format!("Download {}", format::bytes(source.size))
+        };
+        let start = wanted.clone();
+        let download = button(
+            ("download-start", key),
+            label,
+            if primary {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+            t,
+            cx.listener(move |this, _, _, cx| this.start_download(start.clone(), cx)),
+        )
+        .when(busy_elsewhere, |b| b.opacity(0.5));
+        let discard = wanted.clone();
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.))
+            .child(download)
+            .when(resumes, |d| {
+                d.child(text_button(
+                    ("download-discard", key),
+                    Some("trash-2"),
+                    format!("Delete the {} downloaded", format::bytes(have)),
+                    t,
+                    cx.listener(move |this, _, _, cx| this.discard(discard.clone(), cx)),
+                ))
+            })
             .into_any_element()
     }
 }
