@@ -2,11 +2,13 @@
   <img src="assets/litebrisk-llm.png" width="96" height="96" alt="Litebrisk LLM logo">
 </p>
 
-<h1 align="center">Litebrisk LLM: run language models on your own Windows computer</h1>
+<h1 align="center">Litebrisk LLM: run local LLMs on Windows, offline</h1>
 
 <p align="center">
-  A small native app for downloading and chatting with local LLMs, offline, for people
-  who want to know whether a model fits before they spend an hour downloading it.
+  A free, open-source desktop app for running large language models on your own PC.
+  Download a GGUF model such as Qwen3, gpt-oss or Phi-4, see whether it fits your memory
+  before you download it, and chat with it offline on an AMD, Intel or NVIDIA graphics card
+  or on the processor. Built on llama.cpp, written in Rust.
 </p>
 
 <p align="center">
@@ -16,109 +18,142 @@
 </p>
 
 <p align="center">
-  <a href="#building-from-source">Build from source</a>
+  <a href="#install-and-build">Install</a>
+  · <a href="#which-models-run-on-my-pc">Which models run on my PC</a>
+  · <a href="#litebrisk-llm-compared-with-lm-studio-ollama-jan-and-gpt4all">Compared with LM Studio and Ollama</a>
   · <a href="#frequently-asked-questions">FAQ</a>
-  · <a href="docs/architecture.md">Architecture</a>
   · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Litebrisk LLM downloads a model, tells you in plain words whether it will run on this
-machine, and lets you chat with it. No account, no command line, no cloud. Inference runs
-in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s server as a separate process; the
-app around it is written in Rust on [GPUI](https://www.gpui.rs/), the GPU-rendered UI
-framework behind the Zed editor. The window itself is a 10.6 MB executable that idles at
-about 23 MB of memory. The model will use gigabytes. The window around it does not have to.
+Litebrisk LLM is a local AI chat app for Windows: a private, offline alternative to
+cloud chatbots that runs open-weight models on your own hardware. Nothing you type leaves
+the computer, there is no account, and once a model is downloaded it works without an
+internet connection. Inference runs in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
+`llama-server`; the app around it is a native Rust program on
+[GPUI](https://www.gpui.rs/), the GPU-rendered UI framework behind the Zed editor. It is a
+11 MB executable that idles at about 24 MB of memory, so the memory goes to the model.
 
 > [!WARNING]
 > **Litebrisk LLM is in early development and there is no release yet.** You can build it
-> from source, download one of nine models (or import your own GGUF file), see whether it
-> fits and chat with it on the graphics card or the processor. Settings and the data
-> format may change between versions.
+> from source and use it today: find a GGUF model on Hugging Face or import your own file,
+> see whether it fits, and chat with it. Settings and the data format may still change.
 > Bug reports are welcome: [open an issue](https://github.com/thirisnospoon/litebrisk-llm/issues).
 
-![Litebrisk LLM with a chat open: a reply with a heading, a Python code block and a list](docs/images/litebrisk-llm.png)
+![Litebrisk LLM on Windows 11: a local LLM chat with a Markdown reply, a Python code block and a list](docs/images/litebrisk-llm.png)
 
-## Why Litebrisk LLM?
+## Run large language models locally on Windows
 
-Running a model locally is easy once you know what Q4_K_M means, how much memory the KV
-cache takes at 32K context, and which of the 47 files in a repository is the one you want.
-Most people do not, and should not have to.
+- **Chat with local models.** Replies stream as they are written and render as Markdown,
+  with tables and code blocks you can copy. Regenerate a reply, edit an earlier message,
+  give a chat its own instructions (a system prompt), and stop a reply with Esc. Chats are
+  saved on your disk as you go.
+- **Thinking models.** For reasoning models such as Qwen3 and gpt-oss you choose how much
+  the model thinks before it answers: off, low, medium or high. The thinking folds away
+  under the reply.
+- **Fast first reply.** The model starts loading while you type your first message, and
+  stays loaded for 30 minutes after the last one, then frees the memory.
+- **Your names for models.** Rename a model to something you will recognise; its real name
+  stays visible next to it.
+- **Downloads you control.** Model downloads show progress, pause and resume, and can be
+  cancelled with the partial file deleted. Every file is pinned to a commit and checked
+  against its SHA-256.
 
-- **Fit before download.** Every model shows a verdict before you download it: Runs well,
-  Runs with reduced settings, Will not fit or Unknown, with one line of reason and the
-  memory it needs for weights, context and overhead, shown separately. The estimate comes
-  from llama.cpp's own planner, not from a formula we made up.
-- **One number to set.** You say how much memory models may use, or keep the default,
-  which leaves a quarter of it, and at least 4 GB, to everything else. The app gives each
-  model the longest context that fits in that, up to 32K tokens, and runs it on the
-  graphics card where it can. No layer counts, no batch sizes, no KV cache arithmetic.
-- **Small and quiet.** No Electron, no browser engine, no background service. The runtime
-  starts with your first message and stops after 30 minutes without one. While nothing
-  happens, the app uses no CPU at all; we measured.
-- **One folder.** Models, downloads, the runtime, chats and settings live in
-  `%USERPROFILE%\Litebrisk LLM`, a folder you can see, measure, clean and move. Models you
-  import stay where they are and are never deleted by the app.
-- **Offline and private.** No telemetry, no analytics, no accounts. The network is used
-  only for a download you started, and only with GitHub and Hugging Face. Work offline in
-  Settings turns it off entirely.
+## Which models run on my PC?
 
-## What it does today
+This is the question the app answers first. Every model shows a verdict before you
+download it: **Runs well**, **Runs with reduced settings**, **Will not fit** or
+**Unknown**, with a bar of the memory it needs against what your computer has. Hover the
+bar for the split between weights, context (the KV cache) and overhead.
 
-- Offers nine models, from Qwen3 0.6B (0.6 GB) to Qwen3 32B (19.8 GB), with Phi-4 mini and
-  gpt-oss 20B between, and recommends one for this computer. Each is pinned to a commit and
-  checked against its SHA-256 after download. Downloads show progress, can be cancelled
-  and resume where they stopped.
-- Imports any GGUF file you already have. Partial or damaged files are refused with the
-  reason; a file that disappeared or changed size is marked as such.
-- Downloads llama.cpp from its GitHub releases (36.8 MB with Vulkan for graphics cards,
-  24.4 MB for the processor alone), checks it against the hash the app carries and unpacks
-  only the files it needs.
-- Runs models on AMD, Intel and NVIDIA graphics cards through Vulkan, on integrated ones
-  too. On a Radeon 680M that reads long messages about 7 times and writes replies about
-  1.7 times as fast as the processor. If the card cannot load a model, the model runs on
-  the processor and the app says so.
-- Settings > Models: graphics card or processor only, the memory models may use, and the
-  context length. Every verdict is measured against that memory.
-- Chats: replies stream as they are written, rendered as Markdown with headings, lists,
-  tables and code blocks with a Copy button. Stop or Esc ends a reply and keeps the text
-  so far. A model's thinking folds away. Chats are saved as you go.
-- Shows the runtime's memory apart from the app's, because "the app uses 6 GB" and "the
-  model uses 6 GB" are different complaints.
-- Light and dark themes following Windows, keyboard navigation, and a status bar that only
-  shows things that change.
+The estimate comes from llama.cpp's own memory planner, not from a rule of thumb about
+parameters and quantization, and it is labelled as an estimate. Once a model has written
+replies on your computer, its card also shows the speed it reached there, in tokens per
+second.
 
-### What it does not do (yet)
+You set one number, the memory models may use, or keep the default. The app gives each
+model the longest context that fits, up to 32K tokens, and puts as much of it on the
+graphics card as fits. There are no layer counts or batch sizes to tune.
 
-- No CUDA. Vulkan covers NVIDIA cards too; CUDA will ship as experimental.
-- No model search beyond the nine built-in picks. Browsing Hugging Face is planned.
-- No local API for other programs. Planned, and off by default when it arrives.
-- No installer and no release builds. Windows 10 is untested.
+## Supported models
 
-If you need all of that today, LM Studio and Ollama exist and work well. We will be here
-when you want something smaller.
+Any model in [GGUF](https://huggingface.co/docs/hub/gguf) format that llama.cpp can load.
+The app offers nine to download, picked to cover small and large computers:
 
-## Performance and memory usage
+| Model | Download | Good for |
+|---|---|---|
+| Qwen3 0.6B, 1.7B, 4B | 610 MB to 2.3 GB | Quick questions on any computer |
+| Phi-4 mini | 2.3 GB | Reasoning, maths, long documents |
+| Qwen3 8B, 14B | 4.7 and 8.4 GB | Everyday writing and coding |
+| gpt-oss 20B | 11.3 GB | Strong reasoning |
+| Qwen3 30B-A3B, 32B | 17.3 and 18.4 GB | The best answers, on 32 GB of memory and up |
+
+Discover searches Hugging Face for any other GGUF model: fine-tunes, distilled and
+uncensored variants, coding and vision models. Sort by downloads, trending or likes,
+filter by size and kind, and open a model to see every file with its quantization, size
+and license. Before you download a file, the app reads only its header, a few megabytes,
+and asks llama.cpp's planner whether it fits. A GGUF file you already have can be
+imported from disk.
+
+## GPU support: AMD, Intel and NVIDIA through Vulkan
+
+Litebrisk LLM runs models on the graphics card through llama.cpp's Vulkan backend, which
+works on AMD Radeon, Intel Arc and NVIDIA GeForce cards and on integrated graphics such as
+the Radeon 680M. On a Radeon 680M that reads long messages about 7 times and writes
+replies about 1.7 times as fast as the processor alone. If a model does not fit the card,
+the app runs it on the processor and says so. Computers without a suitable graphics card
+get a processor-only build. CUDA is planned as an experimental option.
+
+## Private and offline
+
+- No telemetry, no analytics, no accounts, no crash reports sent anywhere.
+- The network is used only for a download you started, and only with GitHub (for
+  llama.cpp) and Hugging Face (for models). Work offline in Settings turns it off
+  completely.
+- Everything lives in one folder, `%USERPROFILE%\Litebrisk LLM`: models, the runtime,
+  chats and settings. You can see, measure, back up and move it. Models you import stay
+  where they are and are never deleted by the app.
+- llama-server listens only on `127.0.0.1` with a random key for each start, and runs in a
+  Windows job object, so it closes with the app whatever happens. Logs never contain your
+  messages or the model's replies.
+
+## Litebrisk LLM compared with LM Studio, Ollama, Jan and GPT4All
+
+All of these run local LLMs, and LM Studio and Ollama are far more mature. Litebrisk LLM is
+the small one, and the one that answers "will it run?" with llama.cpp's own planner before
+you download.
+
+| | Litebrisk LLM | LM Studio | Ollama | Jan | GPT4All |
+|---|---|---|---|---|---|
+| Interface | Native window | Desktop app (Electron) | Command line, service, desktop app | Desktop app (Tauri) | Desktop app (Qt) |
+| Source | MIT or Apache-2.0 | Closed | MIT | Apache-2.0 | MIT |
+| Engine | llama.cpp | llama.cpp, MLX | Own engine and llama.cpp | llama.cpp | llama.cpp |
+| Platforms | Windows | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux |
+| Local API for other programs | Planned | Yes | Yes | Yes | Yes |
+
+If you need an API server, other platforms or a large model library today, use one of the
+others. Litebrisk LLM is for people who want a quiet, light app that tells them plainly
+what will run.
+
+## Performance
 
 Measured with `cargo xtask budget` on the release build, Windows 11, Ryzen 7 7735HS,
 Radeon 680M, 28 GB RAM, with an empty data folder.
 
 | Metric | Measured | Limit checked in CI |
 |---|---|---|
-| `litebrisk-llm.exe` size | 10.6 MB | 20 MB |
-| Startup, process start to visible window | 0.33 s | 0.5 s |
-| App process, idle, private working set | 22.6 MB | 80 MB |
+| `litebrisk-llm.exe` size | 11.1 MB | 20 MB |
+| Startup, process start to visible window | 0.26 s | 0.5 s |
+| App process, idle, private working set | 23.9 MB | 80 MB |
 | Idle CPU over 10 s | 0 cycles | 10 M cycles |
-| Qwen3 0.6B loaded, runtime process | about 1.1 GB | not checked |
 
-The runtime is reported separately from the app, always. Its memory depends on the model
-and the context length, which is exactly what the fit verdict is for.
+The model runs in its own process and its memory is always shown apart from the app's.
+Method and history: [docs/budget.md](docs/budget.md).
 
-Details and method: [docs/budget.md](docs/budget.md).
+## Install and build
 
-## Building from source
-
-You need Windows 11 x64 and the Rust toolchain; `rust-toolchain.toml` pins the version and
-rustup installs it on the first build.
+There is no installer yet. You need Windows 11 x64 (Windows 10 is untested) and the Rust
+toolchain; `rust-toolchain.toml` pins the version and rustup installs it on the first
+build.
 
 ```powershell
 git clone https://github.com/thirisnospoon/litebrisk-llm
@@ -126,26 +161,65 @@ cd litebrisk-llm
 cargo run --release -p litebrisk-llm
 ```
 
-The first release build takes a few minutes; the result is
-`target\release\litebrisk-llm.exe`. The app downloads llama.cpp itself the first time it
-needs it.
+The result is `target\release\litebrisk-llm.exe`. On first use the app downloads
+llama.cpp (36.8 MB with graphics card support, 24.4 MB for the processor), checks it
+against the SHA-256 it carries and unpacks it into the data folder.
 
 The data folder defaults to `%USERPROFILE%\Litebrisk LLM`. Set `LITEBRISK_LLM_DATA` to use
 another one, or put an empty file named `portable` next to the executable to keep
 everything in a `Litebrisk LLM` folder beside it.
 
-Checks and project tasks are described in [CONTRIBUTING.md](CONTRIBUTING.md).
+## Frequently asked questions
+
+**How do I run an LLM locally on Windows without the command line?**
+Build Litebrisk LLM, open it, and pick a model from the list or find one in Discover. It
+shows whether the model fits your computer, downloads it and llama.cpp, and opens a chat. No terminal, Python or
+Docker is involved after the build.
+
+**Is it a free, offline alternative to ChatGPT?**
+It is free and works offline, and your chats never leave your computer. Open models that
+run on a home PC are smaller than the models behind cloud chatbots, so expect simpler
+answers from small models and slower ones from large models.
+
+**How much RAM or VRAM do I need?**
+It depends on the model and on how long a conversation it keeps in mind, which is why the
+app shows the estimate for your computer before you download anything. Small models run in
+a few gigabytes; 30B models want 24 GB or more. On integrated graphics, system memory and
+graphics memory are one pool and are shown as one.
+
+**Does it work on AMD graphics cards?**
+Yes. It uses Vulkan, which runs on AMD Radeon cards and integrated graphics, as well as on
+Intel and NVIDIA.
+
+**Can I use GGUF files I already downloaded?**
+Yes. Import a `.gguf` file or drop it on the window. The file stays where it is and is
+never moved or deleted.
+
+**Can I run uncensored or distilled models?**
+Yes, if they are in GGUF format. To llama.cpp they are ordinary models. Tick Uncensored
+in Discover to find them on Hugging Face, or import a file you have.
+
+**What is quantization, and which file should I pick?**
+Quantization stores a model's weights with fewer bits so it needs less memory. Q4_K_M is a
+good balance for most people; Q6_K and Q8_0 are closer to the original and larger. The
+built-in models are already the right file. In Discover the app suggests one file of each
+model, Q4_K_M where there is one, and the verdict tells you whether it fits.
+
+**Does it send my chats anywhere?**
+No. Chats are stored in the data folder on your computer and are not sent anywhere.
+
+**Is there a macOS or Linux version?**
+Not now. The app is built for Windows first.
 
 ## Architecture
 
 The UI is one GPUI crate; everything else is a plain Rust library tested without a window.
-llama-server runs as a child process in a Windows Job Object, so it dies with the app
-whatever happens, and listens only on `127.0.0.1` with a random key per start.
 
 | Crate | Purpose |
 |---|---|
 | `litebrisk-llm` | Window, pages, wiring |
 | `runtime` | Runtime packages, starting and stopping llama-server, the fit planner, chat streaming, model downloads |
+| `hub` | Hugging Face search and file lists, bounded and pinned |
 | `gguf` | Reading GGUF headers, bounded and defensive |
 | `markdown` | Parsing replies as they stream; only the unfinished tail is parsed again |
 | `net` | The one HTTP client: allowed hosts, Work offline, resumable pinned downloads |
@@ -156,39 +230,6 @@ whatever happens, and listens only on `127.0.0.1` with a random key per start.
 Design notes are in [docs/architecture.md](docs/architecture.md) and the decisions behind
 them in [docs/adr](docs/adr).
 
-## Frequently asked questions
-
-**What is Litebrisk LLM?**
-A native Windows app for running large language models locally: download a model, see
-whether it fits, chat with it. Free and open source.
-
-**Does it need an internet connection?**
-Only to download a model or the runtime. After that it works fully offline, and Work
-offline in Settings makes sure of it.
-
-**Which models does it run?**
-Any GGUF model llama.cpp can load. Three Qwen3 models are offered for download; others can
-be imported from a file.
-
-**Will a model run on my computer?**
-That is the question the app answers before you download anything. The verdict is an
-estimate from llama.cpp's planner and is labelled as one; after the model loads, the same
-bar shows measured numbers.
-
-**Does it use my GPU?**
-Not yet. The first release runs on the processor; Vulkan support is next. Integrated GPUs
-that share system memory are treated as one memory pool.
-
-**Does it send my chats anywhere?**
-No. Chats are stored in the data folder on your computer. Logs never contain prompts or
-replies.
-
-**How is it different from LM Studio or Ollama?**
-LM Studio is a full-featured desktop app built on Electron. Ollama is a command-line tool
-and service with a large model library. Litebrisk LLM is smaller in every sense: fewer
-features, a native window, one folder, and a fit verdict in plain words before you
-download. It is also far less mature.
-
 ## Related
 
 Litebrisk LLM is part of the Litebrisk family of small native tools, next to
@@ -197,8 +238,8 @@ Litebrisk LLM is part of the Litebrisk family of small native tools, next to
 ## Contributing
 
 Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks
-a change must pass. Bug reports may be emotional, as long as they include the model, the
-Windows version and steps to reproduce.
+a change must pass. A bug report helps most with the model, the Windows version, the
+graphics card and the steps to reproduce.
 
 Security issues: see [SECURITY.md](SECURITY.md).
 
