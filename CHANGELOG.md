@@ -5,7 +5,9 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
-Nothing released yet.
+## 0.1.0 - 2026-12-13
+
+The first release.
 
 ### Added
 

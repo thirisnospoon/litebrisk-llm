@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "downcast-rs"
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2552,7 +2552,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hub"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "gguf",
  "net",
@@ -3091,7 +3091,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litebrisk-llm"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "domain",
  "embed-resource",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "markdown"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
 ]
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures-channel",
  "reqwest",
@@ -3951,7 +3951,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "windows 0.61.3",
 ]
@@ -4599,7 +4599,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "domain",
  "futures-channel",
@@ -5078,7 +5078,7 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -5318,7 +5318,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures-channel",
  "gguf",
@@ -6146,7 +6146,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "futures",
  "net",
@@ -7211,7 +7211,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "platform",
  "serde_json",

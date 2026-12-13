@@ -34,9 +34,9 @@ internet connection. Inference runs in [llama.cpp](https://github.com/ggml-org/l
 11 MB executable that idles at about 24 MB of memory, so the memory goes to the model.
 
 > [!WARNING]
-> **Litebrisk LLM is in early development and there is no release yet.** You can build it
-> from source and use it today: find a GGUF model on Hugging Face or import your own file,
-> see whether it fits, and chat with it. Settings and the data format may still change.
+> **Litebrisk LLM is in early development.** Version 0.1 works today: find a GGUF model on
+> Hugging Face or import your own file, see whether it fits, and chat with it. Settings and
+> the data format may still change.
 > Bug reports are welcome: [open an issue](https://github.com/thirisnospoon/litebrisk-llm/issues).
 
 ![Litebrisk LLM on Windows 11: Qwen3 14B running locally answers with a comparison table and Rust code, its thinking folded away](docs/images/litebrisk-llm.png)
@@ -151,7 +151,25 @@ Method and history: [docs/budget.md](docs/budget.md).
 
 ## Install and build
 
-There is no installer yet. You need Windows 11 x64 (Windows 10 is untested) and the Rust
+Download `litebrisk-llm-<version>-setup.exe` from the
+[latest release](https://github.com/thirisnospoon/litebrisk-llm/releases/latest) and run
+it. It installs for the current user in `%LOCALAPPDATA%\Programs\Litebrisk LLM`, without
+administrator rights, and adds a shortcut to Start. Uninstall it from Settings > Apps;
+your models, chats and settings stay in their folder. If you prefer no setup, the
+release also has a portable zip: unpack it anywhere and run `litebrisk-llm.exe`.
+
+The files are not code-signed yet, so Windows SmartScreen may warn about the setup; choose
+More info, then Run anyway. To check a file, compare its hash with the release's
+`SHA256SUMS`:
+
+```powershell
+Get-FileHash .\litebrisk-llm-0.1.0-setup.exe
+```
+
+Updates are off until you turn on Settings > Updates > Check for updates. The app then
+asks GitHub once a day at most and installs a new version only when you choose Update.
+
+To build from source you need Windows 11 x64 (Windows 10 is untested) and the Rust
 toolchain; `rust-toolchain.toml` pins the version and rustup installs it on the first
 build.
 
@@ -172,9 +190,9 @@ everything in a `Litebrisk LLM` folder beside it.
 ## Frequently asked questions
 
 **How do I run an LLM locally on Windows without the command line?**
-Build Litebrisk LLM, open it, and pick a model from the list or find one in Discover. It
+Install Litebrisk LLM, open it, and pick a model from the list or find one in Discover. It
 shows whether the model fits your computer, downloads it and llama.cpp, and opens a chat. No terminal, Python or
-Docker is involved after the build.
+Docker is involved.
 
 **Is it a free, offline alternative to ChatGPT?**
 It is free and works offline, and your chats never leave your computer. Open models that
