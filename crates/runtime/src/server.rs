@@ -9,9 +9,12 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use domain::fit::DeviceUsage;
 use futures_channel::oneshot;
 use net::{Cancel, LocalError, Net};
 use platform::job::Job;
+
+use crate::buffers::Buffers;
 
 /// Lines of the server's log kept to explain a crash. They stay in memory and are shown
 /// only when the server stops on its own; they are never written to disk.
@@ -41,6 +44,7 @@ pub struct Server {
     port: u16,
     key: String,
     on_processor: bool,
+    buffers: Arc<Mutex<Buffers>>,
 }
 
 /// How a server stopped when nobody asked it to.
@@ -82,6 +86,12 @@ impl Server {
     /// the graphics card could not load it.
     pub fn on_processor(&self) -> bool {
         self.on_processor
+    }
+
+    /// What the model takes on each device, measured by llama.cpp while it loaded: system
+    /// memory first, then each graphics card. Empty if the log reported no buffers.
+    pub fn measured(&self) -> Vec<DeviceUsage> {
+        self.buffers.lock().map(|b| b.usage()).unwrap_or_default()
     }
 
     pub(crate) fn key(&self) -> &str {
@@ -179,12 +189,17 @@ async fn spawn_and_wait(
     let log = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_LINES)));
     let (exit_tx, mut exit_rx) = oneshot::channel();
     let kept = log.clone();
+    let buffers = Arc::new(Mutex::new(Buffers::default()));
+    let measured = buffers.clone();
     std::thread::Builder::new()
         .name("runtime-log".into())
         .spawn(move || {
             // The pipe closes when the process ends.
             for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
                 let line = plain(&String::from_utf8_lossy(&line));
+                if let Ok(mut buffers) = measured.lock() {
+                    buffers.read(&line);
+                }
                 let line: String = line.trim_end().chars().take(LOG_LINE_CHARS).collect();
                 if let Ok(mut lines) = kept.lock() {
                     if lines.len() == LOG_LINES {
@@ -233,6 +248,7 @@ async fn spawn_and_wait(
             port,
             key,
             on_processor: launch.cpu_only,
+            buffers,
         },
         exit_rx,
     ))
@@ -252,6 +268,11 @@ fn arguments(launch: &Launch, port: u16, key_file: &Path) -> Vec<OsString> {
     add("--no-cors-credentials");
     add("--parallel");
     add("1");
+    // The level that reports the size of every buffer the model is loaded into, which is
+    // what the app shows as the model's memory. It adds about 30 lines per reply and none
+    // per token, and none of them hold the prompt or the reply.
+    add("-lv");
+    add("4");
     // Said in the model's thinking when a reply's thinking budget runs out, so that it
     // answers instead of stopping mid-thought.
     add("--reasoning-budget-message");
@@ -364,6 +385,8 @@ mod tests {
         assert_eq!(pair("--port"), "5000");
         assert_eq!(pair("--cors-origins"), "localhost");
         assert_eq!(pair("--api-key-file"), r"C:\data\server.key");
+        // Higher levels log each request's body, which holds the conversation.
+        assert_eq!(pair("-lv"), "4");
         assert!(args.contains(&"--no-webui".to_owned()));
         assert!(args.contains(&"--no-cors-credentials".to_owned()));
     }

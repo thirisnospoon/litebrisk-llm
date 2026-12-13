@@ -97,6 +97,8 @@ Nothing released yet.
 - New look: one side panel with New chat (Ctrl+N), My models, the chats and Settings; the
   conversation in a centered column; the model is picked in the message box, with its
   verdict; chat actions are in a menu; a status bar shows the loaded model and downloads.
+  The memory it gives for the loaded model is what llama.cpp allocated for it; with a
+  graphics card that has memory of its own, the card's share is given apart.
 - A setup, `litebrisk-llm-<version>-setup.exe`, installs the app for the current user in
   `%LOCALAPPDATA%\Programs\Litebrisk LLM` without administrator rights, with a shortcut in
   Start and optionally on the desktop. It updates an installed copy in place. Uninstall from

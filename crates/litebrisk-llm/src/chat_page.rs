@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use domain::fit::{Device, DeviceUsage};
 use futures::StreamExt;
 use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared};
@@ -17,7 +18,7 @@ use gpui::{
 };
 use net::{Cancel, LocalError, Progress};
 use runtime::{
-    ChatError, Delta, Exited, Launch, Sampling, Server, Stage, StartError, Target, ThinkingArg,
+    ChatError, Delta, Exited, Gpu, Launch, Sampling, Server, Stage, StartError, Target, ThinkingArg,
 };
 use store::{Chat, Effort, Message, MessageUpdate, Model, Role, Status, Style, Thinking};
 
@@ -243,8 +244,6 @@ enum ServerState {
         context: u32,
         /// It was meant for the graphics card, which could not load the model.
         fell_back: bool,
-        /// Physical memory the runtime uses, sampled after it starts and after each reply.
-        memory: Option<u64>,
     },
     /// It stopped on its own. The next message starts it again; nothing restarts it
     /// unasked.
@@ -904,17 +903,8 @@ impl Shell {
             })
             .detach();
         }
-        self.sample_runtime_memory();
         self.stop_when_idle(cx);
         cx.notify();
-    }
-
-    fn sample_runtime_memory(&mut self) {
-        if let ServerState::Ready { server, memory, .. } = &mut self.chats.server {
-            *memory = platform::process::memory(server.pid())
-                .ok()
-                .map(|m| m.working_set);
-        }
     }
 
     fn stop_when_idle(&mut self, cx: &mut Context<Self>) {
@@ -2273,18 +2263,18 @@ impl Shell {
             }
             ServerState::Ready {
                 model_id,
-                memory,
+                server,
                 context,
                 fell_back,
-                ..
             } => {
                 let mut line = format!(
                     "{} loaded, {}-token context",
                     name(*model_id),
                     format::tokens(*context)
                 );
-                if let Some(bytes) = memory {
-                    line.push_str(&format!(", {} of memory", format::bytes(*bytes)));
+                if let Some(memory) = memory_text(&server.measured(), &self.gpus) {
+                    line.push_str(", ");
+                    line.push_str(&memory);
                 }
                 if *fell_back {
                     line.push_str(". Runs on the processor: the graphics card could not load it");
@@ -2689,6 +2679,36 @@ fn runtime_role(role: Role) -> runtime::Role {
     }
 }
 
+/// What the loaded model takes, as llama.cpp measured it: "8.9 GB of memory", or with a
+/// graphics card that has memory of its own, "7.6 GB on the graphics card and 0.4 GB of
+/// memory". A card that borrows system memory counts as memory, as in the fit view; a card
+/// the planner has not described counts as one unless it is CUDA, which needs its own.
+fn memory_text(devices: &[DeviceUsage], gpus: &[Gpu]) -> Option<String> {
+    let own = |name: &str| {
+        gpus.iter()
+            .find(|g| g.device == name)
+            .map_or(name.starts_with("CUDA"), |g| !g.shared)
+    };
+    let (mut card, mut system) = (0u64, 0u64);
+    for d in devices {
+        let total = d.usage.total();
+        match &d.device {
+            Device::Gpu(name) if own(name) => card = card.saturating_add(total),
+            _ => system = system.saturating_add(total),
+        }
+    }
+    match (card, system) {
+        (0, 0) => None,
+        (0, system) => Some(format!("{} of memory", format::bytes(system))),
+        (card, 0) => Some(format!("{} on the graphics card", format::bytes(card))),
+        (card, system) => Some(format!(
+            "{} on the graphics card and {} of memory",
+            format::bytes(card),
+            format::bytes(system)
+        )),
+    }
+}
+
 /// Waits until the runtime runs `model_id`: joins a load already under way for it, or
 /// starts one. Stopping the reply while it loads stops the load too.
 async fn ensure_server(
@@ -2775,9 +2795,7 @@ async fn load(
                     fell_back: server.on_processor() && !cpu_only,
                     server,
                     context,
-                    memory: None,
                 };
-                this.sample_runtime_memory();
                 // A load nobody sends to unloads like a model nobody talks to.
                 this.stop_when_idle(cx);
                 exited_watch = Some(exited);
@@ -2826,6 +2844,46 @@ async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_one_pool_unless_the_card_has_its_own() {
+        const G: u64 = 1 << 30;
+        let on = |device: Device, weights: u64| DeviceUsage {
+            device,
+            usage: domain::fit::Usage {
+                weights,
+                context: G,
+                compute: 0,
+            },
+        };
+        let gpu = |device: &str, shared: bool| Gpu {
+            device: device.into(),
+            name: "card".into(),
+            shared,
+            free: 8 * G,
+        };
+        let loaded = [
+            on(Device::Host, 0),
+            on(Device::Gpu("Vulkan0".into()), 7 * G),
+        ];
+        // An integrated card, described or not: one pool, never split or left out.
+        for gpus in [vec![gpu("Vulkan0", true)], vec![]] {
+            assert_eq!(
+                memory_text(&loaded, &gpus).as_deref(),
+                Some("9.0 GB of memory")
+            );
+        }
+        assert_eq!(
+            memory_text(&loaded, &[gpu("Vulkan0", false)]).as_deref(),
+            Some("8.0 GB on the graphics card and 1.0 GB of memory")
+        );
+        let cuda = [on(Device::Gpu("CUDA0".into()), 7 * G)];
+        assert_eq!(
+            memory_text(&cuda, &[]).as_deref(),
+            Some("8.0 GB on the graphics card")
+        );
+        assert_eq!(memory_text(&[], &[]), None);
+    }
 
     fn message(role: Role, content: &str, status: Status) -> Message {
         Message {

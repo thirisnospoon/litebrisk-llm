@@ -14,8 +14,11 @@ The app starts it like this:
   variable, so an inherited environment could turn on any feature. Only `SystemRoot` and a
   `PATH` that holds the runtime folder are set.
 - Flags are explicit: `--host 127.0.0.1`, a free port the app picked, `--api-key-file`,
-  `--no-webui`, `--cors-origins localhost`, `--no-cors-credentials`, `--parallel 1`, the
-  model and the context. GPU layers join them with the GPU runtimes. Nothing else.
+  `--no-webui`, `--cors-origins localhost`, `--no-cors-credentials`, `--parallel 1`,
+  `-lv 4`, the model and the context. GPU layers join them with the GPU runtimes. Nothing
+  else. Log level 4 is the lowest that reports buffer sizes; it adds about 30 lines per
+  reply and none per token. Level 5 logs each request with the conversation in it, so a
+  test fails on any other level.
 - Never passed: `--tools`, `--agent`, `--mcp-*`, `--ui-mcp-proxy`, `--connect`,
   `--log-prompts-dir`. A test lists the arguments the app builds and fails on any of these.
 - The API key is 32 random bytes from the system's generator, new for every start, written
@@ -25,7 +28,8 @@ The app starts it like this:
   command line, which every process of the user can read.
 - The server's log goes to a pipe the app reads. The last 20 lines, without color codes,
   stay in memory to explain a crash and are shown only then. They can contain fragments of
-  a request, so they are never written to disk.
+  a request, so they are never written to disk. The app also reads from it the size of
+  every buffer the model is loaded into (weights, KV cache, compute), by device.
 - The process is created suspended and without a console, put into a job object with
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resumed. If the app dies in any way, Windows
   ends the server with it.
@@ -51,7 +55,11 @@ a long conversation, and the final `timings` give the context the chat now takes
 
 - A crash in the runtime (a driver fault, a bad model file) does not take the app down. The
   app shows what happened and offers to start it again.
-- The model's memory is reported apart from the app's, honestly.
+- The model's memory is reported apart from the app's, honestly: as the buffers llama.cpp
+  allocated, not the server's working set. Windows trims the working set under memory
+  pressure and leaves out memory the graphics driver holds, so with Qwen3 14B on a Radeon
+  680M it fell from 8.4 GB to 49 MB while the buffers, 13.6 GB, matched the GPU memory
+  Task Manager counts for the process (13.8 GB).
 - llama.cpp ships tested Windows builds for CPU, Vulkan and CUDA. Using them as they are
   avoids building and shipping a GPU toolchain with the app.
 

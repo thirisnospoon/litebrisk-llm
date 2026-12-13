@@ -3,6 +3,7 @@
 //! asking its planner what a model needs (ADR 0004); starting the server and streaming replies
 //! from it (ADR 0002).
 
+mod buffers;
 mod chat;
 mod context;
 mod models;
@@ -277,6 +278,9 @@ pub(crate) mod tests {
             !dir.0.join("server.key").exists(),
             "the key file must be gone"
         );
+        let measured = server.measured();
+        println!("measured {measured:?}");
+        assert!(measured.iter().map(|d| d.usage.weights).sum::<u64>() > 0);
 
         let ask = |text: &str| {
             vec![Message {

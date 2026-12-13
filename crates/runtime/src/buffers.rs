@@ -1,0 +1,191 @@
+//! What a loaded model takes, as llama.cpp reports it while loading: the size of every
+//! buffer it allocates, by device. The server process's working set is no measure of
+//! this: Windows trims it under memory pressure, and memory the graphics driver holds for
+//! the process is not in it, so it can read tens of megabytes for a model of 9 GB.
+
+use domain::fit::{Device, DeviceUsage, Usage};
+
+/// A model loads a few buffers per device; more lines than this are not a load.
+const MAX_BUFFERS: usize = 64;
+const MIB: f64 = 1024.0 * 1024.0;
+/// A petabyte: any figure above it is a misreading.
+const MAX_MIB: f64 = (1u64 << 30) as f64;
+
+/// The buffers the server's log has reported so far.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Buffers(Vec<(String, Kind, u64)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Weights,
+    Context,
+    Compute,
+}
+
+impl Buffers {
+    /// Takes in one line of the log, without color codes. Lines that are not a buffer
+    /// report are ignored.
+    pub(crate) fn read(&mut self, line: &str) {
+        // `load_tensors:      Vulkan0 model buffer size =   604.15 MiB`
+        let Some((head, size)) = line.split_once(" buffer size = ") else {
+            return;
+        };
+        let Some(mib) = size
+            .trim()
+            .strip_suffix("MiB")
+            .and_then(|n| n.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && (0.0..=MAX_MIB).contains(n))
+        else {
+            return;
+        };
+        let mut words = head.split_whitespace().rev();
+        let (Some(kind), Some(device)) = (words.next(), words.next()) else {
+            return;
+        };
+        let kind = match kind {
+            "model" => Kind::Weights,
+            // The KV cache, and the state of recurrent layers: both grow with the context.
+            "KV" | "RS" => Kind::Context,
+            "compute" | "output" => Kind::Compute,
+            _ => return,
+        };
+        // A line with no device before the kind starts with the function's name.
+        if device.ends_with(':') || self.0.len() == MAX_BUFFERS {
+            return;
+        }
+        // Models with a sliding window report two KV caches on one device, so lines add up.
+        self.0.push((device.to_owned(), kind, (mib * MIB) as u64));
+    }
+
+    /// What the model takes on each device: system memory first, then each graphics card
+    /// in the order the log named it. Empty until the log reports a buffer.
+    pub(crate) fn usage(&self) -> Vec<DeviceUsage> {
+        let mut devices: Vec<DeviceUsage> = Vec::new();
+        for (name, kind, bytes) in &self.0 {
+            let device = device(name);
+            let at = match devices.iter().position(|d| d.device == device) {
+                Some(at) => at,
+                None => {
+                    devices.push(DeviceUsage {
+                        device,
+                        usage: Usage::default(),
+                    });
+                    devices.len() - 1
+                }
+            };
+            let usage = &mut devices[at].usage;
+            let part = match kind {
+                Kind::Weights => &mut usage.weights,
+                Kind::Context => &mut usage.context,
+                Kind::Compute => &mut usage.compute,
+            };
+            *part = part.saturating_add(*bytes);
+        }
+        devices.sort_by_key(|d| d.device != Device::Host);
+        devices
+    }
+}
+
+/// `CPU`, `CPU_Mapped` and `CPU_REPACK` are system memory, and so are the buffers a
+/// graphics backend keeps on the processor's side (`Vulkan_Host`, `CUDA_Host`).
+fn device(name: &str) -> Device {
+    if name.starts_with("CPU") || name.ends_with("_Host") {
+        Device::Host
+    } else {
+        Device::Gpu(name.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M: u64 = 1024 * 1024;
+
+    fn read(log: &str) -> Vec<DeviceUsage> {
+        let mut buffers = Buffers::default();
+        for line in log.lines() {
+            buffers.read(line);
+        }
+        buffers.usage()
+    }
+
+    #[test]
+    fn reads_a_model_on_the_graphics_card() {
+        // From llama-server b12977 with Qwen3 0.6B on a Radeon 680M.
+        let usage = read(
+            "0.00.637.367 I load_tensors: offloaded 29/29 layers to GPU\n\
+             0.00.637.372 I load_tensors:      Vulkan0 model buffer size =   604.15 MiB\n\
+             0.00.637.374 I load_tensors:  Vulkan_Host model buffer size =   157.65 MiB\n\
+             0.00.790.287 I llama_context: Vulkan_Host  output buffer size =     2.32 MiB\n\
+             0.00.827.238 I llama_kv_cache:    Vulkan0 KV buffer size =   448.00 MiB\n\
+             0.00.827.253 I llama_kv_cache: size =  448.00 MiB (  4096 cells,  28 layers,  4/1 seqs), K (f16):  224.00 MiB, V (f16):  224.00 MiB\n\
+             0.00.850.398 I sched_reserve:    Vulkan0 compute buffer size =    26.08 MiB\n\
+             0.00.850.404 I sched_reserve: Vulkan_Host compute buffer size =    12.08 MiB\n\
+             0.00.914.624 I srv    load_model: prompt cache is enabled, size limit: 8192 MiB\n",
+        );
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].device, Device::Host);
+        assert_eq!(usage[0].usage.weights, (157.65 * M as f64) as u64);
+        assert_eq!(
+            usage[0].usage.compute,
+            (2.32 * M as f64) as u64 + (12.08 * M as f64) as u64
+        );
+        assert_eq!(usage[0].usage.context, 0);
+        assert_eq!(usage[1].device, Device::Gpu("Vulkan0".into()));
+        assert_eq!(usage[1].usage.context, 448 * M);
+        // The breakdown table llama.cpp prints for the same load: 1078 MiB on the card.
+        assert_eq!(usage[1].usage.total() / M, 1078);
+    }
+
+    #[test]
+    fn reads_a_model_on_the_processor_and_a_sliding_window_cache() {
+        let usage = read(
+            "load_tensors:   CPU_Mapped model buffer size =  1000.00 MiB\n\
+             load_tensors:   CPU_REPACK model buffer size =   500.00 MiB\n\
+             llama_kv_cache:        CPU KV buffer size =   100.00 MiB\n\
+             llama_kv_cache:        CPU KV buffer size =    20.00 MiB\n\
+             llama_memory_recurrent:        CPU RS buffer size =     5.00 MiB\n\
+             sched_reserve:        CPU compute buffer size =    30.00 MiB\n",
+        );
+        assert_eq!(
+            usage,
+            vec![DeviceUsage {
+                device: Device::Host,
+                usage: Usage {
+                    weights: 1500 * M,
+                    context: 125 * M,
+                    compute: 30 * M,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn ignores_what_is_not_a_buffer_report() {
+        for line in [
+            "",
+            "load_tensors: model buffer size = 10.00 MiB",
+            "load_tensors: Vulkan0 model buffer size = 10.00 GiB",
+            "load_tensors: Vulkan0 model buffer size = -10.00 MiB",
+            "load_tensors: Vulkan0 model buffer size = NaN MiB",
+            "load_tensors: Vulkan0 model buffer size = inf MiB",
+            "load_tensors: Vulkan0 model buffer size = 1e300 MiB",
+            "load_tensors: Vulkan0 weird buffer size = 10.00 MiB",
+            "load_tensors: Vulkan0 model buffer size = ",
+            "srv  update:  - cache state: 0 prompts, 0.000 MiB (limits: 8192.000 MiB)",
+        ] {
+            assert!(read(line).is_empty(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_flood_of_lines_is_bounded() {
+        let mut buffers = Buffers::default();
+        for _ in 0..10_000 {
+            buffers.read("x: CPU model buffer size = 1000000000.00 MiB");
+        }
+        assert_eq!(buffers.0.len(), MAX_BUFFERS);
+        assert!(buffers.usage()[0].usage.weights > 0);
+    }
+}
