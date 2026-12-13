@@ -39,7 +39,7 @@ internet connection. Inference runs in [llama.cpp](https://github.com/ggml-org/l
 > see whether it fits, and chat with it. Settings and the data format may still change.
 > Bug reports are welcome: [open an issue](https://github.com/thirisnospoon/litebrisk-llm/issues).
 
-![Litebrisk LLM on Windows 11: a local LLM chat with a Markdown reply, a Python code block and a list](docs/images/litebrisk-llm.png)
+![Litebrisk LLM on Windows 11: Qwen3 14B running locally answers with a comparison table and Rust code, its thinking folded away](docs/images/litebrisk-llm.png)
 
 ## Run large language models locally on Windows
 
