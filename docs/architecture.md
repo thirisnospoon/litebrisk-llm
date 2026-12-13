@@ -18,7 +18,9 @@ down, and the app's memory can be measured apart from the model's.
 | `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner and planning the longest context within the memory limit (ADR 0004, 0009). Planning a file from its header alone, and the cache of such headers (ADR 0010). Starting `llama-server`, streaming chat replies from it, fitting a conversation to its context and cancelling replies (ADR 0002). | `domain`, `net`, `platform`, `zip` |
 | `hub` | Hugging Face for Discover (ADR 0010): searching for GGUF models, a repository's files at one commit, the start of a file. Every answer capped, every name checked before it reaches a URL or a path. | `gguf`, `net` |
 | `store` | The data folder (ADR 0005): where it is, the lock that keeps one copy of the app on it, `settings.json`, and `app.sqlite3` on its own thread (ADR 0006): models, chats and messages. Importing a model file in place. | `gguf`, `rusqlite` |
-| `xtask` | Project tasks: budget, layering, notices. Not shipped. | `platform` |
+| `update` | Installing and updating the app (ADR 0011): the signed release manifest, checking for a newer version, the setup's payload, putting a release's files in place and taking them out again. | `net`, `platform`, `ring`, `zip` |
+| `setup` | `litebrisk-llm-setup.exe`, the installer and uninstaller: a window of its own and a silent mode. | `gpui`, `platform`, `update` |
+| `xtask` | Project tasks: budget, layering, notices, the release files and the update signing key. Not shipped. | `platform`, `update`, `zip` |
 
 Planned, each added with its first real use:
 
@@ -29,7 +31,8 @@ Planned, each added with its first real use:
 
 `cargo xtask layers` enforces the rules:
 
-- only `litebrisk-llm` reaches GPUI, so library crates are tested without a UI;
+- only `litebrisk-llm` and `setup`, the two programs with a window, reach GPUI, so library
+  crates are tested without a UI; nothing depends on `litebrisk-llm`;
 - `domain` depends on nothing in the workspace;
 - only `platform` uses the Windows API directly.
 
@@ -47,3 +50,5 @@ The reasoning behind the design is in [adr](adr):
 - [0008](adr/0008-model-downloads.md) Model downloads
 - [0009](adr/0009-backends-and-memory-limit.md) Graphics cards, a memory limit and the
   longest context that fits
+- [0010](adr/0010-discover.md) Discover: finding models on Hugging Face
+- [0011](adr/0011-installer-and-updates.md) The installer and updates

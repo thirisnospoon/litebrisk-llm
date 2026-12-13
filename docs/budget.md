@@ -6,17 +6,23 @@ a bug unless the pull request makes the case for raising it.
 
 | Measure | Limit | Measured 2026-12-11 |
 |---|---|---|
-| `litebrisk-llm.exe` size | 20 MB | 11.1 MB |
-| Process start to visible window, median of 5 | 500 ms | 256 ms |
-| Idle private working set, 5 s after start | 80 MB | 23.9 MB |
-| Idle CPU over 10 s | 10 M cycles | 0 cycles |
+| `litebrisk-llm.exe` size | 20 MB | 11.3 MB |
+| Process start to visible window, median of 5 | 500 ms | 409 ms |
+| Idle private working set, 5 s after start | 80 MB | 24.4 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.1 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.
 
 Start time moves with the machine's state more than with the code: on 2026-12-10 it was
 331 ms, and on 2026-12-11 the build of that same commit measured 454 ms, against 438 ms
-for the change measured that day. Compare builds on the same day, not across days.
+for the change measured that day; later that day a build from before the updater measured
+448 ms against 409 ms for the build with it. Compare builds on the same day, not across
+days.
+
+The setup, `litebrisk-llm-<version>-setup.exe`, is 11.0 MB: the 5.6 MB installer with the
+5.4 MB release zip appended.
+
 The 1,000-message chat line is not measured yet.
 
 The measured window opens in front and takes the keyboard. Moving the mouse over it or

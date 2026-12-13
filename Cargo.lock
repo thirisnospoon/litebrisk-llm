@@ -3106,6 +3106,7 @@ dependencies = [
  "runtime",
  "store",
  "unicode-segmentation",
+ "update",
 ]
 
 [[package]]
@@ -5076,6 +5077,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "setup"
+version = "0.0.0"
+dependencies = [
+ "embed-resource",
+ "gpui",
+ "platform",
+ "update",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6134,6 +6145,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "update"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "net",
+ "platform",
+ "ring",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7190,6 +7215,8 @@ version = "0.0.0"
 dependencies = [
  "platform",
  "serde_json",
+ "update",
+ "zip",
 ]
 
 [[package]]

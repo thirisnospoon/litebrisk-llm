@@ -20,6 +20,7 @@ net = { path = "crates/net" }
 hub = { path = "crates/hub" }
 runtime = { path = "crates/runtime" }
 markdown = { path = "crates/markdown" }
+update = { path = "crates/update" }
 
 gpui = "=0.2.2"
 # Already in the build through gpui; the version must stay in step with it.
@@ -40,6 +41,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1", features = ["rt", "sync", "time", "fs", "macros", "io-util"] }
 unicode-segmentation = "1.14"
 sha2 = "0.10"
+# ed25519 signatures on release manifests (ADR 0011); already in the build through rustls.
+ring = "0.17"
 # Runtime archives (ADR 0003): only Deflate, which is what llama.cpp's releases use.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Markdown in replies; no HTML writer, so no extra dependencies.

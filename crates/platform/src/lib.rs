@@ -19,6 +19,7 @@ mod handle;
 
 pub mod disk;
 pub mod gpu;
+pub mod install;
 pub mod job;
 pub mod memory;
 pub mod process;

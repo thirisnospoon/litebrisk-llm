@@ -1,6 +1,7 @@
 //! Project tasks: `cargo xtask <task>`.
 
 mod budget;
+mod dist;
 mod layers;
 mod metadata;
 mod notices;
@@ -12,9 +13,13 @@ const HELP: &str = "usage: cargo xtask <task> [options]
 tasks:
   budget [--build] [--exe PATH] [--runs N]
                  size, startup, idle memory and idle CPU of the release build
+  dist [--no-build]
+                 the release files in dist/: zip, setup, update manifest, SHA256SUMS
   layers         check which crates may depend on which
   notices [--check]
                  write THIRD-PARTY-NOTICES.txt, or check that it is current
+  update-key new <file>
+                 make a key for signing update manifests
 ";
 
 fn main() -> ExitCode {
@@ -28,6 +33,8 @@ fn main() -> ExitCode {
     };
     let result = match task {
         "budget" => budget::run(rest),
+        "dist" => dist::run(rest),
+        "update-key" => dist::key(rest),
         "layers" => layers::run(rest),
         "notices" => notices::run(rest),
         "-h" | "--help" | "help" => {

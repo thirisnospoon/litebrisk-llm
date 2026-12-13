@@ -20,6 +20,7 @@ use crate::models_page::ModelList;
 use crate::picks::Fetch;
 use crate::runtime_page::RuntimeState;
 use crate::theme::{Theme, UI_FONT};
+use crate::updates::Updates;
 use crate::widgets::{ButtonKind, button, heading, nav_item, segment};
 use crate::{Escape, FocusNext, FocusPrevious, NewChat, OpenSettings};
 
@@ -36,6 +37,7 @@ pub(crate) enum SettingsSection {
     Appearance,
     Models,
     Network,
+    Updates,
     Storage,
 }
 
@@ -73,6 +75,7 @@ pub(crate) struct Shell {
     pub(crate) chats: Chats,
     pub(crate) discover: Discover,
     pub(crate) fetch: Fetch,
+    pub(crate) updates: Updates,
     logo: Arc<Image>,
     focus: FocusHandle,
     _appearance: Subscription,
@@ -125,6 +128,7 @@ impl Shell {
             chats,
             discover,
             fetch: Fetch::default(),
+            updates: Updates::new(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../../../assets/litebrisk-llm-64.png").to_vec(),
@@ -139,6 +143,7 @@ impl Shell {
         shell.load_models(cx);
         shell.load_chats(cx);
         shell.check_runtime(cx);
+        shell.updates_at_start(cx);
         shell
     }
 
@@ -184,6 +189,10 @@ impl Shell {
 
     pub(crate) fn showing_discover(&self) -> bool {
         self.place == Place::Discover
+    }
+
+    pub(crate) fn folder_downloads(&self) -> std::path::PathBuf {
+        self.folder.downloads_dir()
     }
 
     pub(crate) fn folder_cache(&self) -> std::path::PathBuf {
@@ -351,11 +360,12 @@ impl Shell {
     }
 
     /// The bar along the bottom, shown only while there is something going on.
-    fn status_bar(&self) -> Option<impl IntoElement> {
+    fn status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = &self.theme;
         let runtime = self.runtime_status();
         let download = self.download_status();
-        if runtime.is_none() && download.is_none() {
+        let update = self.update_status(cx);
+        if runtime.is_none() && download.is_none() && update.is_none() {
             return None;
         }
         Some(
@@ -370,7 +380,9 @@ impl Shell {
                 .text_color(t.text_muted)
                 .children(runtime.map(|r| div().min_w_0().overflow_hidden().child(r)))
                 .child(div().flex_1())
-                .children(download),
+                .children(download)
+                .children(update)
+                .into_any_element(),
         )
     }
 
@@ -400,6 +412,7 @@ impl Shell {
             SettingsSection::Appearance => self.appearance(cx),
             SettingsSection::Models => self.models_section(cx),
             SettingsSection::Network => self.network_section(cx),
+            SettingsSection::Updates => self.updates_section(cx),
             SettingsSection::Storage => self.storage(),
         };
         div()
@@ -428,6 +441,12 @@ impl Shell {
                         "set-network",
                         "Network",
                         SettingsSection::Network,
+                        cx,
+                    ))
+                    .child(entry(
+                        "set-updates",
+                        "Updates",
+                        SettingsSection::Updates,
                         cx,
                     ))
                     .child(entry(
@@ -559,6 +578,7 @@ impl Render for Shell {
             window.focus(&self.focus);
         }
         let t = self.theme;
+        let status = self.status_bar(cx);
         div()
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
@@ -591,7 +611,7 @@ impl Render for Shell {
                         .gap(px(6.))
                         .pt(px(6.))
                         .pr(px(6.))
-                        .when(self.status_bar().is_none(), |d| d.pb(px(6.)))
+                        .when(status.is_none(), |d| d.pb(px(6.)))
                         .when_some(self.notice_bar(cx), |d, bar| d.child(bar))
                         .child(
                             div()
@@ -606,7 +626,7 @@ impl Render for Shell {
                         ),
                 ),
             )
-            .children(self.status_bar())
+            .children(status)
     }
 }
 

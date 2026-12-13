@@ -6,18 +6,26 @@ use std::os::windows::io::AsRawHandle;
 use std::process::Child;
 use std::time::{Duration, SystemTime};
 
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PWSTR};
 
 use crate::handle::OwnedHandle;
 
@@ -107,6 +115,83 @@ pub fn has_visible_window(pid: u32) -> bool {
     search.found
 }
 
+/// The ids of other processes whose executable is `exe` in folder `dir`: what an installer
+/// waits for before it replaces the files.
+pub fn running_from(dir: &Path, exe: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let Ok(snapshot) = snapshot() else {
+        return Vec::new();
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = Vec::new();
+    // SAFETY: `snapshot` is a process snapshot and `entry` a PROCESSENTRY32W whose size is
+    // set, as the enumeration requires.
+    let mut more = unsafe { Process32FirstW(snapshot.raw(), &mut entry) }.is_ok();
+    while more {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if entry.th32ProcessID != me
+            && name.eq_ignore_ascii_case(exe)
+            && executable(entry.th32ProcessID).is_some_and(|path| {
+                path.parent()
+                    .is_some_and(|p| crate::install::same_dir(p, dir))
+            })
+        {
+            found.push(entry.th32ProcessID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.raw(), &mut entry) }.is_ok();
+    }
+    found
+}
+
+fn snapshot() -> io::Result<OwnedHandle> {
+    // SAFETY: plain call; the handle it returns is owned by the guard below.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
+    // SAFETY: `raw` was just created and nothing else holds it.
+    Ok(unsafe { OwnedHandle::new(raw) })
+}
+
+/// The full path of process `pid`'s executable.
+pub fn executable(pid: u32) -> Option<PathBuf> {
+    let process = open(pid).ok()?;
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is writable for `len` characters; the call sets `len` to what it wrote.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.raw(),
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    buf.truncate(len as usize);
+    Some(PathBuf::from(OsString::from_wide(&buf)))
+}
+
+/// Waits up to `timeout` for process `pid` to end. True when it has ended or never existed.
+pub fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+    // SAFETY: plain call; the handle it returns is owned by the guard below.
+    let Ok(raw) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        return true;
+    };
+    // SAFETY: `raw` was just opened and nothing else holds it.
+    let process = unsafe { OwnedHandle::new(raw) };
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: the handle is open with SYNCHRONIZE access for the whole wait.
+    let event = unsafe { WaitForSingleObject(process.raw(), millis) };
+    event == WAIT_OBJECT_0
+}
+
 fn open(pid: u32) -> io::Result<OwnedHandle> {
     // SAFETY: plain call; the handle it returns is owned by the guard below.
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
@@ -173,6 +258,32 @@ mod tests {
             .unwrap();
         child.wait().unwrap();
         assert!(cpu_cycles(&child).unwrap() > 1_000_000);
+    }
+
+    #[test]
+    fn processes_are_found_by_folder_and_waited_for() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            executable(std::process::id()).as_deref(),
+            Some(exe.as_path())
+        );
+        // This process is never in the list; nothing else runs this test binary.
+        assert!(running_from(dir, name).is_empty());
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 2 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let system = executable(child.id()).unwrap();
+        assert!(running_from(system.parent().unwrap(), "cmd.exe").contains(&child.id()));
+        assert!(!wait_for_exit(child.id(), Duration::from_millis(10)));
+        assert!(wait_for_exit(child.id(), Duration::from_secs(30)));
+        child.wait().unwrap();
+        assert!(
+            wait_for_exit(3, Duration::from_millis(10)),
+            "no such process"
+        );
     }
 
     #[test]

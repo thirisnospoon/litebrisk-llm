@@ -80,6 +80,13 @@ pub struct Settings {
     pub context_tokens: Option<u32>,
     pub effort: Effort,
     pub style: Style,
+    /// Ask GitHub at start, at most once a day, whether a newer version is out (ADR 0011).
+    /// Off until the user turns it on.
+    pub check_updates: bool,
+    /// When updates were last looked for, in seconds since 1970.
+    pub updates_checked_at: Option<u64>,
+    /// A version the user chose to skip: a check at start does not offer it again.
+    pub skipped_version: Option<String>,
     /// Keys this version does not know, kept so that saving does not drop what a newer
     /// version wrote.
     #[serde(flatten)]

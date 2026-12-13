@@ -1,0 +1,25 @@
+[package]
+name = "update"
+description = "Installing and updating the app: the signed release manifest, the setup's payload and putting files in place (ADR 0011)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+net.workspace = true
+platform.workspace = true
+# ed25519 for the release manifest; already in the build through rustls.
+ring.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+
+[lints]
+workspace = true

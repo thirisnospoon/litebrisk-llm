@@ -97,6 +97,18 @@ Nothing released yet.
 - New look: one side panel with New chat (Ctrl+N), My models, the chats and Settings; the
   conversation in a centered column; the model is picked in the message box, with its
   verdict; chat actions are in a menu; a status bar shows the loaded model and downloads.
+- A setup, `litebrisk-llm-<version>-setup.exe`, installs the app for the current user in
+  `%LOCALAPPDATA%\Programs\Litebrisk LLM` without administrator rights, with a shortcut in
+  Start and optionally on the desktop. It updates an installed copy in place. Uninstall from
+  Settings > Apps removes the program and its shortcuts and leaves models, chats and
+  settings in their folder, saying where it is. `--silent` installs or uninstalls without
+  a window.
+- Settings > Updates: Check for updates, off until you turn it on, asks github.com once a
+  day at most, when the app starts, whether there is a newer version; Check now asks at
+  once. A newer version is shown in the status bar. Update downloads it, checks it against
+  the release's signed list of files and installs it; Restart now starts the new version.
+  Skip this version stops the app offering it. Nothing is checked while Work offline is
+  on.
 
 ### Fixed
 

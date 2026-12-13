@@ -14,6 +14,7 @@ mod runtime_page;
 mod shell;
 mod text_area;
 mod theme;
+mod updates;
 mod widgets;
 
 use gpui::{
@@ -88,6 +89,17 @@ fn acquire_lock(folder: &DataFolder) -> Result<FolderLock, LockError> {
 }
 
 fn main() {
+    // Started by an update: the copy that installed it is closing and still holds the data
+    // folder, so wait for it to end first.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pid) = args
+        .iter()
+        .position(|a| a == "--after-update")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|p| p.parse::<u32>().ok())
+    {
+        platform::process::wait_for_exit(pid, std::time::Duration::from_secs(15));
+    }
     let start = start();
     Application::new()
         .with_assets(icons::Assets)

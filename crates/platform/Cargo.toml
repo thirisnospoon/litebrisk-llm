@@ -1,6 +1,6 @@
 [package]
 name = "platform"
-description = "Operating-system services: process memory and windows, the title bar, free disk space and sparse files, job objects, system memory, graphics adapters, random keys and private files"
+description = "Operating-system services: process memory and windows, the title bar, free disk space and sparse files, job objects, system memory, graphics adapters, random keys, private files and a per-user install"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,9 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
@@ -25,6 +28,7 @@ windows = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
