@@ -32,6 +32,11 @@ pub(crate) struct Theme {
     pub(crate) warning_bg: Hsla,
     pub(crate) error: Hsla,
     pub(crate) error_bg: Hsla,
+    /// Code in replies, on `panel`.
+    pub(crate) code_keyword: Hsla,
+    pub(crate) code_string: Hsla,
+    pub(crate) code_comment: Hsla,
+    pub(crate) code_number: Hsla,
 }
 
 impl Theme {
@@ -56,6 +61,10 @@ impl Theme {
             warning_bg: rgb(0xfff4d6).into(),
             error: rgb(0xc62828).into(),
             error_bg: rgb(0xfde8e8).into(),
+            code_keyword: rgb(0x0033b3).into(),
+            code_string: rgb(0x067d17).into(),
+            code_comment: rgb(0x6b6f78).into(),
+            code_number: rgb(0x1750eb).into(),
         }
     }
 
@@ -80,6 +89,10 @@ impl Theme {
             warning_bg: rgb(0x3d3423).into(),
             error: rgb(0xf75464).into(),
             error_bg: rgb(0x392123).into(),
+            code_keyword: rgb(0xcf8e6d).into(),
+            code_string: rgb(0x6aab73).into(),
+            code_comment: rgb(0x989ba2).into(),
+            code_number: rgb(0x2aacb8).into(),
         }
     }
 

@@ -78,9 +78,6 @@ impl Shell {
             return;
         };
         let runtime = runtime.clone();
-        let Some(memory) = self.model_memory() else {
-            return;
-        };
         let Some(ix) = self
             .models
             .rows
@@ -89,7 +86,9 @@ impl Shell {
         else {
             return;
         };
-        let target = self.plan_target(&self.models.rows[ix].model, memory);
+        let Some(target) = self.plan_target(&self.models.rows[ix].model) else {
+            return;
+        };
         let row = &mut self.models.rows[ix];
         row.fit = Fit::Checking;
         let id = row.model.id;

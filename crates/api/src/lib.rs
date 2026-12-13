@@ -1,0 +1,159 @@
+//! The local OpenAI-compatible API (docs/adr/0012-local-api.md): `GET /v1/models` and
+//! `POST /v1/chat/completions` on 127.0.0.1, for other programs on this computer.
+//!
+//! The app keeps the runtime: the API asks it for the models and for a [`Lease`] on one,
+//! through the [`Ask`] channel, and sends the caller's messages to the runtime the lease
+//! names.
+
+mod chat;
+mod serve;
+#[cfg(test)]
+mod tests;
+
+use std::net::{Ipv4Addr, TcpListener};
+
+use futures_channel::{mpsc, oneshot};
+use net::{Cancel, Net};
+
+pub use chat::model_ids;
+
+/// The port until the user picks another.
+pub const DEFAULT_PORT: u16 = 12345;
+
+/// What the API needs from the app. Each request carries the channel for its answer; an
+/// answer that is never sent fails the request.
+#[derive(Debug)]
+pub enum Ask {
+    /// The models callers may name.
+    Models(oneshot::Sender<Vec<ModelEntry>>),
+    /// The runtime, running `model` (the caller's id; `None` for whichever suits), for as
+    /// long as the lease is held.
+    Lease {
+        model: Option<String>,
+        reply: oneshot::Sender<Result<Lease, Refusal>>,
+    },
+}
+
+/// A model as callers see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    pub id: String,
+    /// When it was added, in seconds since 1970.
+    pub created: i64,
+}
+
+/// The runtime, lent to one request. Dropping it gives it back, which the app learns from
+/// the [`Released`] made with it.
+#[derive(Debug)]
+pub struct Lease {
+    port: u16,
+    bearer: String,
+    model: String,
+    _held: oneshot::Sender<()>,
+}
+
+/// Resolves when its [`Lease`] is dropped.
+pub type Released = oneshot::Receiver<()>;
+
+impl Lease {
+    /// A lease on the runtime at `port` with key `bearer`, running the model callers know as
+    /// `model`.
+    pub fn new(port: u16, bearer: String, model: String) -> (Self, Released) {
+        let (held, released) = oneshot::channel();
+        let lease = Self {
+            port,
+            bearer,
+            model,
+            _held: held,
+        };
+        (lease, released)
+    }
+}
+
+/// Why the app would not lend the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("there is no model named `{0}`; GET /v1/models lists them")]
+    UnknownModel(String),
+    #[error("{running} is writing a reply; try again when it is done")]
+    Busy { running: String },
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("port {port} cannot be used: {reason}")]
+    Port { port: u16, reason: String },
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// The API as configured by the user.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub port: u16,
+    /// What callers must send as `Authorization: Bearer <key>`.
+    pub key: String,
+}
+
+/// The API while it listens. Dropping it stops the listener and every request in flight.
+#[derive(Debug)]
+pub struct Listening {
+    port: u16,
+    stop: Cancel,
+}
+
+impl Listening {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Takes the port on 127.0.0.1 and serves on the network thread. The port is bound before
+/// this returns, so a port in use is reported here.
+pub fn start(
+    net: &Net,
+    config: Config,
+    asks: mpsc::UnboundedSender<Ask>,
+) -> Result<Listening, StartError> {
+    let Config { port, key } = config;
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| StartError::Port {
+            port,
+            reason: match e.kind() {
+                std::io::ErrorKind::AddrInUse => "another program is using it".into(),
+                std::io::ErrorKind::PermissionDenied => "Windows reserves it".into(),
+                _ => e.to_string(),
+            },
+        })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| StartError::Unavailable(e.to_string()))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| StartError::Unavailable(e.to_string()))?
+        .port();
+    let stop = Cancel::new();
+    let shared = serve::Shared::new(net.clone(), port, key, asks, stop.clone());
+    net.spawn(serve::run(listener, shared))
+        .map_err(StartError::Unavailable)?;
+    Ok(Listening { port, stop })
+}
+
+/// A new key for callers: 32 random bytes as hex, with a prefix that says what it is for.
+pub fn new_key(random: [u8; 32]) -> String {
+    let mut key = String::from("lbk-");
+    for byte in random {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}

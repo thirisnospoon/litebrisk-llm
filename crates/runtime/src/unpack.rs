@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::Package;
+use crate::{Archive, Package};
 
 /// More entries than any llama.cpp release has had, by a wide margin.
 const MAX_ENTRIES: usize = 200;
@@ -23,10 +23,11 @@ pub enum UnpackError {
     Disk(io::Error),
 }
 
-/// Unpacks the package's files from `archive` into `runtimes\<dir>`, through a temporary
-/// folder renamed when everything is in place, so a crash never leaves half a runtime.
+/// Unpacks the package's files from its archives, at `archives` in the package's order, into
+/// `runtimes\<dir>`, through a temporary folder renamed when everything is in place, so a
+/// crash never leaves half a runtime.
 pub(crate) fn unpack(
-    archive: &Path,
+    archives: &[PathBuf],
     package: &Package,
     runtimes: &Path,
 ) -> Result<PathBuf, UnpackError> {
@@ -35,7 +36,7 @@ pub(crate) fn unpack(
     let temp = runtimes.join(format!(".{name}.{}.tmp", std::process::id()));
     remove_leftovers(runtimes, &name);
 
-    let result = unpack_into(archive, package, &temp).and_then(|()| {
+    let result = unpack_all(archives, package, &temp).and_then(|()| {
         match fs::rename(&temp, &target) {
             Ok(()) => Ok(()),
             // Installed meanwhile by another attempt: keep that one.
@@ -47,23 +48,38 @@ pub(crate) fn unpack(
     result.map(|()| target)
 }
 
-fn unpack_into(archive: &Path, package: &Package, dir: &Path) -> Result<(), UnpackError> {
-    let file = fs::File::open(archive).map_err(UnpackError::Disk)?;
+fn unpack_all(paths: &[PathBuf], package: &Package, dir: &Path) -> Result<(), UnpackError> {
+    if paths.len() != package.archives.len() {
+        return Err(UnpackError::Unexpected("an archive is missing"));
+    }
+    fs::create_dir_all(dir).map_err(UnpackError::Disk)?;
+    let mut total = 0u64;
+    for (path, archive) in paths.iter().zip(package.archives) {
+        unpack_into(path, archive, dir, &mut total)?;
+    }
+    Ok(())
+}
+
+fn unpack_into(
+    path: &Path,
+    archive: &Archive,
+    dir: &Path,
+    total: &mut u64,
+) -> Result<(), UnpackError> {
+    let file = fs::File::open(path).map_err(UnpackError::Disk)?;
     let mut zip = zip::ZipArchive::new(io::BufReader::new(file))
         .map_err(|e| UnpackError::Unreadable(e.to_string()))?;
     if zip.len() > MAX_ENTRIES {
         return Err(UnpackError::Unexpected("it has too many entries"));
     }
-    fs::create_dir_all(dir).map_err(UnpackError::Disk)?;
-    let mut found = vec![false; package.files.len()];
-    let mut total = 0u64;
+    let mut found = vec![false; archive.files.len()];
     for index in 0..zip.len() {
         let mut entry = zip
             .by_index(index)
             .map_err(|e| UnpackError::Unreadable(e.to_string()))?;
         // Only exact, flat names from the package's list are taken, so no entry name can
         // reach outside `dir`.
-        let Some(slot) = package
+        let Some(slot) = archive
             .files
             .iter()
             .position(|f| f.as_bytes() == entry.name_raw())
@@ -77,12 +93,13 @@ fn unpack_into(archive: &Path, package: &Package, dir: &Path) -> Result<(), Unpa
             return Err(UnpackError::Unexpected("a listed file is not a plain file"));
         }
         let declared = entry.size();
-        total = total
+        *total = total
             .checked_add(declared)
             .filter(|t| *t <= MAX_UNPACKED)
             .ok_or(UnpackError::Unexpected("it unpacks to more than 1 GB"))?;
+        // A name another archive of the package already wrote is refused by `create_new`.
         let mut out =
-            fs::File::create_new(dir.join(package.files[slot])).map_err(UnpackError::Disk)?;
+            fs::File::create_new(dir.join(archive.files[slot])).map_err(UnpackError::Disk)?;
         // Reading to the end makes the zip reader check the entry's CRC.
         let copied = io::copy(&mut (&mut entry).take(declared + 1), &mut out).map_err(|e| {
             if e.kind() == io::ErrorKind::InvalidData {
@@ -100,7 +117,7 @@ fn unpack_into(archive: &Path, package: &Package, dir: &Path) -> Result<(), Unpa
         found[slot] = true;
     }
     if let Some(missing) = found.iter().position(|f| !f) {
-        return Err(UnpackError::Missing(package.files[missing]));
+        return Err(UnpackError::Missing(archive.files[missing]));
     }
     Ok(())
 }

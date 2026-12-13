@@ -127,6 +127,17 @@ writes new ones; `seq` continues from the last kept message.
   each time and the runtime can reuse its work. Deleting messages from that point or
   before it, to regenerate or edit, sets it back to NULL in the same transaction.
 
+### Schema 6
+
+`crates/store/src/schema/6.sql` adds what a model runs with when it should differ from
+Settings > Models: `models.context_tokens` (0 for Automatic) and `models.run_on` (`auto` or
+`processor`). NULL follows the app's settings. A `run_on` value a later version writes and
+this one does not know also follows them.
+
+A move of the data folder (ADR 0005) copies the database with `VACUUM INTO`, on the writer
+thread, so the copy is consistent; the models inside the old folder are then listed at
+their place in the new one, in one transaction on the copy.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

@@ -305,6 +305,10 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn update_downloading(&self) -> bool {
+        matches!(self.updates.state, UpdateState::Downloading { .. })
+    }
+
     fn cancel_update(&mut self) {
         if let UpdateState::Downloading { cancel, .. } = &self.updates.state {
             cancel.cancel();

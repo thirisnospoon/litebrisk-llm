@@ -57,6 +57,11 @@ the longest context that fits the limit, up to 32K tokens and never past what th
 was trained for. More than 32K costs memory up front, since the KV cache is allocated when
 the model loads, and few chats need it; a fixed choice reaches further.
 
+A model can set its own context and where it runs, from its row in My models; the rest of
+the settings, and every model that sets nothing, follow Settings > Models. Its verdict and
+memory bar are planned with what it sets. A model that ran out of memory while loading
+offers a 4K context for itself in one click.
+
 The planner's numbers grow linearly with the context: for Qwen3 0.6B the KV cache is
 exactly 112 MiB per 1,024 tokens, and the compute buffers grow by under 1 MiB per 1,024.
 So the app runs the planner at 4,096 and 8,192 tokens, takes the line through the two
@@ -107,7 +112,8 @@ in gigabytes is something a person can reason about; per-device offload counts a
 - A Vulkan driver that lists a device and then fails to allocate: the server exits while
   loading, and the fallback runs it on the processor.
 - Memory taken by other programs after the estimate: the server fails to load, and the
-  error says which limit to lower or which programs to close. The verdict already warns
+  error, read from llama.cpp's log, says so and offers a shorter context for the model or
+  to close other programs. The verdict already warns
   when free memory is below what the model needs.
 - A future runtime changes its log: devices are no longer described, every Vulkan card
   counts as shared and the limit covers all of a model's memory. Discrete cards then get

@@ -18,7 +18,8 @@ use gpui::{
 };
 use net::{Cancel, LocalError, Progress};
 use runtime::{
-    ChatError, Delta, Exited, Gpu, Launch, Sampling, Server, Stage, StartError, Target, ThinkingArg,
+    ChatError, Delta, Diagnosis, Exited, Gpu, Launch, Sampling, Server, Stage, StartError, Target,
+    ThinkingArg,
 };
 use store::{Chat, Effort, Message, MessageUpdate, Model, Role, Status, Style, Thinking};
 
@@ -38,6 +39,8 @@ use crate::widgets::{
 /// The runtime holds the model in memory; after this long without a message it stops and
 /// gives the memory back.
 const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+/// The context offered when a model ran out of memory with a longer one.
+const SHORT_CONTEXT: u32 = 4096;
 /// While a reply streams, it is saved this often, so a crash loses at most this much.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 const CHAT_ROW: f32 = 30.;
@@ -251,7 +254,19 @@ enum ServerState {
         exited: Exited,
         /// It stopped before the model finished loading.
         loading: bool,
+        /// The model it ran or was loading, and the context it was given.
+        model_id: i64,
+        context: u32,
     },
+}
+
+/// What the crash banner offers to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fix {
+    ShorterContext,
+    OpenModels,
+    TurnCudaOff,
+    ReinstallRuntime,
 }
 
 impl Chats {
@@ -575,7 +590,7 @@ impl Shell {
     }
 
     /// The model the shown chat runs on, if it is still listed and its file is there.
-    fn chat_model(&self) -> Option<&Model> {
+    pub(crate) fn chat_model(&self) -> Option<&Model> {
         let id = match self.chats.current {
             Some(current) => self.chats.list.iter().find(|c| c.id == current)?.model_id?,
             None => match self.chats.model_for_new {
@@ -662,7 +677,12 @@ impl Shell {
         }
     }
 
-    fn stop_server(&mut self, cx: &mut Context<Self>) {
+    /// Whether a reply is being written, in a chat or for the local API.
+    pub(crate) fn replying(&self) -> bool {
+        self.chats.reply.is_some() || self.api.leases > 0
+    }
+
+    pub(crate) fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.chats.server_generation += 1;
         match std::mem::replace(&mut self.chats.server, ServerState::Stopped) {
             ServerState::Ready { server, .. } => server.stop(),
@@ -718,6 +738,8 @@ impl Shell {
             }
             ServerState::Starting { model_id, .. } if *model_id == model.id => return,
             ServerState::Crashed { .. } => return,
+            // The local API is using another model; sending will say so.
+            ServerState::Ready { .. } if self.api.leases > 0 => return,
             _ => {}
         }
         if let Some(launch) = self.launch_for(&model) {
@@ -727,7 +749,7 @@ impl Shell {
     }
 
     /// What starting `model` takes, or `None` without a runtime.
-    fn launch_for(&self, model: &Model) -> Option<(Launch, Option<Target>)> {
+    pub(crate) fn launch_for(&self, model: &Model) -> Option<(Launch, Option<Target>)> {
         let RuntimeState::Installed(runtime_dir) = &self.runtime else {
             return None;
         };
@@ -735,14 +757,14 @@ impl Shell {
         // My models has not planned this model yet: plan it before it loads.
         let target = match planned {
             Some(_) => None,
-            None => self.model_memory().map(|m| self.plan_target(model, m)),
+            None => self.plan_target(model),
         };
         let launch = Launch {
             runtime: runtime_dir.clone(),
             model: PathBuf::from(&model.new.path),
             model_size: model.new.size_bytes,
             context: planned.unwrap_or(FALLBACK_CONTEXT),
-            cpu_only: self.cpu_only(),
+            cpu_only: self.cpu_only_for(model),
             key_dir: self.folder_root().to_path_buf(),
         };
         Some((launch, target))
@@ -915,7 +937,10 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |this, cx| {
-                if this.chats.idle_generation == generation && this.chats.reply.is_none() {
+                if this.chats.idle_generation == generation
+                    && this.chats.reply.is_none()
+                    && this.api.leases == 0
+                {
                     this.stop_server(cx);
                 }
             });
@@ -1550,21 +1575,14 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        if let ServerState::Crashed { exited, loading } = &self.chats.server {
-            let code = exited
-                .code
-                .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-            let message = if *loading {
-                format!(
-                    "The model could not be loaded (exit code {code}). The file may be damaged, \
-                     or the model may need more memory than is free."
-                )
-            } else {
-                format!(
-                    "The runtime stopped unexpectedly (exit code {code}). Your next message \
-                     starts it again."
-                )
-            };
+        if let ServerState::Crashed {
+            exited,
+            loading,
+            model_id,
+            context,
+        } = &self.chats.server
+        {
+            let (message, fix) = self.crash_message(exited, *loading, *model_id, *context);
             let details = self.chats.show_log.then(|| {
                 div()
                     .pl(px(24.))
@@ -1583,20 +1601,43 @@ impl Shell {
                     .flex_col()
                     .gap(px(6.))
                     .child(
-                        banner(&t, t.error, t.error_bg, message.into()).child(text_button(
-                            "crash-details",
-                            Some(if self.chats.show_log {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            }),
-                            "Details",
-                            &t,
-                            cx.listener(|this, _, _, cx| {
-                                this.chats.show_log = !this.chats.show_log;
-                                cx.notify();
-                            }),
-                        )),
+                        banner(&t, t.error, t.error_bg, message.into())
+                            .when_some(fix, |b, (label, fix)| {
+                                b.child(button(
+                                    "crash-fix",
+                                    label,
+                                    ButtonKind::Secondary,
+                                    &t,
+                                    cx.listener(move |this, _, _, cx| this.apply_fix(fix, cx)),
+                                ))
+                            })
+                            .child(text_button(
+                                "crash-details",
+                                Some(if self.chats.show_log {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                }),
+                                "Details",
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.chats.show_log = !this.chats.show_log;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(text_button(
+                                "crash-report",
+                                None,
+                                "Report",
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_report(
+                                        domain::report::Kind::ModelDoesNotRun,
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            )),
                     )
                     .children(details)
                     .into_any_element(),
@@ -2211,7 +2252,7 @@ impl Shell {
                     None => format!(
                         "Chats need llama.cpp, the program that runs models: {} from GitHub, \
                          downloaded once.",
-                        format::bytes(package.size)
+                        format::bytes(package.size())
                     ),
                 };
                 let label = if *downloaded > 0 {
@@ -2242,15 +2283,257 @@ impl Shell {
         if self.chats.server_generation != generation {
             return;
         }
+        let (model_id, context) = match &self.chats.server {
+            ServerState::Ready {
+                model_id, context, ..
+            } => (*model_id, *context),
+            _ => return,
+        };
         self.chats.server = ServerState::Crashed {
             exited,
             loading: false,
+            model_id,
+            context,
         };
         self.chats.show_log = false;
         cx.notify();
     }
 
     /// What the runtime is doing, for the status bar; `None` while it is not running.
+    /// What llama.cpp allocated for `model_id`, if it is the loaded model.
+    pub(crate) fn measured_for(&self, model_id: i64) -> Vec<DeviceUsage> {
+        match &self.chats.server {
+            ServerState::Ready {
+                model_id: running,
+                server,
+                ..
+            } if *running == model_id => server.measured(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the banner says about a stopped runtime, and the fix it offers.
+    fn crash_message(
+        &self,
+        exited: &Exited,
+        loading: bool,
+        model_id: i64,
+        context: u32,
+    ) -> (String, Option<(&'static str, Fix)>) {
+        let name = self
+            .listed_model(model_id)
+            .map_or_else(|| "The model".to_owned(), |m| m.display_name().to_owned());
+        let cuda = self.runtime_package().backend == runtime::Backend::Cuda;
+        match runtime::diagnose(exited) {
+            Diagnosis::OutOfMemory if context > SHORT_CONTEXT => (
+                format!(
+                    "{name} ran out of memory with a {} context. A shorter context needs less; \
+                     closing other programs frees more.",
+                    format::tokens(context)
+                ),
+                Some(("Use a 4K context", Fix::ShorterContext)),
+            ),
+            Diagnosis::OutOfMemory => (
+                format!(
+                    "{name} does not fit in the memory that is free now. Close other programs, \
+                     or pick a smaller file of this model in Discover."
+                ),
+                None,
+            ),
+            Diagnosis::DamagedFile => (
+                format!(
+                    "{name}'s file is damaged or incomplete, so llama.cpp cannot read it. \
+                     Delete it and download it again, or import a whole copy."
+                ),
+                Some(("Open My models", Fix::OpenModels)),
+            ),
+            Diagnosis::UnknownArchitecture(arch) => (
+                format!(
+                    "This version of llama.cpp cannot run {} models yet. A later version of \
+                     Litebrisk LLM may.",
+                    arch.as_deref().unwrap_or("this kind of")
+                ),
+                None,
+            ),
+            Diagnosis::MissingLibrary if cuda => (
+                format!(
+                    "CUDA could not start. It needs NVIDIA driver {} or newer and a GeForce 16, \
+                     RTX 20 or newer card. Update the driver from nvidia.com, or turn CUDA off.",
+                    runtime::CUDA_MIN_DRIVER
+                ),
+                Some(("Turn CUDA off", Fix::TurnCudaOff)),
+            ),
+            Diagnosis::MissingLibrary => (
+                "A file llama.cpp needs could not be loaded. Installing llama.cpp again usually \
+                 fixes this."
+                    .to_owned(),
+                Some(("Install llama.cpp again", Fix::ReinstallRuntime)),
+            ),
+            Diagnosis::PortTaken => (
+                "Another program took the port llama.cpp was given. Send your message again."
+                    .to_owned(),
+                None,
+            ),
+            Diagnosis::Unknown => {
+                let code = exited
+                    .code
+                    .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                let text = if loading {
+                    format!(
+                        "{name} could not be loaded (exit code {code}). The file may be damaged, \
+                         or the model may need more memory than is free."
+                    )
+                } else {
+                    format!(
+                        "The runtime stopped unexpectedly (exit code {code}). Your next message \
+                         starts it again."
+                    )
+                };
+                (text, None)
+            }
+        }
+    }
+
+    fn apply_fix(&mut self, fix: Fix, cx: &mut Context<Self>) {
+        let ServerState::Crashed { model_id, .. } = &self.chats.server else {
+            return;
+        };
+        let model_id = *model_id;
+        self.chats.server = ServerState::Stopped;
+        match fix {
+            Fix::ShorterContext => {
+                let mut own = self
+                    .listed_model(model_id)
+                    .map(|m| m.overrides)
+                    .unwrap_or_default();
+                own.context_tokens = Some(Some(SHORT_CONTEXT));
+                self.set_model_overrides(model_id, own, cx);
+            }
+            Fix::OpenModels => self.show_models(cx),
+            Fix::TurnCudaOff => self.set_cuda(false, cx),
+            Fix::ReinstallRuntime => self.reinstall_runtime(cx),
+        }
+        cx.notify();
+    }
+
+    /// The runtime's exit, and its last log lines, if it stopped on its own.
+    pub(crate) fn crash(&self) -> Option<&Exited> {
+        match &self.chats.server {
+            ServerState::Crashed { exited, .. } => Some(exited),
+            _ => None,
+        }
+    }
+
+    /// The model the runtime runs or is loading.
+    pub(crate) fn loaded_model_id(&self) -> Option<i64> {
+        match &self.chats.server {
+            ServerState::Starting { model_id, .. } | ServerState::Ready { model_id, .. } => {
+                Some(*model_id)
+            }
+            ServerState::Stopped | ServerState::Crashed { .. } => None,
+        }
+    }
+
+    /// Lends the runtime to a local API request (ADR 0012), loading `model` first if it is
+    /// not loaded. A reply being written on another model is never cut off for it.
+    pub(crate) fn lend_runtime(
+        &mut self,
+        model: &Model,
+        api_id: String,
+        reply: oneshot::Sender<Result<api::Lease, api::Refusal>>,
+        cx: &mut Context<Self>,
+    ) {
+        let busy = self.chats.reply.is_some() || self.api.leases > 0;
+        let (running, ready) = match &self.chats.server {
+            ServerState::Ready {
+                model_id, server, ..
+            } if *model_id == model.id => (None, Some((server.port(), server.key().to_owned()))),
+            ServerState::Ready { model_id, .. } | ServerState::Starting { model_id, .. } => {
+                (Some(*model_id), None)
+            }
+            ServerState::Stopped | ServerState::Crashed { .. } => (None, None),
+        };
+        if let Some((port, key)) = ready {
+            let lease = self.grant(port, key, api_id, cx);
+            let _ = reply.send(Ok(lease));
+            return;
+        }
+        if let Some(running) = running.filter(|r| busy && *r != model.id) {
+            let name = self.usable_models().find(|m| m.id == running).map_or_else(
+                || "Another model".to_owned(),
+                |m| m.display_name().to_owned(),
+            );
+            let _ = reply.send(Err(api::Refusal::Busy { running: name }));
+            return;
+        }
+        let Some(launch) = self.launch_for(model) else {
+            let _ = reply.send(Err(api::Refusal::Unavailable(
+                "the runtime is not installed yet; open My models in the app to install it".into(),
+            )));
+            return;
+        };
+        let model_id = model.id;
+        cx.spawn(async move |this, cx| {
+            // A caller that hangs up during the load does not stop it: the model is then
+            // loaded for whoever asks next, and unloads when idle.
+            let loaded = ensure_server(&this, cx, model_id, launch, &Cancel::new()).await;
+            let _ = this.update(cx, |this, cx| {
+                let answer = match loaded {
+                    Ok(()) => match &this.chats.server {
+                        ServerState::Ready {
+                            model_id: running,
+                            server,
+                            ..
+                        } if *running == model_id => {
+                            let (port, key) = (server.port(), server.key().to_owned());
+                            Ok(this.grant(port, key, api_id, cx))
+                        }
+                        _ => Err(api::Refusal::Failed(
+                            "the model was unloaded before it could answer".into(),
+                        )),
+                    },
+                    Err(Outcome::Failed(Some(reason))) => {
+                        Err(api::Refusal::Failed(reason.to_string()))
+                    }
+                    Err(Outcome::Failed(None)) => Err(api::Refusal::Failed(
+                        "the runtime stopped while loading the model; the app shows its last \
+                         log lines in a chat"
+                            .into(),
+                    )),
+                    Err(Outcome::Cancelled | Outcome::Done(_)) => Err(api::Refusal::Failed(
+                        "loading the model was cancelled".into(),
+                    )),
+                };
+                // If the caller is gone, the lease comes straight back.
+                let _ = reply.send(answer);
+            });
+        })
+        .detach();
+    }
+
+    /// A lease on the running runtime; the model counts as in use until it comes back.
+    fn grant(
+        &mut self,
+        port: u16,
+        key: String,
+        api_id: String,
+        cx: &mut Context<Self>,
+    ) -> api::Lease {
+        let (lease, released) = api::Lease::new(port, key, api_id);
+        self.api.leases += 1;
+        cx.spawn(async move |this, cx| {
+            let _ = released.await;
+            let _ = this.update(cx, |this, cx| {
+                this.api.leases = this.api.leases.saturating_sub(1);
+                this.stop_when_idle(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        lease
+    }
+
     pub(crate) fn runtime_status(&self) -> Option<SharedString> {
         let name = |id: i64| {
             self.usable_models()
@@ -2279,7 +2562,9 @@ impl Shell {
                 if *fell_back {
                     line.push_str(". Runs on the processor: the graphics card could not load it");
                 }
-                if self.chats.reply.is_none() {
+                if self.api.leases > 0 {
+                    line.push_str(". Answering the local API");
+                } else if self.chats.reply.is_none() {
                     line.push_str(". Unloads after 30 min without a message");
                 }
                 Some(line.into())
@@ -2722,16 +3007,32 @@ async fn ensure_server(
         .update(cx, |this, cx| match &this.chats.server {
             ServerState::Ready {
                 model_id: running, ..
-            } if *running == model_id => None,
+            } if *running == model_id => Ok(None),
             ServerState::Starting {
                 model_id: loading,
                 done,
                 ..
-            } if *loading == model_id => Some(done.clone()),
+            } if *loading == model_id => Ok(Some(done.clone())),
+            // A reply to the local API runs on another model; it is not cut off (ADR 0012).
+            ServerState::Ready {
+                model_id: running, ..
+            } if this.api.leases > 0 => {
+                let name = this.usable_models().find(|m| m.id == *running).map_or_else(
+                    || "another model".to_owned(),
+                    |m| m.display_name().to_owned(),
+                );
+                Err(Outcome::Failed(Some(
+                    format!(
+                        "The local API is answering with {name}. Send again when it is done, \
+                         or switch this chat to {name}."
+                    )
+                    .into(),
+                )))
+            }
             // Another model, a crashed runtime or none: start afresh.
-            _ => Some(this.start_server(model_id, launch, cx)),
+            _ => Ok(Some(this.start_server(model_id, launch, cx))),
         })
-        .map_err(|_| Outcome::Cancelled)?;
+        .map_err(|_| Outcome::Cancelled)??;
     let Some(done) = done else {
         return Ok(());
     };
@@ -2811,6 +3112,8 @@ async fn load(
                     this.chats.server = ServerState::Crashed {
                         exited,
                         loading: true,
+                        model_id,
+                        context,
                     };
                 }
                 // The banner for the stopped runtime says what happened.

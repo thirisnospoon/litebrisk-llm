@@ -82,14 +82,16 @@ pub fn default_dir(product: &Product) -> Option<PathBuf> {
 /// The install registered for this user, when its executable is still there.
 pub fn installed(product: &Product) -> Option<Installed> {
     let key = uninstall_key(product);
-    let dir = PathBuf::from(get_string(&key, "InstallLocation")?);
+    let dir = PathBuf::from(get_string(HKEY_CURRENT_USER, &key, "InstallLocation")?);
     if !dir.join(product.exe).is_file() {
         return None;
     }
-    let flag = |name: &str, default: bool| get_dword(&key, name).map_or(default, |v| v != 0);
+    let flag = |name: &str, default: bool| {
+        get_dword(HKEY_CURRENT_USER, &key, name).map_or(default, |v| v != 0)
+    };
     let defaults = Options::default();
     Some(Installed {
-        version: get_string(&key, "DisplayVersion").unwrap_or_default(),
+        version: get_string(HKEY_CURRENT_USER, &key, "DisplayVersion").unwrap_or_default(),
         options: Options {
             start_menu: flag("StartMenuShortcut", defaults.start_menu),
             desktop: flag("DesktopShortcut", defaults.desktop),
@@ -397,7 +399,7 @@ impl Drop for Key {
     }
 }
 
-fn get_string(sub: &str, name: &str) -> Option<String> {
+pub(crate) fn get_string(root: HKEY, sub: &str, name: &str) -> Option<String> {
     let (sub, name) = (wide(sub), wide(name));
     let mut buf = vec![0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;
@@ -405,7 +407,7 @@ fn get_string(sub: &str, name: &str) -> Option<String> {
     // call updates to what it wrote.
     check(unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             PCWSTR(sub.as_ptr()),
             PCWSTR(name.as_ptr()),
             RRF_RT_REG_SZ,
@@ -421,14 +423,14 @@ fn get_string(sub: &str, name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(text))
 }
 
-fn get_dword(sub: &str, name: &str) -> Option<u32> {
+pub(crate) fn get_dword(root: HKEY, sub: &str, name: &str) -> Option<u32> {
     let (sub, name) = (wide(sub), wide(name));
     let mut value = 0u32;
     let mut bytes = 4u32;
     // SAFETY: the strings are NUL-terminated; `value` is writable for four bytes.
     check(unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             PCWSTR(sub.as_ptr()),
             PCWSTR(name.as_ptr()),
             RRF_RT_REG_DWORD,

@@ -101,7 +101,8 @@ works on AMD Radeon, Intel Arc and NVIDIA GeForce cards and on integrated graphi
 the Radeon 680M. On a Radeon 680M that reads long messages about 7 times and writes
 replies about 1.7 times as fast as the processor alone. If a model does not fit the card,
 the app runs it on the processor and says so. Computers without a suitable graphics card
-get a processor-only build. CUDA is planned as an experimental option.
+get a processor-only build. On NVIDIA cards, CUDA can be turned on in Settings > Models; it
+is experimental, since it has not been tested on NVIDIA hardware by the maintainers.
 
 ## Private and offline
 
@@ -128,11 +129,11 @@ you download.
 | Source | MIT or Apache-2.0 | Closed | MIT | Apache-2.0 | MIT |
 | Engine | llama.cpp | llama.cpp, MLX | Own engine and llama.cpp | llama.cpp | llama.cpp |
 | Platforms | Windows | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux |
-| Local API for other programs | Planned | Yes | Yes | Yes | Yes |
+| Local API for other programs | OpenAI-compatible, off by default | Yes | Yes | Yes | Yes |
 
-If you need an API server, other platforms or a large model library today, use one of the
-others. Litebrisk LLM is for people who want a quiet, light app that tells them plainly
-what will run.
+If you need other platforms or a large model library today, use one of the others.
+Litebrisk LLM is for people who want a quiet, light app that tells them plainly what will
+run.
 
 ## Performance
 
@@ -226,6 +227,11 @@ model, Q4_K_M where there is one, and the verdict tells you whether it fits.
 **Does it send my chats anywhere?**
 No. Chats are stored in the data folder on your computer and are not sent anywhere.
 
+**Can other programs use my models?**
+Yes. Turn on Settings > Local API: it serves an OpenAI-compatible API on `127.0.0.1` with
+a key, so tools that speak to OpenAI can use a model on this computer instead. Their
+requests are not saved in your chats.
+
 **Is there a macOS or Linux version?**
 Not now. The app is built for Windows first.
 
@@ -239,7 +245,8 @@ The UI is one GPUI crate; everything else is a plain Rust library tested without
 | `runtime` | Runtime packages, starting and stopping llama-server, the fit planner, chat streaming, model downloads |
 | `hub` | Hugging Face search and file lists, bounded and pinned |
 | `gguf` | Reading GGUF headers, bounded and defensive |
-| `markdown` | Parsing replies as they stream; only the unfinished tail is parsed again |
+| `markdown` | Parsing replies as they stream; only the unfinished tail is parsed again. Coloring code |
+| `api` | The local OpenAI-compatible API: checks, limits and passing requests to the runtime |
 | `net` | The one HTTP client: allowed hosts, Work offline, resumable pinned downloads |
 | `store` | The data folder, settings and the SQLite database |
 | `platform` | Every Windows API call and all `unsafe` |

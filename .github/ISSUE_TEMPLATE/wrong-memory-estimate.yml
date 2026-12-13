@@ -1,0 +1,16 @@
+name: Wrong memory estimate
+description: A verdict or memory bar does not match what the model really takes.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The verdict the app gave, and what happened when the model loaded.
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: Report a problem in the app fills this in, with the estimate and the measured memory.
+      render: text

@@ -10,15 +10,16 @@ down, and the app's memory can be measured apart from the model's.
 | Crate | Owns | Depends on |
 |---|---|---|
 | `litebrisk-llm` | The window and the UI. Thin: it wires library crates to views. | everything below, `gpui` |
-| `platform` | Windows API calls: process memory and windows, the title bar, free disk space, job objects, system memory, graphics adapters, random keys and owner-only files. All `unsafe` code. | `windows` |
+| `platform` | Windows API calls: process memory and windows, the title bar, free disk space, job objects, system memory, graphics adapters, random keys, owner-only files and Credential Manager. All `unsafe` code. | `windows` |
 | `domain` | Types and rules with no I/O: memory estimates and the verdicts drawn from them (ADR 0004). | nothing |
 | `gguf` | Reading GGUF headers with a limit on every count and length. No I/O of its own. | `thiserror` |
-| `markdown` | Replies as Markdown: parsed into blocks and styled runs for drawing, the unfinished tail of a streaming reply parsed again as it grows. Nothing in a reply acts: links are not followed, images are not fetched. | `pulldown-cmark` |
+| `markdown` | Replies as Markdown: parsed into blocks and styled runs for drawing, the unfinished tail of a streaming reply parsed again as it grows. Code blocks colored by a small lexer per language family, once per block, up to 64 KB. Nothing in a reply acts: links are not followed, images are not fetched. | `pulldown-cmark` |
 | `net` | The one HTTP client (ADR 0007): allowed hosts, Work offline, pinned downloads that resume and can be cancelled. Requests to the runtime's server on loopback. Its thread starts with the first request. | `reqwest`, `rustls` |
-| `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner and planning the longest context within the memory limit (ADR 0004, 0009). Planning a file from its header alone, and the cache of such headers (ADR 0010). Starting `llama-server`, streaming chat replies from it, fitting a conversation to its context and cancelling replies (ADR 0002). | `domain`, `net`, `platform`, `zip` |
+| `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, one or more archives each, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner and planning the longest context within the memory limit (ADR 0004, 0009). Planning a file from its header alone, and the cache of such headers (ADR 0010). Starting `llama-server`, telling from its log why it stopped, streaming chat replies from it, fitting a conversation to its context and cancelling replies (ADR 0002). | `domain`, `net`, `platform`, `zip` |
 | `hub` | Hugging Face for Discover (ADR 0010): searching for GGUF models, a repository's files at one commit, the start of a file. Every answer capped, every name checked before it reaches a URL or a path. | `gguf`, `net` |
-| `store` | The data folder (ADR 0005): where it is, the lock that keeps one copy of the app on it, `settings.json`, and `app.sqlite3` on its own thread (ADR 0006): models, chats and messages. Importing a model file in place. | `gguf`, `rusqlite` |
+| `store` | The data folder (ADR 0005): where it is, the lock that keeps one copy of the app on it, moving it, `settings.json`, and `app.sqlite3` on its own thread (ADR 0006): models with their own settings, chats and messages. Importing a model file in place. | `gguf`, `rusqlite` |
 | `update` | Installing and updating the app (ADR 0011): the signed release manifest, checking for a newer version, the setup's payload, putting a release's files in place and taking them out again. | `net`, `platform`, `ring`, `zip` |
+| `api` | The local OpenAI-compatible API (ADR 0012): the listener on 127.0.0.1, the checks every request passes, requests rebuilt for the runtime and its answers passed back. It asks the app for a lease on the runtime; it never starts one. | `net`, `hyper` |
 | `setup` | `litebrisk-llm-setup.exe`, the installer and uninstaller: a window of its own and a silent mode. | `gpui`, `platform`, `update` |
 | `xtask` | Project tasks: budget, layering, notices, the release files and the update signing key. Not shipped. | `platform`, `update`, `zip` |
 
@@ -27,7 +28,6 @@ Planned, each added with its first real use:
 | Crate | Owns |
 |---|---|
 | `domain`, later | The runtime state machine. |
-| `api` | The local OpenAI-compatible API. |
 
 `cargo xtask layers` enforces the rules:
 
@@ -52,3 +52,4 @@ The reasoning behind the design is in [adr](adr):
   longest context that fits
 - [0010](adr/0010-discover.md) Discover: finding models on Hugging Face
 - [0011](adr/0011-installer-and-updates.md) The installer and updates
+- [0012](adr/0012-local-api.md) The local API

@@ -4,18 +4,18 @@
 use domain::fit::{AUTO_CONTEXT, ContextChoice, Memory, default_limit};
 use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
 use platform::memory::SystemMemory;
-use runtime::{Gpu, Target, VULKAN};
+use runtime::{Backend, CUDA_MIN_DRIVER, Gpu, Target};
 use store::{Model, RunOn, Settings};
 
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{Shell, secondary, title};
-use crate::widgets::{ButtonKind, button, segment, segments};
+use crate::widgets::{ButtonKind, button, checkbox, segment, segments};
 
 const GIB: u64 = 1 << 30;
 /// Below this no model in the picks runs with a useful context.
 const MIN_LIMIT_GB: u32 = 2;
-const CONTEXTS: [(Option<u32>, &str); 6] = [
+pub(crate) const CONTEXTS: [(Option<u32>, &str); 6] = [
     (None, "Automatic"),
     (Some(4096), "4K"),
     (Some(8192), "8K"),
@@ -53,6 +53,22 @@ pub(crate) fn context_choice(settings: &Settings) -> ContextChoice {
         .map_or(ContextChoice::Auto, ContextChoice::Tokens)
 }
 
+/// What CUDA is and what it needs, with the driver found when it is too old.
+fn cuda_note(driver: Option<u32>) -> String {
+    let mut note = format!(
+        "CUDA is often faster than Vulkan on NVIDIA cards. It needs a GeForce 16, RTX 20 or \
+         newer card, NVIDIA driver {CUDA_MIN_DRIVER} or newer, and a 661 MB download (830 MB \
+         on disk). It has not been tested on NVIDIA hardware by the maintainers; if it fails, \
+         turn it off and report the problem from Settings > About."
+    );
+    if let Some(driver) = driver.filter(|d| *d < CUDA_MIN_DRIVER) {
+        note.push_str(&format!(
+            " This computer has driver {driver}: update it from nvidia.com first."
+        ));
+    }
+    note
+}
+
 fn whole_gb(bytes: u64) -> u32 {
     u32::try_from(bytes / GIB).unwrap_or(u32::MAX)
 }
@@ -69,14 +85,34 @@ impl Shell {
         self.settings.run_on == RunOn::Processor
     }
 
-    /// What to plan `model` for under the current settings.
-    pub(crate) fn plan_target(&self, model: &Model, memory: Memory) -> Target {
-        let model_max = model.new.context_length.and_then(|n| u32::try_from(n).ok());
-        Target {
-            wanted: context_choice(&self.settings).wanted(model_max),
-            memory,
-            cpu_only: self.cpu_only(),
+    /// The settings `model` runs with: the app's, with what the model sets for itself.
+    pub(crate) fn settings_for(&self, model: &Model) -> Settings {
+        let mut settings = self.settings.clone();
+        let own = model.overrides;
+        if let Some(context) = own.context_tokens {
+            settings.context_tokens = context;
         }
+        if let Some(run_on) = own.run_on {
+            settings.run_on = run_on;
+        }
+        settings
+    }
+
+    pub(crate) fn cpu_only_for(&self, model: &Model) -> bool {
+        model.overrides.run_on.unwrap_or(self.settings.run_on) == RunOn::Processor
+    }
+
+    /// What to plan `model` for under its settings; `None` if Windows would not say how
+    /// much memory there is.
+    pub(crate) fn plan_target(&self, model: &Model) -> Option<Target> {
+        let settings = self.settings_for(model);
+        let memory = memory_for(&settings, platform::memory::system().ok()?, &self.gpus);
+        let model_max = model.new.context_length.and_then(|n| u32::try_from(n).ok());
+        Some(Target {
+            wanted: context_choice(&settings).wanted(model_max),
+            memory,
+            cpu_only: settings.run_on == RunOn::Processor,
+        })
     }
 
     fn model_settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -133,13 +169,28 @@ impl Shell {
                 ),
             )
             .child(secondary(t, self.run_on_note()));
+        if let Some(driver) = self.nvidia {
+            let on = self.settings.cuda;
+            page = page
+                .child(div().pt(px(4.)).flex().child(checkbox(
+                    "use-cuda",
+                    "Use CUDA on the NVIDIA card (experimental)",
+                    on,
+                    t,
+                    cx.listener(move |this, _, _, cx| this.set_cuda(!on, cx)),
+                )))
+                .child(secondary(t, cuda_note(driver)));
+        }
         if self.gpu_support_missing() && !self.settings.work_offline {
+            let package = self.runtime_package();
+            let what = if package.backend == Backend::Cuda {
+                "Install CUDA support"
+            } else {
+                "Install graphics card support"
+            };
             page = page.child(div().flex().child(button(
                 "install-gpu",
-                format!(
-                    "Install graphics card support ({})",
-                    format::bytes(VULKAN.size)
-                ),
+                format!("{what} ({})", format::bytes(package.size())),
                 ButtonKind::Secondary,
                 t,
                 cx.listener(|this, _, _, cx| this.install_runtime(cx)),
@@ -242,10 +293,12 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Whether this computer has a graphics card the installed runtime cannot use.
+    /// Whether the runtime installed is not the one wanted for the graphics card: Vulkan,
+    /// or CUDA when it is turned on.
     pub(crate) fn gpu_support_missing(&self) -> bool {
-        self.has_gpu
-            && matches!(&self.runtime, RuntimeState::Installed(dir) if !dir.ends_with(VULKAN.dir_name()))
+        let wanted = self.runtime_package();
+        wanted.backend != Backend::Cpu
+            && matches!(&self.runtime, RuntimeState::Installed(dir) if !dir.ends_with(wanted.dir_name()))
     }
 
     fn run_on_note(&self) -> SharedString {

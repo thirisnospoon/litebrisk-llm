@@ -44,7 +44,10 @@ pub enum PlanError {
     Start(io::Error),
     #[error("the memory planner took longer than {} seconds", TIMEOUT.as_secs())]
     TimedOut,
-    #[error("this file is not a model llama.cpp can read")]
+    #[error(
+        "llama.cpp cannot read this file: it is damaged or incomplete, or a kind of model \
+         this version does not run"
+    )]
     Unreadable,
     #[error("the memory planner's answer could not be read")]
     Unexpected,

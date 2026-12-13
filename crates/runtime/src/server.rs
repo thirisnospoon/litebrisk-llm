@@ -94,7 +94,9 @@ impl Server {
         self.buffers.lock().map(|b| b.usage()).unwrap_or_default()
     }
 
-    pub(crate) fn key(&self) -> &str {
+    /// The key requests to it need. Besides the chat, only the app's local API gets it, to
+    /// pass a caller's request on (ADR 0012).
+    pub fn key(&self) -> &str {
         &self.key
     }
 

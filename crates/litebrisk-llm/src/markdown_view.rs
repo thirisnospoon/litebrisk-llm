@@ -114,13 +114,21 @@ fn block(id: u64, ix: usize, b: &Block, t: &Theme, depth: usize) -> AnyElement {
                     .map(|(i, b)| block(id, ix * 1000 + i, b, t, depth + 1)),
             )
             .into_any_element(),
-        BlockKind::Code { lang, text } => code_block(id, ix, depth, lang, text, t),
+        BlockKind::Code { lang, text, tokens } => code_block(id, ix, depth, lang, text, tokens, t),
         BlockKind::Table { aligns, head, rows } => table(aligns, head, rows, t),
         BlockKind::Rule => div().my(px(4.)).h(px(1.)).bg(t.divider).into_any_element(),
     }
 }
 
-fn code_block(id: u64, ix: usize, depth: usize, lang: &str, text: &str, t: &Theme) -> AnyElement {
+fn code_block(
+    id: u64,
+    ix: usize,
+    depth: usize,
+    lang: &str,
+    text: &str,
+    tokens: &[markdown::Token],
+    t: &Theme,
+) -> AnyElement {
     let copied = text.to_owned();
     let label: SharedString = if lang.is_empty() {
         "Code".into()
@@ -163,7 +171,33 @@ fn code_block(id: u64, ix: usize, depth: usize, lang: &str, text: &str, t: &Them
                 .font_family(MONO_FONT)
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .child(SharedString::from(text.to_owned())),
+                .child(
+                    StyledText::new(SharedString::from(text.to_owned())).with_highlights(
+                        tokens.iter().filter_map(|token| {
+                            let (color, italic) = match token.kind {
+                                markdown::TokenKind::Keyword => (t.code_keyword, false),
+                                markdown::TokenKind::String => (t.code_string, false),
+                                markdown::TokenKind::Comment => (t.code_comment, true),
+                                markdown::TokenKind::Number => (t.code_number, false),
+                            };
+                            // The lexer keeps to character boundaries; checked so a slip cannot
+                            // take the drawing down.
+                            (token.range.end <= text.len()
+                                && text.is_char_boundary(token.range.start)
+                                && text.is_char_boundary(token.range.end))
+                            .then(|| {
+                                (
+                                    token.range.clone(),
+                                    HighlightStyle {
+                                        color: Some(color),
+                                        font_style: italic.then_some(FontStyle::Italic),
+                                        ..HighlightStyle::default()
+                                    },
+                                )
+                            })
+                        }),
+                    ),
+                ),
         )
         .into_any_element()
 }

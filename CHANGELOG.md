@@ -5,6 +5,41 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+### Added
+
+- Settings > Local API serves your models to other programs on this computer through an
+  OpenAI-compatible API: `GET /v1/models` and `POST /v1/chat/completions`, streamed or not.
+  It is off until you turn it on, listens on `127.0.0.1` only (port 12345 by default), and
+  needs the key shown there, which is kept in Windows Credential Manager. Requests from
+  web pages are refused. A request for another model loads it, unless a reply is being
+  written; the chat likewise does not switch models while the API is answering. API
+  requests are not saved in your chats.
+- Report a problem, in Settings > About and on the banner when a model fails, opens a
+  GitHub issue with this computer's Windows version, processor, graphics card and driver,
+  memory, llama.cpp build and the model's details filled in. You see all of it before
+  anything is sent; paths and your user name are removed, and chats are never included.
+- CUDA for NVIDIA cards, experimental. Settings > Models offers it when Windows lists an
+  NVIDIA card; it downloads llama.cpp's CUDA 13 build and NVIDIA's CUDA libraries (661 MB)
+  and needs driver 580 or newer and a GeForce 16, RTX 20 or newer card. It has not been
+  tested on NVIDIA hardware by the maintainers. Turning it off goes back to Vulkan.
+- Each model can set its own context length and run on the processor only, from the
+  settings button on its row in My models. The row shows what it sets, and its verdict and
+  memory bar follow it.
+- Settings > Storage moves the data folder to another folder or drive. It copies
+  everything, checks the copy byte for byte, starts again from the new folder and then
+  deletes the old one. Cancelling, or a crash before the switch, leaves the old folder in
+  use.
+- Code in replies is colored: keywords, strings, comments and numbers, for Rust, Python,
+  JavaScript and TypeScript, C and C++, C#, Java, Kotlin, Go, Swift, PHP, Ruby, shell,
+  PowerShell, SQL, JSON, YAML, TOML, CSS and HTML.
+
+### Changed
+
+- When a model fails to load, the chat says why, from llama.cpp's log: not enough memory
+  (with a button to use a 4K context for that model), a damaged or incomplete file, a kind
+  of model this llama.cpp does not run, or a missing library (with a button to install
+  llama.cpp again, or to turn CUDA off).
+
 ## 0.1.0 - 2026-12-13
 
 The first release.

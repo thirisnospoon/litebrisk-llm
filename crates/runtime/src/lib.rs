@@ -6,6 +6,7 @@
 mod buffers;
 mod chat;
 mod context;
+mod diagnose;
 mod models;
 mod package;
 mod planner;
@@ -21,8 +22,9 @@ use net::{Cancel, Download, DownloadError, Net, Progress};
 
 pub use chat::{ChatError, Delta, Finished, Message, Role, Sampling, ThinkingArg, reply};
 pub use context::{Turn, count_tokens, repeating, reply_room, trim_point};
+pub use diagnose::{Diagnosis, diagnose};
 pub use models::{ModelDownloadError, PICKS, Pick, Source, download_model};
-pub use package::{Backend, CPU, Package, VULKAN, for_machine};
+pub use package::{Archive, Backend, CPU, CUDA, CUDA_MIN_DRIVER, Package, VULKAN, for_machine};
 pub use planner::{Gpu, Plan, PlanError, Target, estimate, plan};
 pub use remote::{HeaderCache, plan_header};
 pub use server::{Exited, Launch, Server, StartError, start};
@@ -64,20 +66,22 @@ impl Layout {
     pub fn installed(&self, package: &Package) -> Option<PathBuf> {
         let dir = self.runtimes.join(package.dir_name());
         package
-            .files
-            .iter()
+            .files()
             .all(|f| dir.join(f).is_file())
             .then_some(dir)
     }
 
-    /// Bytes an earlier, unfinished download left, which the next attempt resumes from.
+    /// Bytes earlier, unfinished downloads left, which the next attempt resumes from.
     pub fn downloaded(&self, package: &Package) -> u64 {
-        std::fs::metadata(self.part_file(package)).map_or(0, |m| m.len().min(package.size))
+        package
+            .archives
+            .iter()
+            .map(|a| std::fs::metadata(self.part_file(a)).map_or(0, |m| m.len().min(a.size)))
+            .sum()
     }
 
-    fn part_file(&self, package: &Package) -> PathBuf {
-        self.downloads
-            .join(format!("{}.part", package.archive_name()))
+    fn part_file(&self, archive: &Archive) -> PathBuf {
+        self.downloads.join(format!("{}.part", archive.name()))
     }
 }
 
@@ -103,44 +107,59 @@ where
         for dir in [&layout.runtimes, &layout.downloads] {
             std::fs::create_dir_all(dir).map_err(InstallError::Disk)?;
         }
-        let part = layout.part_file(package);
         check_space(&layout, package)?;
 
-        let report = progress.clone();
-        net.download(
-            Download {
-                url: package.url.to_owned(),
-                size: package.size,
-                sha256: package.sha256,
-                part: part.clone(),
-            },
-            move |p| report(Stage::Downloading(p)),
-            &cancel,
-        )
-        .await?;
+        // One archive after another; progress counts them as one download.
+        let total = package.size();
+        let mut before = 0;
+        let mut parts = Vec::with_capacity(package.archives.len());
+        for archive in package.archives {
+            let part = layout.part_file(archive);
+            let report = progress.clone();
+            net.download(
+                Download {
+                    url: archive.url.to_owned(),
+                    size: archive.size,
+                    sha256: archive.sha256,
+                    part: part.clone(),
+                },
+                move |p| {
+                    report(Stage::Downloading(Progress {
+                        done: before + p.done,
+                        total,
+                    }));
+                },
+                &cancel,
+            )
+            .await?;
+            before += archive.size;
+            parts.push(part);
+        }
 
         progress(Stage::Unpacking);
         let (reply, answer) = futures_channel::oneshot::channel();
         let runtimes = layout.runtimes.clone();
-        let archive = part.clone();
+        let archives = parts.clone();
         std::thread::Builder::new()
             .name("unpack".into())
             .spawn(move || {
-                let _ = reply.send(unpack::unpack(&archive, package, &runtimes));
+                let _ = reply.send(unpack::unpack(&archives, package, &runtimes));
             })
             .map_err(InstallError::Disk)?;
         let dir = answer
             .await
             .map_err(|_| InstallError::Disk(io::Error::other("the unpack thread stopped")))??;
-        // The archive is only needed to unpack; a leftover costs space and nothing else.
-        let _ = std::fs::remove_file(&part);
+        // The archives are only needed to unpack; a leftover costs space and nothing else.
+        for part in &parts {
+            let _ = std::fs::remove_file(part);
+        }
         Ok(dir)
     }
 }
 
 fn check_space(layout: &Layout, package: &Package) -> Result<(), InstallError> {
     let have = layout.downloaded(package);
-    let needed = package.size - have + package.unpacked;
+    let needed = package.size() - have + package.unpacked;
     let free = platform::disk::free_space(&layout.downloads).map_err(InstallError::Disk)?;
     if free < needed {
         return Err(InstallError::NoSpace { needed, free });
@@ -157,7 +176,7 @@ pub(crate) mod tests {
     use sha2::Digest;
 
     use super::*;
-    use crate::unpack::tests::{Dir, TEST, zip_bytes};
+    use crate::unpack::tests::{Dir, TEST, TEST_ARCHIVE, zip_bytes};
 
     /// Serves `bytes` to every request on the loopback address.
     pub(crate) fn serve(bytes: Vec<u8>) -> String {
@@ -205,12 +224,13 @@ pub(crate) mod tests {
     fn installs_a_package_end_to_end() {
         let dir = Dir::new("install");
         let zip = zip_bytes(&[("llama-server.exe", b"s"), ("ggml.dll", b"g")], true);
-        let package: &'static Package = Box::leak(Box::new(Package {
+        let archives: &'static [Archive] = Box::leak(Box::new([Archive {
             url: Box::leak(serve(zip.clone()).into_boxed_str()),
             size: zip.len() as u64,
             sha256: sha2::Sha256::digest(&zip).into(),
-            ..TEST
-        }));
+            ..TEST_ARCHIVE
+        }]));
+        let package: &'static Package = Box::leak(Box::new(Package { archives, ..TEST }));
         let layout = Layout {
             runtimes: dir.0.join("runtimes"),
             downloads: dir.0.join("downloads"),

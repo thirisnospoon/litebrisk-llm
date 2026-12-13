@@ -30,6 +30,23 @@ pub enum RunOn {
     Processor,
 }
 
+impl RunOn {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RunOn::Auto => "auto",
+            RunOn::Processor => "processor",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(RunOn::Auto),
+            "processor" => Some(RunOn::Processor),
+            _ => None,
+        }
+    }
+}
+
 /// How much a model that can think is asked to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +104,12 @@ pub struct Settings {
     pub updates_checked_at: Option<u64>,
     /// A version the user chose to skip: a check at start does not offer it again.
     pub skipped_version: Option<String>,
+    /// Run models through CUDA on an NVIDIA card instead of Vulkan; experimental (ADR 0003).
+    pub cuda: bool,
+    /// Serve the local API (ADR 0012). Off until the user turns it on.
+    pub api_enabled: bool,
+    /// The local API's port; `None` for the default.
+    pub api_port: Option<u16>,
     /// Keys this version does not know, kept so that saving does not drop what a newer
     /// version wrote.
     #[serde(flatten)]

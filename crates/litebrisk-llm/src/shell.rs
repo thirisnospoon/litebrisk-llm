@@ -16,8 +16,10 @@ use store::{
 use crate::chat_page::Chats;
 use crate::discover::Discover;
 use crate::icons::icon;
+use crate::local_api::LocalApi;
 use crate::models_page::ModelList;
 use crate::picks::Fetch;
+use crate::report_page::Report;
 use crate::runtime_page::RuntimeState;
 use crate::theme::{Theme, UI_FONT};
 use crate::updates::Updates;
@@ -37,8 +39,10 @@ pub(crate) enum SettingsSection {
     Appearance,
     Models,
     Network,
+    LocalApi,
     Updates,
     Storage,
+    About,
 }
 
 /// What the app found and opened before its window.
@@ -57,10 +61,10 @@ pub(crate) struct Shell {
     /// Incremented on every settings change, so that saves land in order.
     generation: u64,
     writer: Arc<SettingsWriter>,
-    folder: DataFolder,
+    pub(crate) folder: DataFolder,
     /// Something the user should know that did not stop the app, such as settings that could
     /// not be read or saved.
-    notice: Option<SharedString>,
+    pub(crate) notice: Option<SharedString>,
     pub(crate) db: Db,
     pub(crate) models: ModelList,
     pub(crate) net: Net,
@@ -70,12 +74,17 @@ pub(crate) struct Shell {
     pub(crate) runtime_error: Option<SharedString>,
     /// Windows lists a hardware graphics adapter, so the Vulkan runtime is the one to install.
     pub(crate) has_gpu: bool,
+    /// The NVIDIA driver's version, such as 581, when Windows lists an NVIDIA card.
+    pub(crate) nvidia: Option<Option<u32>>,
     /// The graphics cards the planner last found; empty until it has run.
     pub(crate) gpus: Vec<runtime::Gpu>,
     pub(crate) chats: Chats,
     pub(crate) discover: Discover,
     pub(crate) fetch: Fetch,
     pub(crate) updates: Updates,
+    pub(crate) api: LocalApi,
+    pub(crate) report: Report,
+    pub(crate) moving: crate::folder_move::Moving,
     logo: Arc<Image>,
     focus: FocusHandle,
     _appearance: Subscription,
@@ -109,6 +118,7 @@ impl Shell {
         let theme = Theme::for_window(settings.appearance, window.appearance());
         let chats = Chats::new(theme, cx);
         let discover = Discover::new(theme, cx);
+        let api = LocalApi::new(theme, settings.api_port.unwrap_or(api::DEFAULT_PORT), cx);
         let mut shell = Self {
             theme,
             place: Place::Chats,
@@ -124,11 +134,15 @@ impl Shell {
             runtime: RuntimeState::Checking,
             runtime_error: None,
             has_gpu: false,
+            nvidia: None,
             gpus: Vec::new(),
             chats,
             discover,
             fetch: Fetch::default(),
             updates: Updates::new(),
+            api,
+            report: Report::default(),
+            moving: crate::folder_move::Moving::default(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../../../assets/litebrisk-llm-64.png").to_vec(),
@@ -144,6 +158,8 @@ impl Shell {
         shell.load_chats(cx);
         shell.check_runtime(cx);
         shell.updates_at_start(cx);
+        shell.api_at_start(cx);
+        shell.finish_move(cx);
         shell
     }
 
@@ -160,6 +176,7 @@ impl Shell {
         self.discover
             .search
             .update(cx, |area, cx| area.set_theme(theme, cx));
+        self.api.set_theme(theme, cx);
         // GPUI repaints the title bar from the system setting right after it tells us the
         // setting changed, so set it again once that message is handled.
         cx.spawn_in(window, async move |this, cx| {
@@ -412,8 +429,10 @@ impl Shell {
             SettingsSection::Appearance => self.appearance(cx),
             SettingsSection::Models => self.models_section(cx),
             SettingsSection::Network => self.network_section(cx),
+            SettingsSection::LocalApi => self.api_section(cx),
             SettingsSection::Updates => self.updates_section(cx),
-            SettingsSection::Storage => self.storage(),
+            SettingsSection::Storage => self.storage(cx),
+            SettingsSection::About => self.about_section(cx),
         };
         div()
             .size_full()
@@ -443,6 +462,7 @@ impl Shell {
                         SettingsSection::Network,
                         cx,
                     ))
+                    .child(entry("set-api", "Local API", SettingsSection::LocalApi, cx))
                     .child(entry(
                         "set-updates",
                         "Updates",
@@ -454,7 +474,8 @@ impl Shell {
                         "Storage",
                         SettingsSection::Storage,
                         cx,
-                    )),
+                    ))
+                    .child(entry("set-about", "About", SettingsSection::About, cx)),
             )
             .child(
                 div()
@@ -507,7 +528,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn storage(&self) -> AnyElement {
+    fn storage(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
         let root = self.folder.root().to_path_buf();
         let why = match self.folder.source() {
@@ -542,6 +563,7 @@ impl Shell {
                     )),
             )
             .child(secondary(t, why))
+            .child(self.move_section(cx))
             .into_any_element()
     }
 
@@ -622,7 +644,11 @@ impl Render for Shell {
                                 .bg(t.bg)
                                 .border_1()
                                 .border_color(t.divider.opacity(if t.is_dark { 0.4 } else { 1. }))
-                                .child(self.page(cx)),
+                                .child(if self.moving.running() {
+                                    self.move_screen(cx)
+                                } else {
+                                    self.page(cx)
+                                }),
                         ),
                 ),
             )

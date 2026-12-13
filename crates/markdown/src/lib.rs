@@ -4,8 +4,10 @@
 //! preview can follow the editor's scroll position, and headings get GitHub's anchors so
 //! `#section` links can find them.
 
+mod highlight;
 mod stream;
 
+pub use highlight::{MAX_HIGHLIGHT, Token, TokenKind, highlight};
 pub use stream::Stream;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -43,10 +45,12 @@ pub enum BlockKind {
         items: Vec<Item>,
     },
     Quote(Vec<Block>),
-    /// A fenced or indented code block: the fence's language (may be empty) and the code.
+    /// A fenced or indented code block: the fence's language (may be empty), the code and
+    /// its colors.
     Code {
         lang: String,
         text: String,
+        tokens: Vec<Token>,
     },
     Table {
         aligns: Vec<Align>,
@@ -381,7 +385,15 @@ impl Builder {
                         if code.ends_with('\n') {
                             code.pop();
                         }
-                        self.push(line, BlockKind::Code { lang, text: code });
+                        let tokens = highlight(&lang, &code);
+                        self.push(
+                            line,
+                            BlockKind::Code {
+                                lang,
+                                text: code,
+                                tokens,
+                            },
+                        );
                     }
                 }
                 _ => {}
@@ -926,7 +938,11 @@ mod tests {
             d.blocks[1].kind,
             BlockKind::Code {
                 lang: "python".into(),
-                text: "x = 1".into()
+                text: "x = 1".into(),
+                tokens: vec![Token {
+                    range: 4..5,
+                    kind: TokenKind::Number
+                }],
             }
         );
         assert_eq!(d.blocks[1].line, 3);

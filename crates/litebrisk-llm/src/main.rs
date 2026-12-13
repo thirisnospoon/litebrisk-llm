@@ -4,12 +4,15 @@
 
 mod chat_page;
 mod discover;
+mod folder_move;
 mod format;
 mod icons;
+mod local_api;
 mod markdown_view;
 mod model_settings;
 mod models_page;
 mod picks;
+mod report_page;
 mod runtime_page;
 mod shell;
 mod text_area;
@@ -89,12 +92,12 @@ fn acquire_lock(folder: &DataFolder) -> Result<FolderLock, LockError> {
 }
 
 fn main() {
-    // Started by an update: the copy that installed it is closing and still holds the data
-    // folder, so wait for it to end first.
+    // Started by an update or a move of the data folder: the copy that did it is closing and
+    // still holds the folder, so wait for it to end first.
     let args: Vec<String> = std::env::args().collect();
     if let Some(pid) = args
         .iter()
-        .position(|a| a == "--after-update")
+        .position(|a| a == "--after-update" || a == "--after-move")
         .and_then(|i| args.get(i + 1))
         .and_then(|p| p.parse::<u32>().ok())
     {

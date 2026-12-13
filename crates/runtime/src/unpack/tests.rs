@@ -3,13 +3,32 @@ use std::io::Write;
 use super::*;
 use crate::Backend;
 
-pub(crate) const TEST: Package = Package {
-    build: "b1",
-    backend: Backend::Cpu,
+pub(crate) const TEST_ARCHIVE: Archive = Archive {
     url: "http://127.0.0.1/test.zip",
     size: 0,
     sha256: [0; 32],
     files: &["llama-server.exe", "ggml.dll"],
+};
+
+pub(crate) const TEST: Package = Package {
+    build: "b1",
+    backend: Backend::Cpu,
+    archives: &[TEST_ARCHIVE],
+    unpacked: 0,
+};
+
+const TWO: Package = Package {
+    build: "b1",
+    backend: Backend::Cuda,
+    archives: &[
+        TEST_ARCHIVE,
+        Archive {
+            url: "http://127.0.0.1/libs.zip",
+            size: 0,
+            sha256: [0; 32],
+            files: &["cudart.dll"],
+        },
+    ],
     unpacked: 0,
 };
 
@@ -55,7 +74,43 @@ fn unpack_bytes(dir: &Dir, bytes: &[u8]) -> Result<PathBuf, UnpackError> {
     fs::write(&archive, bytes).unwrap();
     let runtimes = dir.0.join("runtimes");
     fs::create_dir_all(&runtimes).unwrap();
-    unpack(&archive, &TEST, &runtimes)
+    unpack(&[archive], &TEST, &runtimes)
+}
+
+#[test]
+fn a_package_of_two_archives_unpacks_into_one_folder() {
+    let dir = Dir::new("two");
+    let first = dir.0.join("a.zip");
+    let second = dir.0.join("b.zip");
+    fs::write(
+        &first,
+        zip_bytes(&[("llama-server.exe", b"s"), ("ggml.dll", b"g")], true),
+    )
+    .unwrap();
+    fs::write(
+        &second,
+        zip_bytes(&[("cudart.dll", b"c"), ("extra.dll", b"x")], true),
+    )
+    .unwrap();
+    let runtimes = dir.0.join("runtimes");
+    fs::create_dir_all(&runtimes).unwrap();
+    let target = unpack(&[first.clone(), second], &TWO, &runtimes).unwrap();
+    assert_eq!(fs::read(target.join("cudart.dll")).unwrap(), b"c");
+    assert_eq!(fs::read(target.join("ggml.dll")).unwrap(), b"g");
+    assert!(!target.join("extra.dll").exists());
+
+    // An archive missing, or the second one lacking its file, installs nothing.
+    let dir = Dir::new("two-broken");
+    let runtimes = dir.0.join("runtimes");
+    fs::create_dir_all(&runtimes).unwrap();
+    assert!(unpack(std::slice::from_ref(&first), &TWO, &runtimes).is_err());
+    let empty = dir.0.join("c.zip");
+    fs::write(&empty, zip_bytes(&[("other.dll", b"o")], true)).unwrap();
+    assert!(matches!(
+        unpack(&[first, empty], &TWO, &runtimes),
+        Err(UnpackError::Missing("cudart.dll"))
+    ));
+    assert_eq!(runtimes_entries(&dir), Vec::<String>::new());
 }
 
 fn runtimes_entries(dir: &Dir) -> Vec<String> {
@@ -173,13 +228,20 @@ fn leftovers_of_a_crashed_install_are_cleared() {
 fn unpacks_the_real_archives() {
     let folder =
         std::env::var_os("LITEBRISK_TEST_ARCHIVE_DIR").expect("LITEBRISK_TEST_ARCHIVE_DIR");
-    for package in [&crate::CPU, &crate::VULKAN] {
+    for package in [&crate::CPU, &crate::VULKAN, &crate::CUDA] {
         let dir = Dir::new(&format!("real-{}", package.backend));
-        let archive = Path::new(&folder).join(package.archive_name());
-        let target = unpack(&archive, package, &dir.0).unwrap();
-        let total: u64 = package
-            .files
+        let archives: Vec<PathBuf> = package
+            .archives
             .iter()
+            .map(|a| Path::new(&folder).join(a.name()))
+            .collect();
+        if archives.iter().any(|a| !a.is_file()) {
+            println!("skipping {}: archives not in the folder", package.backend);
+            continue;
+        }
+        let target = unpack(&archives, package, &dir.0).unwrap();
+        let total: u64 = package
+            .files()
             .map(|f| fs::metadata(target.join(f)).unwrap().len())
             .sum();
         assert_eq!(total, package.unpacked, "{}", package.backend);

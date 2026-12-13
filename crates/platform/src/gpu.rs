@@ -7,8 +7,9 @@ use std::io;
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
-    IDXGIFactory1,
+    IDXGIDevice, IDXGIFactory1,
 };
+use windows::core::Interface;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adapter {
@@ -22,6 +23,8 @@ pub struct Adapter {
     pub shared_memory: u64,
     /// Identifies the adapter until the next restart.
     pub luid: u64,
+    /// The driver's version, such as "31.0.24033.1003", if Windows reports it.
+    pub driver: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +63,10 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
         if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
             continue;
         }
+        // SAFETY: `adapter` is a live COM object; the GUID is a static constant.
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .ok()
+            .map(driver_version);
         found.push(Adapter {
             name: utf16_until_nul(&desc.Description),
             vendor: Vendor::from_pci_id(desc.VendorId),
@@ -68,9 +75,17 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
             shared_memory: desc.SharedSystemMemory as u64,
             luid: (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
                 | u64::from(desc.AdapterLuid.LowPart),
+            driver,
         });
     }
     Ok(found)
+}
+
+/// The four 16-bit parts of a driver's version number, most significant first.
+fn driver_version(raw: i64) -> String {
+    let raw = raw as u64;
+    let part = |shift: u32| (raw >> shift) & 0xffff;
+    format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
 }
 
 fn utf16_until_nul(text: &[u16]) -> String {
@@ -89,6 +104,12 @@ mod tests {
         for a in &adapters {
             assert!(!a.name.is_empty());
         }
+    }
+
+    #[test]
+    fn driver_versions_read_as_four_parts() {
+        let raw = (31i64 << 48) | (24033 << 16) | 1003;
+        assert_eq!(driver_version(raw), "31.0.24033.1003");
     }
 
     #[test]

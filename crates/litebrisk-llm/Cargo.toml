@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+api.workspace = true
 domain.workspace = true
 futures.workspace = true
 gguf.workspace = true

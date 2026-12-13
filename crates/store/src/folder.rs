@@ -2,10 +2,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const FOLDER_NAME: &str = "Litebrisk LLM";
+pub(crate) const FOLDER_NAME: &str = "Litebrisk LLM";
 const OVERRIDE_VAR: &str = "LITEBRISK_LLM_DATA";
 const PORTABLE_MARKER: &str = "portable";
-const POINTER_FILE: &str = "location";
+pub(crate) const POINTER_FILE: &str = "location";
 /// The pointer holds one path; anything larger is not a pointer.
 const POINTER_MAX: u64 = 32 * 1024;
 

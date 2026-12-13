@@ -144,6 +144,17 @@ impl Net {
         }
     }
 
+    /// Runs `work` on the network thread, starting the thread if needed. For the app's own
+    /// server on the loopback address (ADR 0012), which shares this runtime.
+    pub fn spawn<F>(&self, work: F) -> Result<(), String>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let started = self.started()?;
+        started.runtime.spawn(work);
+        Ok(())
+    }
+
     fn started(&self) -> Result<&Started, String> {
         self.inner
             .started

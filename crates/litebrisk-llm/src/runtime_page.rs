@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use futures::StreamExt;
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 use net::{Cancel, DownloadError, Progress};
-use runtime::{CPU, InstallError, Package, Stage, VULKAN, for_machine};
+use runtime::{CPU, CUDA, InstallError, Package, Stage, VULKAN, for_machine};
 
 use crate::format;
 use crate::shell::{Shell, secondary, title};
@@ -24,21 +24,50 @@ pub(crate) enum RuntimeState {
     Installed(PathBuf),
 }
 
+/// The NVIDIA driver release, such as 581, from the version Windows reports for it, such as
+/// "32.0.15.8129": the last digit of the third part and the fourth part spell "58129".
+pub(crate) fn nvidia_release(version: &str) -> Option<u32> {
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let [_, _, third, fourth] = parts[..] else {
+        return None;
+    };
+    (fourth < 10_000).then(|| ((third % 10) * 10_000 + fourth) / 100)
+}
+
+/// The package wanted: CUDA when it is turned on and an NVIDIA card is there, otherwise the
+/// one for this computer (ADR 0003, 0009).
+fn wanted(cuda: bool, nvidia: bool, has_gpu: bool) -> &'static Package {
+    if cuda && nvidia {
+        &CUDA
+    } else {
+        for_machine(has_gpu)
+    }
+}
+
 impl Shell {
-    /// The runtime package for this computer (ADR 0009).
+    /// The runtime package for this computer and the settings.
     pub(crate) fn runtime_package(&self) -> &'static Package {
-        for_machine(self.has_gpu)
+        wanted(self.settings.cuda, self.nvidia.is_some(), self.has_gpu)
     }
 
     /// Looks for a graphics adapter, the runtime on disk and a download to resume.
     pub(crate) fn check_runtime(&mut self, cx: &mut Context<Self>) {
         self.runtime = RuntimeState::Checking;
         let layout = self.layout.clone();
+        let cuda = self.settings.cuda;
         let check = cx.background_executor().spawn(async move {
             // Listing adapters can fail on a machine without a graphics driver; the processor
             // runtime is the answer then.
-            let has_gpu = platform::gpu::adapters().is_ok_and(|a| !a.is_empty());
-            let wanted = for_machine(has_gpu);
+            let adapters = platform::gpu::adapters().unwrap_or_default();
+            let has_gpu = !adapters.is_empty();
+            let nvidia = adapters
+                .iter()
+                .find(|a| a.vendor == platform::gpu::Vendor::Nvidia)
+                .map(|a| a.driver.as_deref().and_then(nvidia_release));
+            let wanted = wanted(cuda, nvidia.is_some(), has_gpu);
             let vulkan = layout.installed(&VULKAN);
             let cpu = layout.installed(&CPU);
             if let (Some(_), Some(old)) = (&vulkan, &cpu) {
@@ -46,13 +75,20 @@ impl Shell {
                 // from the old folder yet: this check comes before any model loads.
                 let _ = std::fs::remove_dir_all(old);
             }
-            let installed = vulkan.or(cpu);
-            (has_gpu, installed, layout.downloaded(wanted))
+            // The wanted runtime if it is there, else one that works until it is.
+            // CUDA holds the processor backends too, so it serves after CUDA is turned off.
+            let installed = layout
+                .installed(wanted)
+                .or(vulkan)
+                .or_else(|| layout.installed(&CUDA))
+                .or(cpu);
+            (has_gpu, nvidia, installed, layout.downloaded(wanted))
         });
         cx.spawn(async move |this, cx| {
-            let (has_gpu, installed, downloaded) = check.await;
+            let (has_gpu, nvidia, installed, downloaded) = check.await;
             let _ = this.update(cx, |this, cx| {
                 this.has_gpu = has_gpu;
+                this.nvidia = nvidia;
                 if matches!(this.runtime, RuntimeState::Checking) {
                     this.runtime = match installed {
                         Some(dir) => RuntimeState::Installed(dir),
@@ -91,7 +127,7 @@ impl Shell {
         self.runtime = RuntimeState::Installing {
             stage: Stage::Downloading(Progress {
                 done: downloaded,
-                total: package.size,
+                total: package.size(),
             }),
             cancel,
         };
@@ -133,6 +169,48 @@ impl Shell {
                 self.check_runtime(cx);
             }
         }
+        cx.notify();
+    }
+
+    /// Turns CUDA on or off: the runtime is looked for again, and plans are made anew for
+    /// it. A model already loaded keeps running until it unloads.
+    pub(crate) fn set_cuda(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.cuda == on {
+            return;
+        }
+        self.cancel_install();
+        self.settings.cuda = on;
+        self.save_settings(cx);
+        self.check_runtime(cx);
+        self.replan(cx);
+        cx.notify();
+    }
+
+    /// Deletes the installed runtime, which failed to load a file of its own, and offers the
+    /// download again. Only while nothing runs from it.
+    pub(crate) fn reinstall_runtime(&mut self, cx: &mut Context<Self>) {
+        let RuntimeState::Installed(dir) = &self.runtime else {
+            return;
+        };
+        if self.loaded_model_id().is_some() {
+            return;
+        }
+        let dir = dir.clone();
+        self.runtime = RuntimeState::Checking;
+        let removed = cx
+            .background_executor()
+            .spawn(async move { std::fs::remove_dir_all(&dir) });
+        cx.spawn(async move |this, cx| {
+            let removed = removed.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = removed {
+                    this.runtime_error =
+                        Some(format!("The old llama.cpp could not be deleted: {error}.").into());
+                }
+                this.check_runtime(cx);
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -180,5 +258,27 @@ impl Shell {
         }
         self.save_settings(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_driver_versions_read_as_releases() {
+        assert_eq!(nvidia_release("32.0.15.8129"), Some(581));
+        assert_eq!(nvidia_release("31.0.15.5222"), Some(552));
+        assert_eq!(nvidia_release("32.0.15.9000"), Some(590));
+        assert_eq!(nvidia_release("32.0.15"), None);
+        assert_eq!(nvidia_release("a.b.c.d"), None);
+    }
+
+    #[test]
+    fn cuda_is_wanted_only_when_on_and_there_is_an_nvidia_card() {
+        assert!(std::ptr::eq(wanted(true, true, true), &CUDA));
+        assert!(std::ptr::eq(wanted(true, false, true), &VULKAN));
+        assert!(std::ptr::eq(wanted(false, true, true), &VULKAN));
+        assert!(std::ptr::eq(wanted(false, false, false), &CPU));
     }
 }

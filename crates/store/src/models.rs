@@ -5,6 +5,8 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::settings::RunOn;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
     /// A file the user keeps elsewhere. The app never moves or deletes it.
@@ -97,6 +99,21 @@ pub struct Model {
     pub added_at: i64,
     /// A name the user gave it.
     pub label: Option<String>,
+    pub overrides: Overrides,
+}
+
+/// What a model runs with when it differs from the app's settings; `None` follows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Overrides {
+    /// The context length; `Some(None)` is Automatic, as in the settings.
+    pub context_tokens: Option<Option<u32>>,
+    pub run_on: Option<RunOn>,
+}
+
+impl Overrides {
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
 }
 
 /// The longest name the user may give a model, in characters.

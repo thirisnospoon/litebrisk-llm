@@ -1,0 +1,21 @@
+name: A model does not run
+description: The model does not load, stops, or answers with nonsense.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what the app showed.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Where the model came from, such as a Hugging Face repository and file.
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: Report a problem in the app fills this in. It holds no paths and no chat text.
+      render: text

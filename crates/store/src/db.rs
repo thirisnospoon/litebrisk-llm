@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use crate::models::{Model, NewModel, Ownership, Thinking, clean_label};
+use crate::models::{Model, NewModel, Overrides, Ownership, Thinking, clean_label};
+use crate::settings::RunOn;
 
 /// Schema versions in order; `PRAGMA user_version` counts how many have been applied.
 const MIGRATIONS: &[&str] = &[
@@ -16,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/3.sql"),
     include_str!("schema/4.sql"),
     include_str!("schema/5.sql"),
+    include_str!("schema/6.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -195,6 +197,59 @@ impl Db {
         })
     }
 
+    /// Keeps what `id` runs with apart from the app's settings.
+    pub fn set_model_overrides(
+        &self,
+        id: i64,
+        overrides: Overrides,
+    ) -> impl Future<Output = Result<(), DbError>> + use<> {
+        self.call(move |conn| {
+            let context = overrides.context_tokens.map(|c| c.unwrap_or(0));
+            conn.execute(
+                "UPDATE models SET context_tokens = ?2, run_on = ?3 WHERE id = ?1",
+                params![id, context, overrides.run_on.map(RunOn::as_str)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Writes a consistent copy of the database to `target` for a move of the data folder
+    /// from `old_root` to `new_root`, with the models that were inside the old folder listed
+    /// at their place in the new one.
+    pub fn copy_to(
+        &self,
+        target: &Path,
+        old_root: &Path,
+        new_root: &Path,
+    ) -> impl Future<Output = Result<(), DbError>> + use<> {
+        let target = target.to_path_buf();
+        let old_root = old_root.to_string_lossy().into_owned();
+        let new_root = new_root.to_string_lossy().into_owned();
+        self.call(move |conn| {
+            conn.execute("VACUUM INTO ?1", [target.to_string_lossy()])?;
+            let mut copy = Connection::open(&target)?;
+            let tx = copy.transaction()?;
+            let moved: Vec<(i64, String)> = {
+                let mut rows = tx.prepare("SELECT id, path FROM models")?;
+                rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<(i64, String)>, _>>()?
+                    .into_iter()
+                    .filter_map(|(id, path)| {
+                        moved_path(&path, &old_root, &new_root).map(|p| (id, p))
+                    })
+                    .collect()
+            };
+            for (id, path) in moved {
+                tx.execute(
+                    "UPDATE models SET path = ?2 WHERE id = ?1",
+                    params![id, path],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Removes a model from the list. The file is not touched.
     pub fn remove_model(&self, id: i64) -> impl Future<Output = Result<(), DbError>> + use<> {
         self.call(move |conn| {
@@ -204,8 +259,18 @@ impl Db {
     }
 }
 
+/// `path` at its place under `new_root`, if it is inside `old_root`.
+fn moved_path(path: &str, old_root: &str, new_root: &str) -> Option<String> {
+    let old = old_root.trim_end_matches('\\');
+    let head = path.get(..old.len())?;
+    let rest = path.get(old.len()..)?;
+    (head.eq_ignore_ascii_case(old) && rest.starts_with('\\'))
+        .then(|| format!("{}{rest}", new_root.trim_end_matches('\\')))
+}
+
 const SELECT_MODEL: &str = "SELECT id, path, ownership, size_bytes, modified_at, header_bytes, \
-     name, architecture, size_label, file_type, context_length, added_at, thinking, label FROM models";
+     name, architecture, size_label, file_type, context_length, added_at, thinking, label, \
+     context_tokens, run_on FROM models";
 
 fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
     let ownership: String = row.get(2)?;
@@ -243,6 +308,13 @@ fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
         },
         added_at: row.get(11)?,
         label: row.get(13)?,
+        overrides: Overrides {
+            context_tokens: row.get::<_, Option<u32>>(14)?.map(|n| (n > 0).then_some(n)),
+            // A value this version does not know follows the app's setting.
+            run_on: row
+                .get::<_, Option<String>>(15)?
+                .and_then(|r| RunOn::parse(&r)),
+        },
     })
 }
 
@@ -316,6 +388,65 @@ mod tests {
             file_type: Some("Q8_0".into()),
             context_length: Some(40960),
             thinking: Some(Thinking::Switch),
+        }
+    }
+
+    #[test]
+    fn paths_inside_the_old_folder_move_with_it() {
+        let moved = |p| moved_path(p, r"C:\Users\a\Litebrisk LLM", r"D:\Litebrisk LLM");
+        assert_eq!(
+            moved(r"c:\users\A\Litebrisk LLM\models\q.gguf").as_deref(),
+            Some(r"D:\Litebrisk LLM\models\q.gguf")
+        );
+        assert_eq!(moved(r"C:\Users\a\Litebrisk LLM2\q.gguf"), None);
+        assert_eq!(moved(r"E:\models\q.gguf"), None);
+        assert_eq!(moved("C:\\Users\\a\\Lite\u{e9}"), None);
+    }
+
+    #[test]
+    fn a_copy_lists_moved_models_at_their_new_place() {
+        let dir = TestDir::new();
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let db = Db::open(&old.join("app.sqlite3")).unwrap();
+        let inside = old.join("models").join("a.gguf");
+        block_on(db.add_model(new_model(inside.to_str().unwrap()))).unwrap();
+        block_on(db.add_model(new_model(r"E:\elsewhere\b.gguf"))).unwrap();
+        block_on(db.copy_to(&new.join("app.sqlite3"), &old, &new)).unwrap();
+        drop(db);
+        let copy = Db::open(&new.join("app.sqlite3")).unwrap();
+        let mut paths: Vec<String> = block_on(copy.models())
+            .unwrap()
+            .into_iter()
+            .map(|m| m.new.path)
+            .collect();
+        paths.sort();
+        let expected = new.join("models").join("a.gguf");
+        assert_eq!(paths, [expected.to_str().unwrap(), r"E:\elsewhere\b.gguf"]);
+    }
+
+    #[test]
+    fn model_overrides_are_kept_and_cleared() {
+        let dir = TestDir::new();
+        let db = Db::open(&dir.path().join("app.sqlite3")).unwrap();
+        block_on(db.add_model(new_model(r"C:\m\a.gguf"))).unwrap();
+        let m = block_on(db.models()).unwrap().remove(0);
+        assert!(m.overrides.is_empty());
+        for overrides in [
+            Overrides {
+                context_tokens: Some(Some(8192)),
+                run_on: Some(RunOn::Processor),
+            },
+            Overrides {
+                context_tokens: Some(None),
+                run_on: Some(RunOn::Auto),
+            },
+            Overrides::default(),
+        ] {
+            block_on(db.set_model_overrides(m.id, overrides)).unwrap();
+            assert_eq!(block_on(db.models()).unwrap()[0].overrides, overrides);
         }
     }
 

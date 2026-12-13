@@ -21,6 +21,7 @@ hub = { path = "crates/hub" }
 runtime = { path = "crates/runtime" }
 markdown = { path = "crates/markdown" }
 update = { path = "crates/update" }
+api = { path = "crates/api" }
 
 gpui = "=0.2.2"
 # Already in the build through gpui; the version must stay in step with it.
@@ -38,7 +39,13 @@ futures-channel = "0.3"
 # reqwest is used without its default crypto, which needs CMake and NASM to build.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "fs", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "fs", "macros", "io-util", "net"] }
+# The local API's HTTP/1.1 server (ADR 0012); all three are already in the build through
+# reqwest.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 unicode-segmentation = "1.14"
 sha2 = "0.10"
 # ed25519 signatures on release manifests (ADR 0011); already in the build through rustls.

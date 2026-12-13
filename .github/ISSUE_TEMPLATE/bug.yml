@@ -1,0 +1,16 @@
+name: Something else is wrong
+description: A bug that is not about a model running or its memory.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: Report a problem in the app fills this in. It holds no paths and no chat text.
+      render: text

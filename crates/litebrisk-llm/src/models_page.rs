@@ -1,6 +1,7 @@
 //! My models: the model files on this computer, and importing more.
 
 mod fit;
+mod tune;
 
 pub(crate) use fit::{FALLBACK_CONTEXT, fit_summary};
 
@@ -57,6 +58,8 @@ pub(crate) struct ModelList {
     messages: Vec<SharedString>,
     /// The downloaded model whose Delete was pressed once.
     confirm_delete: Option<i64>,
+    /// The model whose own settings are open.
+    tuning: Option<i64>,
 }
 
 impl Shell {
@@ -298,6 +301,24 @@ impl Shell {
     }
 
     /// Models whose file is where it was and as it was.
+    /// The memory estimate for a model, once the planner gave one.
+    pub(crate) fn estimate_for(&self, id: i64) -> Option<&domain::fit::Estimate> {
+        let row = self.models.rows.iter().find(|r| r.model.id == id)?;
+        match &row.fit {
+            Fit::Known { estimate, .. } => Some(estimate),
+            _ => None,
+        }
+    }
+
+    /// Every model listed, its file present or not.
+    pub(crate) fn listed_model(&self, id: i64) -> Option<&Model> {
+        self.models
+            .rows
+            .iter()
+            .map(|r| &r.model)
+            .find(|m| m.id == id)
+    }
+
     pub(crate) fn usable_models(&self) -> impl Iterator<Item = &Model> {
         self.models
             .rows
@@ -654,11 +675,13 @@ impl Shell {
         let m = &row.model.new;
         let id = row.model.id;
         let managed = m.ownership == Ownership::Managed;
+        let own = tune::summary(row.model.overrides);
         let details = [
             m.size_label.as_deref(),
             m.file_type.as_deref(),
             Some(&format::bytes(m.size_bytes)),
             (!managed).then_some("Imported, stays where it is"),
+            own.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -720,6 +743,13 @@ impl Shell {
                         cx.listener(move |this, _, _, cx| this.use_model_for_new_chat(id, cx)),
                     ))
                 })
+                .child(icon_button(
+                    ("tune", id as u64),
+                    "settings-2",
+                    "Settings for this model",
+                    &t,
+                    cx.listener(move |this, _, _, cx| this.toggle_tuning(id, cx)),
+                ))
                 .when(row.file != FileState::Missing, |d| {
                     d.child(icon_button(
                         ("reveal", id as u64),
@@ -797,6 +827,13 @@ impl Shell {
             )
             .when_some(self.fit_view(row), |d, fit| {
                 d.child(div().pl(px(30.)).child(fit))
+            })
+            .when(self.models.tuning == Some(id), |d| {
+                d.child(
+                    div()
+                        .pl(px(30.))
+                        .child(self.tuning_panel(id, row.model.overrides, cx)),
+                )
             })
             .into_any_element()
     }

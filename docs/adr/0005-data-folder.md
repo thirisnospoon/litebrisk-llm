@@ -35,7 +35,27 @@ next save does not destroy what the user had. Keys the app does not know are kep
 
 A Storage view shows each part with its size and what cleaning it does. Moving the folder
 to another drive copies it, checks the copy, switches the pointer and then deletes the old
-folder.
+folder:
+
+1. The user picks a folder; the data folder becomes `Litebrisk LLM` inside it, which must
+   be new or empty and outside the current one. The space it needs is checked first. A
+   download, an install, an update download or a reply in progress stops the move before
+   it starts.
+2. The model is unloaded, the local API closes, and the window shows only the move, so
+   nothing writes to the old folder meanwhile.
+3. Every file but the lock and the database is copied and then read back and compared
+   byte for byte. Links are refused, not followed: the old folder is deleted later, and a
+   link could lead out of it. The database is copied by SQLite, and `settings.json` is
+   written from memory.
+4. A note `moved-from` with the old path goes into the new folder, then the pointer is
+   written atomically (or removed, when the new folder is the default one).
+5. The app starts again from the new folder and closes. The new copy waits for the old
+   one to end, then deletes from the old folder each file that has a copy of the same
+   size, the old database and lock, and the folders left empty. Anything else stays, and
+   the app says how many files stayed and where.
+
+A move is offered only for the default folder and one moved before: a folder set by
+`LITEBRISK_LLM_DATA` or a portable copy moves with them.
 
 Models the user imports in place stay where they are. The app lists them apart and never
 deletes them.
@@ -59,8 +79,10 @@ models uploaded.
 - The folder is on a drive that is gone: the app says which path it expected and offers to
   pick another location or create a new folder. It never silently creates an empty one in
   the default place.
-- A move is interrupted: the pointer changes only after the copy is complete and checked,
-  so the old folder stays in use.
+- A move is interrupted or cancelled: the pointer changes only after the copy is complete
+  and checked, so the old folder stays in use, and the partial copy (in a folder that was
+  new or empty) is deleted. A crash after the switch leaves the note, and the next start
+  finishes the deletion.
 - Disk full during a download: the download pauses with a message; space is checked before
   it starts.
 - Two copies of the app: the second one finds the database locked and says that the app is

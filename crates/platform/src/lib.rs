@@ -17,6 +17,7 @@ compile_error!("Litebrisk LLM runs on Windows only for now; see docs/architectur
 
 mod handle;
 
+pub mod credential;
 pub mod disk;
 pub mod gpu;
 pub mod install;
@@ -24,4 +25,5 @@ pub mod job;
 pub mod memory;
 pub mod process;
 pub mod secret;
+pub mod system;
 pub mod window;
