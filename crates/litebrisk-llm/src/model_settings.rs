@@ -112,6 +112,7 @@ impl Shell {
             wanted: context_choice(&settings).wanted(model_max),
             memory,
             cpu_only: settings.run_on == RunOn::Processor,
+            projector: self.projector(model.id).map_or(0, |p| p.size),
         })
     }
 

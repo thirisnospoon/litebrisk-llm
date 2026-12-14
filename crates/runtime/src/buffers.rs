@@ -13,7 +13,11 @@ const MAX_MIB: f64 = (1u64 << 30) as f64;
 
 /// The buffers the server's log has reported so far.
 #[derive(Debug, Default, Clone, PartialEq)]
-pub(crate) struct Buffers(Vec<(String, Kind, u64)>);
+pub(crate) struct Buffers {
+    found: Vec<(String, Kind, u64)>,
+    /// The projector's weights, reported before the device they go to (ADR 0014).
+    projector: Option<u64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -26,16 +30,28 @@ impl Buffers {
     /// Takes in one line of the log, without color codes. Lines that are not a buffer
     /// report are ignored.
     pub(crate) fn read(&mut self, line: &str) {
+        // `load_hparams: model size:         98.95 MiB`, then
+        // `mtmd_backends: using Vulkan0 backend`.
+        if let Some((_, size)) = line.split_once("load_hparams: model size:") {
+            self.projector = mib(size).map(|mib| (mib * MIB) as u64);
+            return;
+        }
+        if let Some((_, rest)) = line.split_once("mtmd_backends: using ") {
+            if let (Some(bytes), Some(device)) =
+                (self.projector.take(), rest.trim().strip_suffix(" backend"))
+                && !device.is_empty()
+                && !device.contains(char::is_whitespace)
+                && self.found.len() < MAX_BUFFERS
+            {
+                self.found.push((device.to_owned(), Kind::Weights, bytes));
+            }
+            return;
+        }
         // `load_tensors:      Vulkan0 model buffer size =   604.15 MiB`
         let Some((head, size)) = line.split_once(" buffer size = ") else {
             return;
         };
-        let Some(mib) = size
-            .trim()
-            .strip_suffix("MiB")
-            .and_then(|n| n.trim().parse::<f64>().ok())
-            .filter(|n| n.is_finite() && (0.0..=MAX_MIB).contains(n))
-        else {
+        let Some(mib) = mib(size) else {
             return;
         };
         let mut words = head.split_whitespace().rev();
@@ -50,18 +66,19 @@ impl Buffers {
             _ => return,
         };
         // A line with no device before the kind starts with the function's name.
-        if device.ends_with(':') || self.0.len() == MAX_BUFFERS {
+        if device.ends_with(':') || self.found.len() == MAX_BUFFERS {
             return;
         }
         // Models with a sliding window report two KV caches on one device, so lines add up.
-        self.0.push((device.to_owned(), kind, (mib * MIB) as u64));
+        self.found
+            .push((device.to_owned(), kind, (mib * MIB) as u64));
     }
 
     /// What the model takes on each device: system memory first, then each graphics card
     /// in the order the log named it. Empty until the log reports a buffer.
     pub(crate) fn usage(&self) -> Vec<DeviceUsage> {
         let mut devices: Vec<DeviceUsage> = Vec::new();
-        for (name, kind, bytes) in &self.0 {
+        for (name, kind, bytes) in &self.found {
             let device = device(name);
             let at = match devices.iter().position(|d| d.device == device) {
                 Some(at) => at,
@@ -84,6 +101,14 @@ impl Buffers {
         devices.sort_by_key(|d| d.device != Device::Host);
         devices
     }
+}
+
+/// `  604.15 MiB` as a number of MiB, if it is one that makes sense.
+fn mib(text: &str) -> Option<f64> {
+    text.trim()
+        .strip_suffix("MiB")
+        .and_then(|n| n.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && (0.0..=MAX_MIB).contains(n))
 }
 
 /// `CPU`, `CPU_Mapped` and `CPU_REPACK` are system memory, and so are the buffers a
@@ -185,7 +210,37 @@ mod tests {
         for _ in 0..10_000 {
             buffers.read("x: CPU model buffer size = 1000000000.00 MiB");
         }
-        assert_eq!(buffers.0.len(), MAX_BUFFERS);
+        assert_eq!(buffers.found.len(), MAX_BUFFERS);
         assert!(buffers.usage()[0].usage.weights > 0);
+    }
+
+    #[test]
+    fn a_projector_counts_on_the_device_it_uses() {
+        // From llama-server b12977 with SmolVLM 256M and its projector on a Radeon 680M.
+        let usage = read(
+            "0.00.404.082 I load_tensors:      Vulkan0 model buffer size =   136.47 MiB\n\
+             0.00.537.576 I load_hparams: model size:         98.95 MiB\n\
+             0.00.537.577 I load_hparams: metadata size:      0.07 MiB\n\
+             0.00.682.077 I mtmd_backends: using Vulkan0 backend\n\
+             0.00.703.188 I mtmd_context:    Vulkan0 compute buffer size =    21.00 MiB\n\
+             0.00.703.195 I mtmd_context:        CPU compute buffer size =     3.00 MiB",
+        );
+        let gpu = &usage[1];
+        assert_eq!(gpu.device, Device::Gpu("Vulkan0".into()));
+        assert_eq!(
+            gpu.usage.weights,
+            (136.47 * MIB) as u64 + (98.95 * MIB) as u64
+        );
+        assert_eq!(gpu.usage.compute, 21 * M);
+        assert_eq!(usage[0].usage.compute, 3 * M);
+        // On the processor.
+        let usage = read(
+            "load_hparams: model size:         98.95 MiB\n\
+             mtmd_backends: using CPU backend",
+        );
+        assert_eq!(usage[0].device, Device::Host);
+        assert_eq!(usage[0].usage.weights, (98.95 * MIB) as u64);
+        // A backend line without a size before it adds nothing.
+        assert!(read("mtmd_backends: using Vulkan0 backend").is_empty());
     }
 }

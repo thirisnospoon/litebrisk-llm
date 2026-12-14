@@ -49,6 +49,19 @@ pub enum DownloadError {
     Unavailable(String),
 }
 
+impl DownloadError {
+    /// The server wants a sign-in, or refuses this one.
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            DownloadError::Http {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
+}
+
 pub(crate) async fn run(
     net: &Net,
     client: &reqwest::Client,
@@ -70,7 +83,7 @@ pub(crate) async fn run(
     report(have);
 
     if have < total {
-        let mut request = client.get(url);
+        let mut request = net.authorize(client.get(url.clone()), &url);
         if have > 0 {
             request = request.header(header::RANGE, format!("bytes={have}-"));
         }

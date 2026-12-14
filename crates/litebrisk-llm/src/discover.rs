@@ -3,6 +3,7 @@
 //! this page is open, and only for what the user asked for.
 
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::fit::{Assessment, Estimate, Memory, Verdict, assess};
 use gpui::{
@@ -10,7 +11,7 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, div,
     prelude::FluentBuilder, px,
 };
-use hub::{Hit, HubError, Kind, Query, RemoteFile, Repo, RepoId, Sort};
+use hub::{Hit, HubError, Kind, MAX_RESULTS, PAGE, Query, RemoteFile, Repo, RepoId, Sort};
 use net::{Cancel, FetchError};
 use runtime::{HeaderCache, PICKS, Source};
 
@@ -21,14 +22,18 @@ use crate::models_page::fit_summary;
 use crate::picks::Wanted;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{Shell, secondary};
-use crate::text_area::{Submitted, TextArea};
+use crate::text_area::{Edited, Submitted, TextArea};
 use crate::theme::Theme;
 use crate::widgets::{ButtonKind, button, checkbox, heading, segment, segments, text_button};
 
 /// Parameter counts at the edges of the size filter. Models are named after rounded
-/// counts: an "8B" has 8.0 to 8.3 billion, a "20B" up to 21.
+/// counts: a "4B" has up to 4.4 billion, an "8B" 8.0 to 8.3, a "20B" up to 21.
+const TINY_MAX: u64 = 4_500_000_000;
 const SMALL_MAX: u64 = 8_500_000_000;
 const MEDIUM_MAX: u64 = 21_500_000_000;
+/// A search starts this long after the last key typed, so that a word is asked for once,
+/// not once per letter.
+const TYPING_PAUSE: Duration = Duration::from_millis(450);
 /// The suggested file leaves this share of the memory for models to the context and the
 /// rest of the computer.
 const SUGGEST_SHARE_PERCENT: u64 = 60;
@@ -38,6 +43,11 @@ pub(crate) struct Discover {
     query: Query,
     size: Size,
     results: Results,
+    /// More results were asked for; the ones shown stay until they arrive.
+    loading_more: bool,
+    /// Counts edits to the search box: a pause in typing searches only if no key came
+    /// after it.
+    typed: u64,
     /// Answers to an older search or repository are dropped.
     generation: u64,
     /// Stops what the page is waiting for when it closes or asks something new.
@@ -46,6 +56,7 @@ pub(crate) struct Discover {
     /// All the picks that fit, not only the three around the recommended one.
     all_picks: bool,
     _submitted: Subscription,
+    _edited: Subscription,
 }
 
 enum Results {
@@ -56,24 +67,59 @@ enum Results {
     Failed(SharedString),
 }
 
-/// The size filter, applied to what Hugging Face sent.
+/// The size filter, applied to what Hugging Face sent: its own parameter counts are not
+/// reliable enough to filter on its side (see `hub::MIN_PARAMS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Size {
     Any,
+    Tiny,
     Small,
     Medium,
     Large,
 }
 
 impl Size {
+    const ALL: [Size; 5] = [
+        Size::Any,
+        Size::Tiny,
+        Size::Small,
+        Size::Medium,
+        Size::Large,
+    ];
+
     fn holds(self, params: Option<u64>) -> bool {
         match (self, params) {
             (Size::Any, _) => true,
             (_, None) => false,
-            (Size::Small, Some(n)) => n <= SMALL_MAX,
+            (Size::Tiny, Some(n)) => n <= TINY_MAX,
+            (Size::Small, Some(n)) => n > TINY_MAX && n <= SMALL_MAX,
             (Size::Medium, Some(n)) => n > SMALL_MAX && n <= MEDIUM_MAX,
             (Size::Large, Some(n)) => n > MEDIUM_MAX,
         }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Size::Any => "Any size",
+            Size::Tiny => "Up to 4B",
+            Size::Small => "4B to 8B",
+            Size::Medium => "9B to 20B",
+            Size::Large => "Over 20B",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Size::Any => "any",
+            Size::Tiny => "up-to-4b",
+            Size::Small => "4b-to-8b",
+            Size::Medium => "9b-to-20b",
+            Size::Large => "over-20b",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Size> {
+        Size::ALL.into_iter().find(|s| s.key() == key)
     }
 }
 
@@ -97,7 +143,7 @@ enum RemoteFit {
 }
 
 impl Discover {
-    pub(crate) fn new(theme: Theme, cx: &mut Context<Shell>) -> Self {
+    pub(crate) fn new(theme: Theme, view: &store::DiscoverView, cx: &mut Context<Shell>) -> Self {
         let search = cx.new(|cx| {
             TextArea::new(
                 "Search Hugging Face, for example qwen, llama or mistral".into(),
@@ -106,16 +152,30 @@ impl Discover {
             )
         });
         let submitted = cx.subscribe(&search, |this, _, _: &Submitted, cx| this.run_search(cx));
+        let edited = cx.subscribe(&search, |this, _, _: &Edited, cx| this.typed(cx));
+        let mut kinds: Vec<Kind> = Vec::new();
+        for kind in view.kinds.iter().filter_map(|k| Kind::from_key(k)) {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
         Self {
             search,
-            query: Query::default(),
-            size: Size::Any,
+            query: Query {
+                sort: Sort::from_key(&view.sort).unwrap_or_default(),
+                kinds,
+                ..Query::default()
+            },
+            size: Size::from_key(&view.size).unwrap_or(Size::Any),
             results: Results::Idle,
+            loading_more: false,
+            typed: 0,
             generation: 0,
             cancel: Cancel::new(),
             open: None,
             all_picks: false,
             _submitted: submitted,
+            _edited: edited,
         }
     }
 }
@@ -184,12 +244,28 @@ impl Shell {
         (self.discover.cancel.clone(), self.discover.generation)
     }
 
+    /// A new search: the first page of results for what the box and filters say.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let text = self.discover.search.read(cx).text().trim().to_owned();
         self.discover.query.text = text;
+        self.discover.query.limit = PAGE;
         self.discover.open = None;
-        let (cancel, generation) = self.restart();
         self.discover.results = Results::Loading;
+        self.fetch_results(cx);
+    }
+
+    /// The same search with another page of results; those shown stay until they come.
+    fn show_more(&mut self, cx: &mut Context<Self>) {
+        if self.discover.loading_more || self.discover.query.limit >= MAX_RESULTS {
+            return;
+        }
+        self.discover.query.limit = (self.discover.query.limit + PAGE).min(MAX_RESULTS);
+        self.discover.loading_more = true;
+        self.fetch_results(cx);
+    }
+
+    fn fetch_results(&mut self, cx: &mut Context<Self>) {
+        let (cancel, generation) = self.restart();
         let work = hub::search(&self.net, &self.discover.query, &cancel);
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -197,6 +273,7 @@ impl Shell {
                 if this.discover.generation != generation {
                     return;
                 }
+                this.discover.loading_more = false;
                 this.discover.results = match result {
                     Ok(hits) => Results::Loaded(hits),
                     Err(error) => Results::Failed(hub_problem(&error)),
@@ -208,9 +285,31 @@ impl Shell {
         cx.notify();
     }
 
+    /// A key in the search box: searches once typing pauses, if the words changed.
+    fn typed(&mut self, cx: &mut Context<Self>) {
+        self.discover.typed += 1;
+        let typed = self.discover.typed;
+        let pause = cx.background_executor().timer(TYPING_PAUSE);
+        cx.spawn(async move |this, cx| {
+            pause.await;
+            let _ = this.update(cx, |this, cx| {
+                let text = this.discover.search.read(cx).text().trim().to_owned();
+                if this.discover.typed == typed
+                    && this.showing_discover()
+                    && this.discover.open.is_none()
+                    && text != this.discover.query.text
+                {
+                    this.run_search(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
         if self.discover.query.sort != sort {
             self.discover.query.sort = sort;
+            self.remember_view(cx);
             self.run_search(cx);
         }
     }
@@ -223,12 +322,38 @@ impl Shell {
             }
             None => kinds.push(kind),
         }
+        self.remember_view(cx);
         self.run_search(cx);
     }
 
     fn set_size(&mut self, size: Size, cx: &mut Context<Self>) {
         self.discover.size = size;
+        self.remember_view(cx);
         cx.notify();
+    }
+
+    /// Back to every size and kind; the words and the order stay.
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        let had_kinds = !self.discover.query.kinds.is_empty();
+        self.discover.query.kinds.clear();
+        self.discover.size = Size::Any;
+        self.remember_view(cx);
+        if had_kinds {
+            self.run_search(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The order and filters are kept for the next start.
+    fn remember_view(&mut self, cx: &mut Context<Self>) {
+        let d = &self.discover;
+        self.settings.discover = store::DiscoverView {
+            sort: d.query.sort.key().to_owned(),
+            size: d.size.key().to_owned(),
+            kinds: d.query.kinds.iter().map(|k| k.key().to_owned()).collect(),
+        };
+        self.save_settings(cx);
     }
 
     fn open_repo(&mut self, id: &RepoId, cx: &mut Context<Self>) {
@@ -289,6 +414,7 @@ impl Shell {
         let Some(file) = repo.files.iter().find(|f| f.path == path).cloned() else {
             return;
         };
+        let projector = repo.projector_for(&file).map_or(0, |p| p.size);
         let (id, sha) = (repo.id.clone(), repo.sha.clone());
         open.fits.insert(path.clone(), RemoteFit::Checking);
         let generation = self.discover.generation;
@@ -333,6 +459,7 @@ impl Shell {
                         wanted: choice.wanted(model_max),
                         memory,
                         cpu_only,
+                        projector,
                     };
                     let size = file.size;
                     cx.background_executor()
@@ -343,6 +470,11 @@ impl Shell {
                         .map_err(|e| format!("{}.", format::sentence(&e.to_string())))
                 }
                 Err(hub::HeaderError::Hub(HubError::Fetch(FetchError::Cancelled))) => return,
+                Err(hub::HeaderError::Hub(HubError::Refused)) => Err(
+                    "Hugging Face shares this file only with an account that accepted the \
+                     model's terms, so whether it fits cannot be read yet."
+                        .to_owned(),
+                ),
                 Err(error) => Err(format!(
                     "Its start could not be read: {}.",
                     format::sentence(&error.to_string())
@@ -402,10 +534,10 @@ impl Shell {
                 cx.listener(move |this, _, _, cx| this.set_sort(value, cx)),
             )
         };
-        let size = |id: &'static str, label: &str, value: Size, cx: &mut Context<Self>| {
+        let size = |value: Size, cx: &mut Context<Self>| {
             segment(
-                id,
-                label,
+                ("size", value as u64),
+                value.label(),
                 d.size == value,
                 &t,
                 cx.listener(move |this, _, _, cx| this.set_size(value, cx)),
@@ -464,16 +596,27 @@ impl Shell {
                         cx,
                     ))
                     .child(sort("sort-trending", "Trending", Sort::Trending, cx))
-                    .child(sort("sort-likes", "Most liked", Sort::Likes, cx)),
+                    .child(sort("sort-likes", "Most liked", Sort::Likes, cx))
+                    .child(sort("sort-newest", "Newest", Sort::Newest, cx)),
             )
-            .child(
-                segments(&t)
-                    .child(size("size-any", "Any size", Size::Any, cx))
-                    .child(size("size-small", "Up to 8B", Size::Small, cx))
-                    .child(size("size-medium", "9B to 20B", Size::Medium, cx))
-                    .child(size("size-large", "Over 20B", Size::Large, cx)),
-            );
-        let plain = query.text.is_empty() && query.kinds.is_empty() && d.size == Size::Any;
+            .child(segments(&t).children(Size::ALL.map(|s| size(s, cx))));
+        let filtered = !query.kinds.is_empty() || d.size != Size::Any;
+        let kinds_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(16.))
+            .children(kinds)
+            .when(filtered, |row| {
+                row.child(text_button(
+                    "discover-clear",
+                    Some("x"),
+                    "Clear filters",
+                    &t,
+                    cx.listener(|this, _, _, cx| this.clear_filters(cx)),
+                ))
+            });
+        let plain = query.text.is_empty() && !filtered;
         let recommended = plain.then(|| self.recommended_picks(cx));
         let results = self.results_view(cx);
         div()
@@ -494,7 +637,7 @@ impl Shell {
             ))
             .child(search_box)
             .child(filters)
-            .child(div().flex().flex_wrap().gap(px(16.)).children(kinds))
+            .child(kinds_row)
             .children(recommended)
             .child(results)
             .into_any_element()
@@ -577,12 +720,50 @@ impl Shell {
                 .into_any_element(),
             Results::Loaded(hits) => {
                 let shown: Vec<&Hit> = hits.iter().filter(|h| d.size.holds(h.params)).collect();
-                if shown.is_empty() {
+                let hidden = hits.len() - shown.len();
+                // A full page suggests Hugging Face has more.
+                let more = hits.len() >= d.query.limit && d.query.limit < MAX_RESULTS;
+                let hidden_note = (hidden > 0).then(|| {
+                    let text = if shown.is_empty() {
+                        format!(
+                            "None of the first {} results is {}. Show more to look further.",
+                            hits.len(),
+                            size_phrase(d.size)
+                        )
+                    } else {
+                        format!(
+                            "{hidden} {} of another size {} hidden.",
+                            if hidden == 1 { "result" } else { "results" },
+                            if hidden == 1 { "is" } else { "are" }
+                        )
+                    };
+                    secondary(&t, text)
+                });
+                if hits.is_empty() {
                     return note(
                         "Nothing on Hugging Face matches. Try other words or fewer filters.".into(),
                     )
                     .into_any_element();
                 }
+                let more_button = more.then(|| {
+                    div().flex().pt(px(6.)).child(
+                        button(
+                            "discover-more",
+                            if d.loading_more {
+                                "Loading\u{2026}"
+                            } else {
+                                "Show more"
+                            },
+                            ButtonKind::Secondary,
+                            &t,
+                            cx.listener(|this, _, _, cx| this.show_more(cx)),
+                        )
+                        .when(d.loading_more, |b| b.opacity(0.6)),
+                    )
+                });
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
                 div()
                     .flex()
                     .flex_col()
@@ -591,14 +772,16 @@ impl Shell {
                         shown
                             .into_iter()
                             .enumerate()
-                            .map(|(ix, hit)| self.hit_row(ix, hit, cx)),
+                            .map(|(ix, hit)| self.hit_row(ix, hit, now, cx)),
                     )
+                    .children(hidden_note.map(|n| div().pt(px(8.)).child(n)))
+                    .children(more_button)
                     .into_any_element()
             }
         }
     }
 
-    fn hit_row(&self, ix: usize, hit: &Hit, cx: &mut Context<Self>) -> AnyElement {
+    fn hit_row(&self, ix: usize, hit: &Hit, now: i64, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let (hover, press) = (t.hover, t.press);
         let mut facts = Vec::new();
@@ -610,6 +793,10 @@ impl Shell {
             facts.push(format!("{} likes", count_label(hit.likes)));
         }
         facts.push(license_label(hit.license.as_deref()));
+        if let Some(updated) = hit.updated {
+            facts.push(format!("updated {}", ago(now, updated)));
+        }
+        let downloaded = self.repo_listed(hit.id.author(), hit.id.name());
         let id = hit.id.clone();
         div()
             .id(("hit", ix))
@@ -651,7 +838,11 @@ impl Shell {
                                     .text_color(t.text_muted)
                                     .child(format!("by {}", hit.id.author())),
                             )
-                            .children(hit.kinds.iter().map(|k| tag(&t, kind_label(*k)))),
+                            .children(hit.kinds.iter().map(|k| tag(&t, kind_label(*k))))
+                            .when(hit.gated, |d| d.child(tag(&t, "Needs account")))
+                            .when(downloaded, |d| {
+                                d.child(tag(&t, "Downloaded").text_color(t.ok))
+                            }),
                     )
                     .child(secondary(&t, facts.join(" \u{b7} "))),
             )
@@ -726,13 +917,46 @@ impl Shell {
         );
         let mut notes: Vec<AnyElement> = Vec::new();
         if repo.gated {
-            notes.push(
-                note_line(
-                    &t,
-                    "This model needs a Hugging Face account and its author's approval. \
-                     Litebrisk LLM does not sign in, so it cannot download it.",
+            let page = format!("https://huggingface.co/{}", repo.id);
+            let signed_in = self.net.has_token();
+            let (text, action): (&'static str, AnyElement) = if signed_in {
+                (
+                    "Its author shares it with accounts that accept their terms. Accept them \
+                     on its page on huggingface.co while signed in, then download here.",
+                    text_button(
+                        "gated-page",
+                        Some("external-link"),
+                        "Open on Hugging Face",
+                        &t,
+                        move |_, _, cx| cx.open_url(&page),
+                    )
+                    .into_any_element(),
                 )
-                .into_any_element(),
+            } else {
+                (
+                    "This model needs a Hugging Face account and its author's approval. Add a \
+                     token in Settings > Network to download it.",
+                    text_button(
+                        "gated-settings",
+                        Some("settings-2"),
+                        "Add a token",
+                        &t,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_settings(crate::shell::SettingsSection::Network, cx)
+                        }),
+                    )
+                    .into_any_element(),
+                )
+            };
+            notes.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(4.))
+                    .child(note_line(&t, text))
+                    .child(action)
+                    .into_any_element(),
             );
         }
         if repo.split > 0 {
@@ -765,7 +989,12 @@ impl Shell {
         let empty = files.is_empty().then(|| {
             secondary(
                 &t,
-                "This repository has no single-file GGUF models the app can download.",
+                if repo.hidden > 0 {
+                    "Hugging Face lists this repository's files only for an account that may \
+                     download them."
+                } else {
+                    "This repository has no single-file GGUF models the app can download."
+                },
             )
         });
         div()
@@ -791,19 +1020,29 @@ impl Shell {
     ) -> AnyElement {
         let t = self.theme;
         let name = file.name().to_owned();
-        let wanted = Wanted::File {
-            source: Box::new(Source {
-                author: repo.id.author().to_owned(),
-                repo: repo.id.name().to_owned(),
-                revision: repo.sha.clone(),
-                path: file.path.clone(),
-                size: file.size,
-                sha256: file.sha256,
-            }),
-            name: name.clone(),
+        let source = |file: &RemoteFile| Source {
+            author: repo.id.author().to_owned(),
+            repo: repo.id.name().to_owned(),
+            revision: repo.sha.clone(),
+            path: file.path.clone(),
+            size: file.size,
+            sha256: file.sha256,
         };
+        let projector = repo.projector_for(file);
+        let wanted = Wanted::File {
+            source: Box::new(source(file)),
+            name: name.clone(),
+            projector: projector.map(|p| Box::new(source(p))),
+        };
+        let images = projector.map(|p| {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(format!("Reads images, +{}", format::bytes(p.size)))
+        });
         let key = 10_000 + ix as u64;
-        let action: AnyElement = if repo.gated {
+        let action: AnyElement = if repo.gated && !self.net.has_token() {
             secondary(&t, "Needs an account").into_any_element()
         } else {
             self.download_action(&wanted, key, suggested, &t, cx)
@@ -897,6 +1136,7 @@ impl Shell {
                             .text_ellipsis()
                             .child(file.path.clone()),
                     )
+                    .children(images)
                     .when(suggested, |d| {
                         d.child(
                             div()
@@ -942,6 +1182,26 @@ fn hub_problem(error: &HubError) -> SharedString {
         }
         other => format!("{}.", format::sentence(&other.to_string())).into(),
     }
+}
+
+/// "up to 4B" and the like, inside a sentence.
+fn size_phrase(size: Size) -> String {
+    match size {
+        Size::Any => "of any size".to_owned(),
+        other => other.label().to_lowercase(),
+    }
+}
+
+/// "today", "3 days ago", "2 months ago", "1 year ago": coarse on purpose.
+fn ago(now: i64, then: i64) -> String {
+    let days = (now - then).max(0) / 86_400;
+    let (n, unit) = match days {
+        0 => return "today".to_owned(),
+        1..31 => (days, "day"),
+        31..365 => (days / 30, "month"),
+        _ => (days / 365, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn kind_label(kind: Kind) -> &'static str {
@@ -1072,9 +1332,26 @@ mod tests {
         assert_eq!(count_label(34_567), "34K");
         assert_eq!(count_label(1_234_567), "1.2M");
         assert_eq!(count_label(2_000_000), "2M");
+        assert!(Size::Tiny.holds(Some(4_022_468_096)));
         assert!(Size::Small.holds(Some(8_190_735_360)));
+        assert!(!Size::Small.holds(Some(4_022_468_096)));
         assert!(Size::Medium.holds(Some(20_914_757_184)));
         assert!(Size::Large.holds(Some(32_000_000_000)));
         assert!(!Size::Small.holds(None) && Size::Any.holds(None));
+        for size in Size::ALL {
+            assert_eq!(Size::from_key(size.key()), Some(size));
+        }
+    }
+
+    #[test]
+    fn ages_are_coarse() {
+        let day = 86_400;
+        assert_eq!(ago(10 * day, 10 * day - 5), "today");
+        assert_eq!(ago(10 * day, 9 * day), "1 day ago");
+        assert_eq!(ago(100 * day, 70 * day), "30 days ago");
+        assert_eq!(ago(100 * day, 40 * day), "2 months ago");
+        assert_eq!(ago(800 * day, 0), "2 years ago");
+        // A clock behind Hugging Face's.
+        assert_eq!(ago(0, day), "today");
     }
 }

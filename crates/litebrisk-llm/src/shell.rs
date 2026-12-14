@@ -14,7 +14,9 @@ use store::{
 };
 
 use crate::chat_page::Chats;
+use crate::chat_search::ChatSearch;
 use crate::discover::Discover;
+use crate::hf_account::HfAccount;
 use crate::icons::icon;
 use crate::local_api::LocalApi;
 use crate::models_page::ModelList;
@@ -23,8 +25,8 @@ use crate::report_page::Report;
 use crate::runtime_page::RuntimeState;
 use crate::theme::{Theme, UI_FONT};
 use crate::updates::Updates;
-use crate::widgets::{ButtonKind, button, heading, nav_item, segment};
-use crate::{Escape, FocusNext, FocusPrevious, NewChat, OpenSettings};
+use crate::widgets::{ButtonKind, button, heading, icon_button, nav_item, segment};
+use crate::{Escape, FindChats, FocusNext, FocusPrevious, NewChat, OpenSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -40,6 +42,7 @@ pub(crate) enum SettingsSection {
     Models,
     Network,
     LocalApi,
+    Remote,
     Updates,
     Storage,
     About,
@@ -79,12 +82,19 @@ pub(crate) struct Shell {
     /// The graphics cards the planner last found; empty until it has run.
     pub(crate) gpus: Vec<runtime::Gpu>,
     pub(crate) chats: Chats,
+    pub(crate) projects: crate::projects_page::Projects,
+    pub(crate) remotes: crate::remote_page::Remotes,
     pub(crate) discover: Discover,
+    pub(crate) chat_search: ChatSearch,
+    pub(crate) hf: HfAccount,
+    pub(crate) attached: crate::attachments::Attached,
     pub(crate) fetch: Fetch,
     pub(crate) updates: Updates,
     pub(crate) api: LocalApi,
     pub(crate) report: Report,
     pub(crate) moving: crate::folder_move::Moving,
+    /// The size of the saved readings, measured when Storage opens.
+    pub(crate) readings_size: Option<u64>,
     logo: Arc<Image>,
     focus: FocusHandle,
     _appearance: Subscription,
@@ -117,7 +127,11 @@ impl Shell {
         };
         let theme = Theme::for_window(settings.appearance, window.appearance());
         let chats = Chats::new(theme, cx);
-        let discover = Discover::new(theme, cx);
+        let projects = crate::projects_page::Projects::new(theme, cx);
+        let remotes = crate::remote_page::Remotes::new(theme, cx);
+        let discover = Discover::new(theme, &settings.discover, cx);
+        let chat_search = ChatSearch::new(theme, cx);
+        let hf = HfAccount::new(theme, cx);
         let api = LocalApi::new(theme, settings.api_port.unwrap_or(api::DEFAULT_PORT), cx);
         let mut shell = Self {
             theme,
@@ -137,12 +151,18 @@ impl Shell {
             nvidia: None,
             gpus: Vec::new(),
             chats,
+            projects,
+            remotes,
             discover,
+            chat_search,
+            hf,
+            attached: Default::default(),
             fetch: Fetch::default(),
             updates: Updates::new(),
             api,
             report: Report::default(),
             moving: crate::folder_move::Moving::default(),
+            readings_size: None,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../../../assets/litebrisk-llm-64.png").to_vec(),
@@ -156,9 +176,14 @@ impl Shell {
         window.focus(shell.chats.composer.read(cx).focus_handle());
         shell.load_models(cx);
         shell.load_chats(cx);
+        shell.load_projects(cx);
+        shell.load_remotes(cx);
         shell.check_runtime(cx);
         shell.updates_at_start(cx);
         shell.api_at_start(cx);
+        shell.hf_at_start(cx);
+        shell.sweep_images(true, cx);
+        shell.sweep_readings(cx);
         shell.finish_move(cx);
         shell
     }
@@ -176,7 +201,15 @@ impl Shell {
         self.discover
             .search
             .update(cx, |area, cx| area.set_theme(theme, cx));
+        self.chat_search
+            .field
+            .update(cx, |area, cx| area.set_theme(theme, cx));
+        self.hf
+            .field
+            .update(cx, |area, cx| area.set_theme(theme, cx));
         self.api.set_theme(theme, cx);
+        self.projects.set_theme(theme, cx);
+        self.remotes.set_theme(theme, cx);
         // GPUI repaints the title bar from the system setting right after it tells us the
         // setting changed, so set it again once that message is handled.
         cx.spawn_in(window, async move |this, cx| {
@@ -196,6 +229,9 @@ impl Shell {
                 self.discover_opened(cx);
             }
             cx.notify();
+        }
+        if place == Place::Settings(SettingsSection::Storage) {
+            self.measure_readings(cx);
         }
         self.estimate_next(cx);
     }
@@ -358,10 +394,33 @@ impl Shell {
                 t,
                 cx.listener(|this, _, _, cx| this.go(Place::Discover, cx)),
             ))
-            .when(!self.chats_listed().is_empty(), |d| {
-                d.child(heading(t, "Chats"))
+            .when(
+                !self.chats_listed().is_empty() || !self.projects_listed().is_empty(),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(heading(t, "Chats"))
+                            .child(div().pt(px(8.)).child(icon_button(
+                                "new-project",
+                                "folder-plus",
+                                "New project",
+                                t,
+                                cx.listener(|this, _, window, cx| this.new_project(window, cx)),
+                            ))),
+                    )
+                    .child(self.chat_search_field())
+                },
+            )
+            .map(|d| {
+                if self.chat_search.active() {
+                    d.child(self.chat_search_results(cx))
+                } else {
+                    d.child(self.chat_list(cx))
+                }
             })
-            .child(self.chat_list(cx))
             .child(nav_item(
                 "nav-settings",
                 Some("settings-2"),
@@ -430,6 +489,7 @@ impl Shell {
             SettingsSection::Models => self.models_section(cx),
             SettingsSection::Network => self.network_section(cx),
             SettingsSection::LocalApi => self.api_section(cx),
+            SettingsSection::Remote => self.remote_section(cx),
             SettingsSection::Updates => self.updates_section(cx),
             SettingsSection::Storage => self.storage(cx),
             SettingsSection::About => self.about_section(cx),
@@ -463,6 +523,12 @@ impl Shell {
                         cx,
                     ))
                     .child(entry("set-api", "Local API", SettingsSection::LocalApi, cx))
+                    .child(entry(
+                        "set-remote",
+                        "Remote servers",
+                        SettingsSection::Remote,
+                        cx,
+                    ))
                     .child(entry(
                         "set-updates",
                         "Updates",
@@ -563,6 +629,7 @@ impl Shell {
                     )),
             )
             .child(secondary(t, why))
+            .child(self.readings_section(cx))
             .child(self.move_section(cx))
             .into_any_element()
     }
@@ -609,7 +676,19 @@ impl Render for Shell {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.start_new_chat(window, cx)))
-            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+            .on_action(
+                cx.listener(|this, _: &FindChats, window, cx| this.focus_chat_search(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                let in_search = this
+                    .chat_search
+                    .field
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window);
+                if in_search && this.clear_chat_search(cx) {
+                    return;
+                }
                 if !this.cancel_rename(cx) && !this.discover_escape(cx) {
                     this.chat_escape(cx);
                 }

@@ -5,21 +5,39 @@ mod atomic;
 mod chats;
 mod db;
 mod folder;
+mod images;
 mod lock;
 mod models;
+mod projector;
+mod projects;
+mod readings;
 pub mod relocate;
+mod remotes;
 mod settings;
 
-pub use chats::{Chat, Message, MessageUpdate, Role, Status};
+pub use chats::{
+    Chat, Fork, Found, MATCH_END, MATCH_START, MAX_FOUND, Message, MessageUpdate, Role, Status,
+};
 pub use db::{Added, Db, DbError};
 pub use folder::{DataFolder, Environment, FolderError, Source};
+pub use images::{
+    ImageError, ImageFile, MAX_IMAGE_BYTES, MAX_IMAGES, image_path, prepare_image, read_image_file,
+    sweep_images, thumbnail_path,
+};
 pub use lock::{FolderLock, LockError};
 pub use models::{
     ImportError, MAX_LABEL, Model, NewModel, Overrides, Ownership, Thinking, inspect,
 };
+pub use projector::{Projector, find_projector};
+pub use projects::{MAX_PROJECT_NAME, Project};
+pub use readings::{
+    READINGS_CAP, reading_file, reading_is_current, reading_of, readings_size, remove_readings,
+    trim_readings,
+};
+pub use remotes::{MAX_SERVER_NAME, RemoteModel, RemoteServer};
 pub use settings::{
-    Appearance, Effort, Loaded, RunOn, Settings, SettingsError, SettingsProblem, SettingsWriter,
-    Style,
+    Appearance, DiscoverView, Effort, Loaded, RunOn, Settings, SettingsError, SettingsProblem,
+    SettingsWriter, Style,
 };
 
 #[cfg(test)]

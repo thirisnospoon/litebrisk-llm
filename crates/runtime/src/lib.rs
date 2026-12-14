@@ -3,6 +3,7 @@
 //! asking its planner what a model needs (ADR 0004); starting the server and streaming replies
 //! from it (ADR 0002).
 
+mod bench;
 mod buffers;
 mod chat;
 mod context;
@@ -11,7 +12,9 @@ mod models;
 mod package;
 mod planner;
 mod remote;
+mod remote_chat;
 mod server;
+mod slots;
 mod unpack;
 
 use std::future::Future;
@@ -20,6 +23,7 @@ use std::path::PathBuf;
 
 use net::{Cancel, Download, DownloadError, Net, Progress};
 
+pub use bench::{Speed, measure_speed};
 pub use chat::{ChatError, Delta, Finished, Message, Role, Sampling, ThinkingArg, reply};
 pub use context::{Turn, count_tokens, repeating, reply_room, trim_point};
 pub use diagnose::{Diagnosis, diagnose};
@@ -27,7 +31,9 @@ pub use models::{ModelDownloadError, PICKS, Pick, Source, download_model};
 pub use package::{Archive, Backend, CPU, CUDA, CUDA_MIN_DRIVER, Package, VULKAN, for_machine};
 pub use planner::{Gpu, Plan, PlanError, Target, estimate, plan};
 pub use remote::{HeaderCache, plan_header};
+pub use remote_chat::{MAX_REMOTE_MODELS, RemoteModel, remote_models, remote_reply};
 pub use server::{Exited, Launch, Server, StartError, start};
+pub use slots::{restore_reading, save_reading};
 pub use unpack::UnpackError;
 
 /// Where runtimes and their downloads live in the data folder.
@@ -289,7 +295,9 @@ pub(crate) mod tests {
             model,
             context: 4096,
             cpu_only: false,
+            projector: None,
             key_dir: dir.0.clone(),
+            readings_dir: Some(dir.0.clone()),
         };
         let started = Instant::now();
         let (server, exited) = block_on(start(&net, launch, &Cancel::new())).unwrap();
@@ -302,12 +310,11 @@ pub(crate) mod tests {
         println!("measured {measured:?}");
         assert!(measured.iter().map(|d| d.usage.weights).sum::<u64>() > 0);
 
-        let ask = |text: &str| {
-            vec![Message {
-                role: Role::User,
-                content: text.to_owned(),
-            }]
-        };
+        let speed = block_on(measure_speed(&net, &server, &Cancel::new())).unwrap();
+        println!("speed {speed:?}");
+        assert!(speed.read > 0.0 && speed.write > 0.0);
+
+        let ask = |text: &str| vec![Message::text(Role::User, text.to_owned())];
         let content = Arc::new(Mutex::new(String::new()));
         let seen = content.clone();
         let finished = block_on(reply(

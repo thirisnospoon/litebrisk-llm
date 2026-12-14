@@ -20,6 +20,9 @@ const LOWEST_PORT: u16 = 1024;
 
 pub(crate) struct LocalApi {
     listening: Option<api::Listening>,
+    /// The keyless listener on port 11434 (ADR 0017).
+    compat: Option<api::Listening>,
+    compat_problem: Option<SharedString>,
     key: Option<String>,
     key_shown: bool,
     /// Why the API is not listening although it is turned on, or why the last change failed.
@@ -44,6 +47,8 @@ impl LocalApi {
         });
         Self {
             listening: None,
+            compat: None,
+            compat_problem: None,
             key: None,
             key_shown: false,
             problem: None,
@@ -96,12 +101,70 @@ impl Shell {
     pub(crate) fn stop_api_for_move(&mut self) {
         self.api.generation += 1;
         self.api.listening = None;
+        self.api.compat = None;
     }
 
     pub(crate) fn api_at_start(&mut self, cx: &mut Context<Self>) {
         if self.settings.api_enabled {
             self.start_api(false, cx);
         }
+        if self.settings.compat_api {
+            self.listen_compat(cx);
+        }
+    }
+
+    /// Answers what a listener asks of the app, until it stops.
+    fn serve_asks(&self, mut receiver: mpsc::UnboundedReceiver<api::Ask>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(ask) = receiver.next().await {
+                if this
+                    .update(cx, |this, cx| this.answer_api(ask, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn listen_compat(&mut self, cx: &mut Context<Self>) {
+        self.api.compat = None;
+        let (asks, receiver) = mpsc::unbounded::<api::Ask>();
+        match api::start_compat(&self.net, api::COMPAT_PORT, asks) {
+            Ok(listening) => {
+                self.api.compat = Some(listening);
+                self.api.compat_problem = None;
+                self.serve_asks(receiver, cx);
+            }
+            Err(api::StartError::Port { port, reason }) => {
+                self.api.compat_problem = Some(
+                    format!(
+                        "Port {port} cannot be used: {reason}. Another local model server may \
+                         be running; stop it, then turn this on again."
+                    )
+                    .into(),
+                );
+            }
+            Err(api::StartError::Unavailable(reason)) => {
+                self.api.compat_problem =
+                    Some(format!("Port 11434 could not be opened: {reason}.").into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_compat_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.compat_api = on;
+        self.api.compat_problem = None;
+        if on {
+            self.listen_compat(cx);
+        } else {
+            // Dropping the listener ends every request in flight.
+            self.api.compat = None;
+        }
+        self.save_settings(cx);
+        cx.notify();
     }
 
     /// Reads the key (or makes a new one, if `fresh`) off the UI thread, then listens.
@@ -141,22 +204,12 @@ impl Shell {
         };
         self.api.listening = None;
         let port = self.api_port();
-        let (asks, mut receiver) = mpsc::unbounded::<api::Ask>();
+        let (asks, receiver) = mpsc::unbounded::<api::Ask>();
         match api::start(&self.net, api::Config { port, key }, asks) {
             Ok(listening) => {
                 self.api.listening = Some(listening);
                 self.api.problem = None;
-                cx.spawn(async move |this, cx| {
-                    while let Some(ask) = receiver.next().await {
-                        if this
-                            .update(cx, |this, cx| this.answer_api(ask, cx))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+                self.serve_asks(receiver, cx);
             }
             Err(api::StartError::Port { port, reason }) => {
                 self.api.problem = Some(
@@ -232,6 +285,11 @@ impl Shell {
                     .map(|(id, m)| api::ModelEntry {
                         id,
                         created: m.added_at,
+                        size_bytes: m.new.size_bytes,
+                        architecture: m.new.architecture,
+                        size_label: m.new.size_label,
+                        quantization: m.new.file_type,
+                        context_length: m.new.context_length.and_then(|n| u32::try_from(n).ok()),
                     })
                     .collect();
                 let _ = reply.send(entries);
@@ -428,6 +486,48 @@ impl Shell {
                     "A request for another model loads it, unless a reply is being written. \
                      Requests that name no model use the loaded one.",
                 ))
+            })
+            .child(self.compat_section(cx))
+            .into_any_element()
+    }
+
+    /// The keyless listener for programs that expect port 11434 (ADR 0017).
+    fn compat_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = &self.theme;
+        let on = self.settings.compat_api;
+        div()
+            .pt(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(title("Port 11434"))
+            .child(div().child(
+                "Some editor extensions and chat apps only know the /api/chat and /api/generate \
+                 style on http://127.0.0.1:11434 and send no key. The app can answer them too.",
+            ))
+            .child(div().pt(px(4.)).flex().child(checkbox(
+                "compat-enabled",
+                "Answer on port 11434, without a key",
+                on,
+                t,
+                cx.listener(move |this, _, _, cx| this.set_compat_enabled(!on, cx)),
+            )))
+            .child(secondary(
+                t,
+                "Any program on this computer can use your models through it, without asking. \
+                 Web pages cannot. It answers with the models in My models only: it cannot \
+                 download, change or delete them, and it sees no chats.",
+            ))
+            .when_some(self.api.compat_problem.clone(), |d, problem| {
+                d.child(
+                    div()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .bg(t.error_bg)
+                        .text_color(t.error)
+                        .child(problem),
+                )
             })
             .into_any_element()
     }

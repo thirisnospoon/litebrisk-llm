@@ -247,6 +247,7 @@ impl Shell {
                 "No connections at all. Models and the runtime already on this computer keep \
                  working.",
             ))
+            .child(self.hf_section(cx))
             .into_any_element()
     }
 

@@ -92,6 +92,45 @@ pub fn quant(name: &str) -> Option<&str> {
     (known && shaped).then_some(last)
 }
 
+/// The parameter count a repository's name gives, such as 27 billion for
+/// `Qwen3.8-27B-GGUF` or 360 million for `SmolLM2-360M-GGUF`: a number standing alone between
+/// separators and followed by `B` or `M`. The first one counts, so `35B-A3B` is the total,
+/// not the active share. Version numbers (`Qwen3`) and quantizations (`Q4_K_M`) are not
+/// sizes.
+pub fn params_in_name(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    let separator = |b: u8| matches!(b, b'-' | b'_' | b'.' | b' ');
+    let mut start = 0;
+    while start < bytes.len() {
+        let starts_token = start == 0 || separator(bytes[start - 1]);
+        if !starts_token || !bytes[start].is_ascii_digit() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        let unit = bytes.get(end).map(u8::to_ascii_uppercase);
+        let ends_token = bytes.get(end + 1).is_none_or(|b| separator(*b));
+        let scale = match unit {
+            Some(b'B') => 1e9,
+            Some(b'M') => 1e6,
+            _ => 0.0,
+        };
+        if scale > 0.0 && ends_token {
+            let number: f64 = name.get(start..end)?.parse().ok()?;
+            let count = number * scale;
+            // Nothing called a model is smaller than ten million or larger than ten trillion.
+            if (1e7..=1e13).contains(&count) {
+                return Some(count as u64);
+            }
+        }
+        start = end.max(start + 1);
+    }
+    None
+}
+
 /// A SHA-256 as 64 hex digits.
 pub(crate) fn sha256(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();

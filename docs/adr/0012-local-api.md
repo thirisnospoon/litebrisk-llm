@@ -14,11 +14,12 @@ API, and it lives in its own crate, `api`.
 - `POST /v1/chat/completions`: text messages, streamed (`"stream": true`) or not. Accepted
   fields: `model`, `messages`, `stream`, `stream_options.include_usage`, `temperature`,
   `top_p`, `max_tokens`, `max_completion_tokens`, `stop`, `seed`, `presence_penalty`,
-  `frequency_penalty`. Unknown fields are ignored. Tools, images and audio are refused with
-  400 and a message that says so, because a client that silently loses them gives wrong
-  answers.
+  `frequency_penalty`, and since ADR 0018 tools and `response_format`. Unknown fields are
+  ignored. Images and audio are refused with 400 and a message that says so, because a
+  client that silently loses them gives wrong answers.
 - Nothing else. Every other path is 404; there is no web page, no embeddings endpoint and
   no way to reach the runtime's own endpoints (slots, props, metrics) through it.
+- A second, keyless style on port 11434 is ADR 0017.
 
 The app builds the request it sends to `llama-server` from those fields, so a caller cannot
 pass runtime options the app did not choose. Each line of the runtime's answer is parsed,

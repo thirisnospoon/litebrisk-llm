@@ -7,6 +7,29 @@ All notable changes are listed here. The project follows
 
 ### Added
 
+- Settings > Local API can also answer on port 11434 in the `/api/chat`, `/api/generate`,
+  `/api/tags` and `/api/show` style, for editor extensions and chat apps that only know
+  that style and send no key. Off until you turn it on; any program on this computer can
+  then use your models through it, web pages cannot. Images are refused there, and it
+  cannot download or delete models.
+- Both local APIs accept tools and structured output: `tools`, `tool_choice` and
+  `response_format` (JSON or a JSON schema) on `/v1/chat/completions`, `tools` and
+  `format` on port 11434, with tool calls and tool results in the conversation. The
+  runtime constrains what the model writes to the schema, so tool arguments and
+  structured answers are valid JSON that matches it. The app passes tool calls to the
+  program that asked; it never runs tools itself.
+- Going back to a long chat no longer means waiting while the model reads the whole
+  conversation again. After a reply in a chat over 2,048 tokens the app saves what the
+  model read to the `readings` folder and loads it back before the next reply, also after
+  a restart. At most 2 GB is kept, the oldest going first; Settings > Storage shows the
+  size and clears it. Readings are deleted with their chat or model. Models that read
+  images are not saved this way.
+- Settings > Remote servers adds a server that speaks the OpenAI API, such as llama-server
+  or LM Studio on another computer, or a hosted service. Its models appear in each chat's
+  model list under the server's name and the host messages are sent to, and the model
+  button says where a chat runs. Plain http is accepted only to an IP address on your own
+  network. Keys are kept in Windows Credential Manager and sent only to their server;
+  Work offline stops remote chats too. Images are not sent to remote models.
 - Settings > Local API serves your models to other programs on this computer through an
   OpenAI-compatible API: `GET /v1/models` and `POST /v1/chat/completions`, streamed or not.
   It is off until you turn it on, listens on `127.0.0.1` only (port 12345 by default), and
@@ -29,12 +52,44 @@ All notable changes are listed here. The project follows
   everything, checks the copy byte for byte, starts again from the new folder and then
   deletes the old one. Cancelling, or a crash before the switch, leaves the old folder in
   use.
+- Gated models such as Llama and Gemma can be downloaded with a Hugging Face access token,
+  added in Settings > Network. The token is checked with Hugging Face, kept in Windows
+  Credential Manager and sent only to huggingface.co. Without one the app works as before.
+- Images in chats, for models that read them, such as Gemma 3, Qwen2.5-VL and SmolVLM.
+  Attach up to 8 images with the button in the message box, by dropping files on the chat
+  or by pasting. Discover downloads a model's image file (mmproj) with it, My models marks
+  such models Reads images, and its size counts in the memory estimate. Images are scaled
+  to 1,536 px, stored without their metadata in `images\` in the data folder, and deleted
+  with their chat.
+- Measure speed, in a model's settings in My models, loads it on the graphics card and on
+  the processor and shows how fast each reads and writes. When the other one writes
+  faster here, one click sets the model to run on it. Integrated graphics are sometimes
+  slower than the processor; this shows whether they are on this computer.
+- Projects keep chats together under a name, in the chat list. A project has
+  instructions sent before each chat's own and a model its new chats start on. A chat's
+  menu moves it into a project, a new one or out. Deleting a project keeps its chats.
+- Regenerate and Edit keep what they replace. Under a message answered again or
+  rewritten, the arrows beside "2 / 3" show the other versions, each with the
+  conversation that followed it.
+- Search chats, above the chat list (Ctrl+K), finds chats by their title or by what was
+  said in them, with the matching words shown. Opening a result scrolls to the message
+  that matched. The search runs on this computer against an index in the database.
 - Code in replies is colored: keywords, strings, comments and numbers, for Rust, Python,
   JavaScript and TypeScript, C and C++, C#, Java, Kotlin, Go, Swift, PHP, Ruby, shell,
   PowerShell, SQL, JSON, YAML, TOML, CSS and HTML.
 
 ### Changed
 
+- Discover searches as you type, once typing pauses. It can sort by newest, filters sizes
+  up to 4B and 4B to 8B separately, and remembers the order and filters. Show more loads
+  up to 200 results, and the list says how many the size filter hides. Each result shows
+  when it was last updated and whether it needs a Hugging Face account, and repositories
+  you already downloaded from are marked.
+- Model sizes in Discover come from the repository's name where it gives one. Hugging
+  Face's own count sometimes covers only the image projector, which put 27B models under
+  small ones.
+- Discover no longer offers importance matrices, embedding models or rerankers, which
+  cannot chat.
 - When a model fails to load, the chat says why, from llama.cpp's log: not enough memory
   (with a button to use a 4K context for that model), a damaged or incomplete file, a kind
   of model this llama.cpp does not run, or a missing library (with a button to install

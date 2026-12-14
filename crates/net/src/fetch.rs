@@ -40,6 +40,17 @@ impl FetchError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, FetchError::Http { status: 404, .. })
     }
+
+    /// The server wants a sign-in, or refuses this one.
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self,
+            FetchError::Http {
+                status: 401 | 403,
+                ..
+            }
+        )
+    }
 }
 
 pub(crate) async fn run(
@@ -62,7 +73,7 @@ pub(crate) async fn run(
         host: host.clone(),
         reason: network_reason(&e),
     };
-    let mut request = client.get(url);
+    let mut request = net.authorize(client.get(url.clone()), &url);
     if let Some(n) = fetch.first_bytes {
         request = request.header(header::RANGE, format!("bytes=0-{}", n.saturating_sub(1)));
     }

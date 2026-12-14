@@ -164,7 +164,7 @@ fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
 #[test]
 fn only_local_programs_with_the_key_get_in() {
     let key = b"lbk-secret";
-    let ok = |pairs: &[(&'static str, &str)]| check(&headers(pairs), 4000, key).is_none();
+    let ok = |pairs: &[(&'static str, &str)]| check(&headers(pairs), 4000, Some(key)).is_none();
     assert!(ok(&[
         ("host", "127.0.0.1:4000"),
         ("authorization", "Bearer lbk-secret")
@@ -285,6 +285,11 @@ fn broker(runtime_port: u16, leases: Arc<AtomicUsize>) -> mpsc::UnboundedSender<
                         let _ = reply.send(vec![ModelEntry {
                             id: "qwen".into(),
                             created: 1,
+                            size_bytes: 639_447_744,
+                            architecture: Some("qwen3".into()),
+                            size_label: Some("0.6B".into()),
+                            quantization: Some("Q8_0".into()),
+                            context_length: Some(40_960),
                         }]);
                     }
                     Ask::Lease { model, reply } => {
@@ -600,4 +605,410 @@ fn a_caller_hanging_up_stops_the_runtime_and_gives_the_lease_back() {
     drop(stream);
     wait_for(&leases, 0);
     wait_for(&runtime_stopped, 1);
+}
+
+mod compat {
+    use super::*;
+    use crate::compat::{Kind, Step, Translate, parse as parse_compat, rfc3339};
+
+    #[test]
+    fn a_chat_is_rebuilt_from_its_fields_and_options() {
+        let asked = parse_compat(
+            br#"{"model":"qwen:latest","messages":[{"role":"system","content":"Be brief."},
+                {"role":"user","content":"Hi"}],"think":"high","keep_alive":"5m",
+                "options":{"temperature":0.2,"top_k":40,"num_predict":-1,"num_ctx":99999,
+                "stop":["END"],"seed":3,"repeat_penalty":1.1}}"#,
+            Kind::Chat,
+        )
+        .unwrap();
+        assert_eq!(asked.model.as_deref(), Some("qwen"));
+        assert!(asked.stream, "this style streams unless told not to");
+        let expected: Value = serde_json::from_str(
+            r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}],
+                "stream":true,"temperature":0.2,"repeat_penalty":1.1,"top_k":40,"stop":["END"],
+                "seed":3,"chat_template_kwargs":{"enable_thinking":true},"cache_prompt":true}"#,
+        )
+        .unwrap();
+        assert_eq!(asked.upstream.unwrap(), expected);
+    }
+
+    #[test]
+    fn generate_is_a_chat_of_system_and_prompt_and_empty_only_loads() {
+        let asked = parse_compat(
+            br#"{"model":"qwen","prompt":"Why?","system":"Short.","stream":false,
+                "options":{"num_predict":20},"context":[1,2,3]}"#,
+            Kind::Generate,
+        )
+        .unwrap();
+        assert!(!asked.stream);
+        let upstream = asked.upstream.unwrap();
+        assert_eq!(upstream["messages"][0]["role"], "system");
+        assert_eq!(upstream["messages"][1]["content"], "Why?");
+        assert_eq!(upstream["max_tokens"], 20);
+        let load = parse_compat(br#"{"model":"qwen"}"#, Kind::Generate).unwrap();
+        assert!(load.upstream.is_none());
+        let load = parse_compat(br#"{"model":"qwen","messages":[]}"#, Kind::Chat).unwrap();
+        assert!(load.upstream.is_none());
+    }
+
+    #[test]
+    fn what_cannot_be_honoured_is_refused() {
+        for (body, kind) in [
+            (r#"{"prompt":"x","images":["aGk="]}"#, Kind::Generate),
+            (
+                r#"{"messages":[{"role":"user","content":"x","images":["aGk="]}]}"#,
+                Kind::Chat,
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function"}]}"#,
+                Kind::Chat,
+            ),
+            (r#"{"prompt":"x","raw":true}"#, Kind::Generate),
+            (r#"{"prompt":"x","suffix":"y"}"#, Kind::Generate),
+            (
+                r#"{"prompt":"x","options":{"temperature":9}}"#,
+                Kind::Generate,
+            ),
+            (
+                r#"{"prompt":"x","options":{"num_predict":0}}"#,
+                Kind::Generate,
+            ),
+            (r#"{"prompt":"x","think":5}"#, Kind::Generate),
+        ] {
+            assert!(parse_compat(body.as_bytes(), kind).is_err(), "{body}");
+        }
+        // Programs that always send these fields, empty, are not refused.
+        assert!(
+            parse_compat(
+                br#"{"prompt":"x","images":[],"format":"","tools":null}"#,
+                Kind::Generate
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_stream_becomes_lines_and_the_last_one_has_the_counts() {
+        let mut t = Translate::new(Kind::Chat, "qwen".into(), true);
+        let Step::Out(first) =
+            t.line(br#"data: {"choices":[{"delta":{"reasoning_content":"Hm"}}]}"#)
+        else {
+            panic!("a piece")
+        };
+        let first: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["message"]["thinking"], "Hm");
+        assert_eq!(first["message"]["content"], "");
+        assert_eq!(first["done"], false);
+        let Step::Out(second) = t.line(br#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#) else {
+            panic!("a piece")
+        };
+        assert!(second.ends_with('\n'));
+        assert_eq!(
+            t.line(
+                br#"data: {"choices":[{"delta":{},"finish_reason":"length"}],
+                "timings":{"prompt_n":12,"prompt_ms":30.5,"predicted_n":5,"predicted_ms":100}}"#
+            ),
+            Step::Skip
+        );
+        let Step::Done(last) = t.line(b"data: [DONE]") else {
+            panic!("the end")
+        };
+        let last: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(last["done"], true);
+        assert_eq!(last["done_reason"], "length");
+        assert_eq!(last["prompt_eval_count"], 12);
+        assert_eq!(last["prompt_eval_duration"], 30_500_000);
+        assert_eq!(last["eval_count"], 5);
+        assert_eq!(last["model"], "qwen");
+        assert_eq!(t.line(b"data: {not json"), Step::Broken);
+        assert!(matches!(
+            t.line(br#"error: {"error":{"message":"out of memory"}}"#),
+            Step::Failed(m) if m == "out of memory"
+        ));
+    }
+
+    #[test]
+    fn a_whole_answer_gathers_everything_in_one_line() {
+        let mut t = Translate::new(Kind::Generate, "qwen".into(), false);
+        assert_eq!(
+            t.line(br#"data: {"choices":[{"delta":{"content":"A"}}]}"#),
+            Step::Skip
+        );
+        assert_eq!(
+            t.line(br#"data: {"choices":[{"delta":{"content":"B"}}]}"#),
+            Step::Skip
+        );
+        let Step::Done(last) = t.line(b"data: [DONE]") else {
+            panic!("the end")
+        };
+        let last: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(last["response"], "AB");
+        assert_eq!(last["done_reason"], "stop");
+    }
+
+    #[test]
+    fn times_are_utc_with_milliseconds() {
+        let t = std::time::UNIX_EPOCH + Duration::from_millis(1_797_262_494_123);
+        assert_eq!(rfc3339(t), "2026-12-14T15:34:54.123Z");
+        assert_eq!(rfc3339(std::time::UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+    }
+
+    fn compat_api(runtime: &FakeRuntime, leases: Arc<AtomicUsize>) -> (Listening, u16) {
+        let net = Net::new("test", Hosts::APP);
+        let listening = start_compat(&net, 0, broker(runtime.port, leases)).unwrap();
+        let port = listening.port();
+        (listening, port)
+    }
+
+    fn request(port: u16, method: &str, path: &str, extra: &str, body: &str) -> String {
+        send(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Length: \
+                 {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    }
+
+    #[test]
+    fn programs_without_a_key_get_answers_and_pages_do_not() {
+        let runtime = FakeRuntime::start(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"predicted_n\":2}}\n\n\
+             data: [DONE]\n\n",
+        );
+        let leases = Arc::new(AtomicUsize::new(0));
+        let (_api, port) = compat_api(&runtime, leases.clone());
+
+        // curl -d sends a form content type; the style accepts it.
+        let answer = request(
+            port,
+            "POST",
+            "/api/chat",
+            "Content-Type: application/x-www-form-urlencoded\r\n",
+            r#"{"model":"qwen:latest","messages":[{"role":"user","content":"Hi"}]}"#,
+        );
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("application/x-ndjson"), "{answer}");
+        let a = answer.find(r#""content":"A""#).unwrap();
+        let b = answer.find(r#""content":"B""#).unwrap();
+        let done = answer.find(r#""done":true"#).unwrap();
+        assert!(a < b && b < done, "{answer}");
+        wait_for(&leases, 0);
+        {
+            let seen = runtime.seen.lock().unwrap();
+            assert!(seen[0].contains(r#""stream":true"#), "{}", seen[0]);
+            assert!(seen[0].contains("Bearer runtime-key"), "{}", seen[0]);
+        }
+
+        let whole = request(
+            port,
+            "POST",
+            "/api/generate",
+            "",
+            r#"{"model":"qwen","prompt":"Hi","stream":false}"#,
+        );
+        assert!(whole.starts_with("HTTP/1.1 200"), "{whole}");
+        let body: Value = serde_json::from_str(whole.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["response"], "AB");
+        assert_eq!(body["eval_count"], 2);
+        wait_for(&leases, 0);
+
+        let tags = request(port, "GET", "/api/tags", "", "");
+        let body: Value = serde_json::from_str(tags.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["models"][0]["name"], "qwen");
+        assert_eq!(body["models"][0]["details"]["quantization_level"], "Q8_0");
+        assert!(body["models"][0].get("digest").is_none());
+
+        let show = request(port, "POST", "/api/show", "", r#"{"name":"qwen"}"#);
+        let body: Value = serde_json::from_str(show.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model_info"]["qwen3.context_length"], 40_960);
+
+        let up = request(port, "GET", "/", "", "");
+        assert!(up.starts_with("HTTP/1.1 200"), "{up}");
+        let version = request(port, "GET", "/api/version", "", "");
+        assert!(version.contains(r#""version":"0.9.0""#), "{version}");
+
+        let page = request(
+            port,
+            "POST",
+            "/api/chat",
+            "Origin: https://example.com\r\n",
+            r#"{"messages":[{"role":"user","content":"Hi"}]}"#,
+        );
+        assert!(page.starts_with("HTTP/1.1 403"), "{page}");
+        assert!(page.contains(r#"{"error":"#), "{page}");
+        let rebound = send(
+            port,
+            "GET /api/tags HTTP/1.1\r\nHost: evil.example:11434\r\nConnection: close\r\n\r\n",
+        );
+        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
+        let pull = request(port, "POST", "/api/pull", "", r#"{"model":"x"}"#);
+        assert!(pull.starts_with("HTTP/1.1 404"), "{pull}");
+        let unknown = request(
+            port,
+            "POST",
+            "/api/chat",
+            "",
+            r#"{"model":"llama","messages":[{"role":"user","content":"x"}]}"#,
+        );
+        assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+        assert!(
+            unknown.contains(r#"{"error":"there is no model named"#),
+            "{unknown}"
+        );
+        // Requests that only load answer at once, without the runtime.
+        let before = runtime.seen.lock().unwrap().len();
+        let load = request(port, "POST", "/api/generate", "", r#"{"model":"qwen"}"#);
+        assert!(load.contains(r#""done_reason":"load""#), "{load}");
+        assert_eq!(runtime.seen.lock().unwrap().len(), before);
+        wait_for(&leases, 0);
+    }
+}
+
+mod tools {
+    use super::*;
+    use crate::compat::{Kind, Step, Translate, parse as parse_compat};
+
+    const WEATHER: &str = r#"{"type":"function","function":{"name":"get_weather",
+        "description":"Weather now","parameters":{"type":"object",
+        "properties":{"city":{"type":"string"}},"required":["city"]},"strict":true}}"#;
+
+    #[test]
+    fn tools_and_schemas_reach_the_runtime_rebuilt() {
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Weather in Kyiv?"}},
+                {{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function",
+                  "function":{{"name":"get_weather","arguments":"{{\"city\":\"Kyiv\"}}"}},"x":1}}]}},
+                {{"role":"tool","tool_call_id":"c1","content":"-3 C"}}],
+              "tools":[{WEATHER}],"tool_choice":{{"type":"function","function":{{"name":"get_weather"}}}},
+              "parallel_tool_calls":false,
+              "response_format":{{"type":"json_schema","json_schema":{{"name":"answer",
+                "schema":{{"type":"object"}},"strict":true}}}}}}"#
+        );
+        let chat = parse(body.as_bytes()).unwrap();
+        let up = &chat.upstream;
+        assert_eq!(up["tools"][0]["function"]["name"], "get_weather");
+        assert!(up["tools"][0]["function"].get("strict").is_none());
+        assert_eq!(up["tool_choice"]["function"]["name"], "get_weather");
+        assert_eq!(up["parallel_tool_calls"], false);
+        assert_eq!(up["response_format"]["json_schema"]["name"], "answer");
+        assert_eq!(up["messages"][1]["tool_calls"][0]["id"], "c1");
+        assert!(up["messages"][1]["tool_calls"][0].get("x").is_none());
+        assert_eq!(up["messages"][2]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn tools_outside_the_limits_are_refused() {
+        let named = |name: &str| {
+            format!(
+                r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"{name}"}}}}]}}"#
+            )
+        };
+        assert!(parse(named("ok_name-1").as_bytes()).is_ok());
+        for bad in ["", "has space", "dot.name", &"n".repeat(65)] {
+            assert!(parse(named(bad).as_bytes()).is_err(), "{bad}");
+        }
+        let many = format!(
+            r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{}]}}"#,
+            (0..65)
+                .map(|i| format!(r#"{{"type":"function","function":{{"name":"t{i}"}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(parse(many.as_bytes()).is_err());
+        let huge = format!(
+            r#"{{"messages":[{{"role":"user","content":"x"}}],"response_format":{{"type":"json_schema","json_schema":{{"schema":{{"description":"{}"}}}}}}}}"#,
+            "x".repeat(300 * 1024)
+        );
+        assert!(parse(huge.as_bytes()).is_err());
+        for bad in [
+            r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"xml"}}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_schema","json_schema":{"schema":"nope"}}}"#,
+            r#"{"messages":[{"role":"tool","content":"x"}]}"#,
+            r#"{"messages":[{"role":"user","content":"x","tool_calls":[{"id":"1","type":"function","function":{"name":"a","arguments":"{}"}}]}]}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"functions":[{"name":"a"}]}"#,
+            r#"{"messages":[{"role":"user","content":"x"}],"tool_choice":"required"}"#,
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_keyless_style_takes_format_and_tools() {
+        let json = parse_compat(
+            br#"{"messages":[{"role":"user","content":"x"}],"format":"json"}"#,
+            Kind::Chat,
+        )
+        .unwrap();
+        assert_eq!(
+            json.upstream.unwrap()["response_format"]["type"],
+            "json_object"
+        );
+        let schema = parse_compat(
+            br#"{"prompt":"x","format":{"type":"object","properties":{"a":{"type":"integer"}}}}"#,
+            Kind::Generate,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.upstream.unwrap()["response_format"]["json_schema"]["schema"]["properties"]["a"]
+                ["type"],
+            "integer"
+        );
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"Weather?"}},
+                {{"role":"assistant","content":"","tool_calls":[{{"function":{{"name":"get_weather","arguments":{{"city":"Kyiv"}}}}}}]}},
+                {{"role":"tool","tool_name":"get_weather","content":"-3 C"}}],"tools":[{WEATHER}]}}"#
+        );
+        let asked = parse_compat(body.as_bytes(), Kind::Chat).unwrap();
+        let up = asked.upstream.unwrap();
+        assert_eq!(up["messages"][1]["tool_calls"][0]["id"], "call_0");
+        assert_eq!(
+            up["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            r#"{"city":"Kyiv"}"#
+        );
+        assert_eq!(up["messages"][2]["role"], "tool");
+        assert_eq!(up["messages"][2]["tool_call_id"], "call_0");
+        assert!(parse_compat(br#"{"prompt":"x","format":3}"#, Kind::Generate).is_err());
+    }
+
+    #[test]
+    fn streamed_call_pieces_become_one_call_with_object_arguments() {
+        for stream in [true, false] {
+            let mut t = Translate::new(Kind::Chat, "qwen".into(), stream);
+            let pieces = [
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Kyiv\"}"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ];
+            for piece in pieces {
+                assert_eq!(t.line(piece.as_bytes()), Step::Skip);
+            }
+            let Step::Done(lines) = t.line(b"data: [DONE]") else {
+                panic!("the end")
+            };
+            let lines: Vec<Value> = lines
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let with_calls = &lines[0]["message"]["tool_calls"][0]["function"];
+            assert_eq!(with_calls["name"], "get_weather");
+            assert_eq!(with_calls["arguments"]["city"], "Kyiv");
+            assert_eq!(lines.last().unwrap()["done"], true);
+            assert_eq!(lines.len(), if stream { 2 } else { 1 });
+        }
+        let mut broken = Translate::new(Kind::Chat, "qwen".into(), true);
+        broken.line(br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"a","arguments":"{nope"}}]}}]}"#);
+        assert!(matches!(broken.line(b"data: [DONE]"), Step::Failed(_)));
+        let mut far = Translate::new(Kind::Chat, "qwen".into(), true);
+        assert!(matches!(
+            far.line(br#"data: {"choices":[{"delta":{"tool_calls":[{"index":999,"function":{"name":"a"}}]}}]}"#),
+            Step::Failed(_)
+        ));
+    }
 }

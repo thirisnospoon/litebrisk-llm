@@ -7,10 +7,12 @@
 //! [`MAX_HEADER_BYTES`]. Large metadata arrays (the tokenizer's vocabulary) are skipped,
 //! not stored.
 
+mod projector;
 mod types;
 
 use std::io::{self, Read};
 
+pub use projector::{is_projector_name, projector_preference};
 pub use types::FileType;
 
 /// Headers seen in practice are a few MB, mostly the tokenizer; 64 MB leaves room for

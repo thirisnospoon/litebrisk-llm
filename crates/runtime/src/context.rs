@@ -34,7 +34,13 @@ pub fn count_tokens(
     messages: &[Message],
     cancel: &Cancel,
 ) -> impl Future<Output = Result<u32, ChatError>> + use<> {
-    let template = serde_json::to_vec(&serde_json::json!({ "messages": messages }));
+    // Text only: the template turns an image into a marker, and what an image costs is
+    // known only once the runtime reads it (ADR 0014).
+    let text: Vec<Message> = messages
+        .iter()
+        .map(|m| Message::text(m.role, m.content.clone()))
+        .collect();
+    let template = serde_json::to_vec(&serde_json::json!({ "messages": text }));
     let net = net.clone();
     let (port, key) = (server.port(), server.key().to_owned());
     let cancel = cancel.clone();
@@ -58,7 +64,7 @@ pub fn count_tokens(
     }
 }
 
-async fn post_json(
+pub(crate) async fn post_json(
     net: &Net,
     port: u16,
     key: &str,

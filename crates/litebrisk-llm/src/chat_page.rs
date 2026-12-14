@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::fit::{Device, DeviceUsage};
@@ -12,24 +13,28 @@ use futures::StreamExt;
 use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared};
 use gpui::{
-    AnyElement, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListState, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, list, prelude::FluentBuilder, px, relative, uniform_list,
+    AnyElement, AppContext, ClickEvent, Context, Entity, ExternalPaths, FontWeight,
+    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, list, prelude::FluentBuilder,
+    px, relative, uniform_list,
 };
 use net::{Cancel, LocalError, Progress};
 use runtime::{
     ChatError, Delta, Diagnosis, Exited, Gpu, Launch, Sampling, Server, Stage, StartError, Target,
     ThinkingArg,
 };
-use store::{Chat, Effort, Message, MessageUpdate, Model, Role, Status, Style, Thinking};
+use store::{
+    Chat, Effort, Fork, ImageFile, Message, MessageUpdate, Model, Role, Status, Style, Thinking,
+};
 
 use crate::format;
 use crate::icons::icon;
 use crate::markdown_view;
 use crate::models_page::FALLBACK_CONTEXT;
+use crate::projects_page::{SideRow, combined_instructions};
 use crate::runtime_page::RuntimeState;
 use crate::shell::{SettingsSection, Shell, secondary};
-use crate::text_area::{Submitted, TextArea};
+use crate::text_area::{PastedImage, Submitted, TextArea};
 use crate::theme::Theme;
 use crate::widgets::{
     ButtonKind, Opens, button, floating, icon_button, menu, menu_item, nav_item, popover, segment,
@@ -48,10 +53,12 @@ const TITLE_CHARS: usize = 60;
 const PARSED_CAP: usize = 512;
 
 pub(crate) struct Chats {
-    list: Vec<Chat>,
+    pub(crate) list: Vec<Chat>,
     loaded: bool,
     current: Option<i64>,
     messages: Vec<Message>,
+    /// Where the shown chat's conversation went more than one way, and the chat they are of.
+    forks: Option<(i64, Vec<Fork>)>,
     view: ListState,
     /// The person scrolled away from the end; until they scroll back, new text does not
     /// pull the conversation down.
@@ -60,6 +67,10 @@ pub(crate) struct Chats {
     shown: u64,
     /// The model a new chat runs on.
     model_for_new: Option<i64>,
+    /// The remote model a new chat runs on (ADR 0016); wins over `model_for_new`.
+    remote_for_new: Option<i64>,
+    /// The project a new chat is created in.
+    project_for_new: Option<i64>,
     pub(crate) composer: Entity<TextArea>,
     reply: Option<Reply>,
     server: ServerState,
@@ -97,7 +108,18 @@ pub(crate) struct Chats {
     /// How much of the context the chat took when it was last sent: the chat, the tokens it
     /// took and the context's size.
     context_used: Option<(i64, u32, u32)>,
-    _composer: [Subscription; 3],
+    /// The chat and model the runtime's slot holds, as far as the app knows: set before a
+    /// chat's reply, forgotten when anything else uses the slot (ADR 0019).
+    pub(crate) slot: Option<(i64, i64)>,
+    /// How many tokens each chat's reading held when it was last saved in this session.
+    pub(crate) saved_readings: HashMap<(i64, i64), u32>,
+    /// Resolves when the reading being saved is written.
+    pub(crate) saving: Option<Shared<oneshot::Receiver<()>>>,
+    /// A message to scroll to once its chat is read, from Search chats.
+    reveal: Option<i64>,
+    /// The message Search chats led to, marked until another chat is shown.
+    found: Option<i64>,
+    _composer: [Subscription; 4],
 }
 
 /// What the request says about thinking, in the terms the model's template reads.
@@ -195,16 +217,26 @@ enum Popup {
 /// What a reply answers.
 enum Ask {
     /// A new message.
-    Send(String),
+    Send {
+        text: String,
+        images: Vec<ImageFile>,
+    },
     /// The conversation again, without the reply at `from_seq`.
     Again { from_seq: i64 },
     /// The message at `from_seq` rewritten: it and the messages after it are replaced.
-    Edit { from_seq: i64, text: String },
+    Edit {
+        from_seq: i64,
+        text: String,
+        images: Vec<ImageFile>,
+    },
 }
 
 struct Reply {
     chat_id: Option<i64>,
-    model_id: i64,
+    /// The local model; `None` for a remote one.
+    model_id: Option<i64>,
+    /// The server of the remote model it runs on.
+    server_id: Option<i64>,
     message_id: Option<i64>,
     cancel: Cancel,
     phase: Phase,
@@ -219,6 +251,8 @@ struct Reply {
 enum Phase {
     Saving,
     Loading,
+    /// A remote server has the conversation and has not answered yet.
+    Waiting,
     /// The runtime reads the conversation before it answers; the percent done.
     Reading(u8),
     Thinking,
@@ -273,6 +307,9 @@ impl Chats {
     pub(crate) fn new(theme: Theme, cx: &mut Context<Shell>) -> Self {
         let composer = cx.new(|cx| TextArea::new("Ask anything".into(), theme, cx));
         let submitted = cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx));
+        let pasted = cx.subscribe(&composer, |this, _, image: &PastedImage, cx| {
+            this.paste_image(image.0.clone(), cx);
+        });
         // The Send button follows whether there is text.
         let edited = cx.observe(&composer, |this, _, cx| {
             this.warm_up(cx);
@@ -298,10 +335,13 @@ impl Chats {
             loaded: false,
             current: None,
             messages: Vec::new(),
+            forks: None,
             view,
             scrolled_up,
             shown: 0,
             model_for_new: None,
+            remote_for_new: None,
+            project_for_new: None,
             composer,
             reply: None,
             server: ServerState::Stopped,
@@ -324,7 +364,12 @@ impl Chats {
             parsed: RefCell::new(HashMap::new()),
             live: RefCell::new(None),
             context_used: None,
-            _composer: [submitted, edited, saved],
+            slot: None,
+            saved_readings: HashMap::new(),
+            saving: None,
+            reveal: None,
+            found: None,
+            _composer: [submitted, pasted, edited, saved],
         }
     }
 }
@@ -343,24 +388,34 @@ fn title_for(text: &str) -> String {
 }
 
 /// What the model is sent: the chat's instructions, then the conversation so far, without
-/// replies that produced nothing and without the model's thinking.
-fn history(instructions: Option<&str>, messages: &[Message]) -> Vec<runtime::Message> {
-    let instructions = instructions.map(|text| runtime::Message {
-        role: runtime::Role::System,
-        content: text.to_owned(),
-    });
+/// replies that produced nothing and without the model's thinking. A message's images go
+/// with it when they are in `images`.
+fn history(
+    instructions: Option<&str>,
+    messages: &[Message],
+    images: &HashMap<String, Arc<[u8]>>,
+) -> Vec<runtime::Message> {
+    let instructions =
+        instructions.map(|text| runtime::Message::text(runtime::Role::System, text.to_owned()));
     instructions
         .into_iter()
-        .chain(
-            messages
-                .iter()
-                .filter(|m| !m.content.trim().is_empty())
-                .map(|m| runtime::Message {
-                    role: runtime_role(m.role),
-                    content: m.content.clone(),
-                }),
-        )
+        .chain(messages.iter().filter(|m| sendable(m)).map(|m| {
+            runtime::Message {
+                role: runtime_role(m.role),
+                content: m.content.clone(),
+                images: m
+                    .images
+                    .iter()
+                    .filter_map(|i| images.get(&i.file).cloned())
+                    .collect(),
+            }
+        }))
         .collect()
+}
+
+/// A message with text, or a question that is only images.
+fn sendable(m: &Message) -> bool {
+    !m.content.trim().is_empty() || (m.role == Role::User && !m.images.is_empty())
 }
 
 impl Shell {
@@ -383,7 +438,42 @@ impl Shell {
         .detach();
     }
 
+    /// Shows a chat from Search chats, scrolled to the message that matched.
+    pub(crate) fn open_chat_at(
+        &mut self,
+        id: i64,
+        message: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_chats(cx);
+        self.chats.reveal = message;
+        let loaded = self.chats.current == Some(id) && !self.chats.messages.is_empty();
+        self.open_chat(id, window, cx);
+        if loaded {
+            self.reveal_found();
+            cx.notify();
+        }
+    }
+
+    /// Scrolls to the message asked for, if it is in the chat shown.
+    fn reveal_found(&mut self) {
+        let Some(id) = self.chats.reveal.take() else {
+            return;
+        };
+        if let Some(ix) = self.chats.messages.iter().position(|m| m.id == id) {
+            self.chats.view.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            // New text must not pull the conversation away from it.
+            self.chats.scrolled_up.set(true);
+            self.chats.found = Some(id);
+        }
+    }
+
     fn open_chat(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_project_page();
         let chats = &mut self.chats;
         chats.picking_model = false;
         chats.answer_menu_open = false;
@@ -400,42 +490,170 @@ impl Shell {
         chats.messages.clear();
         chats.view.reset(0);
         chats.scrolled_up.set(false);
-        let shown = chats.shown;
+        self.load_chat(id, cx);
+        cx.notify();
+    }
+
+    /// Reads chat `id`'s messages and where it branched, and shows them, scrolled to the
+    /// end or to the message Search chats found.
+    fn load_chat(&mut self, id: i64, cx: &mut Context<Self>) {
+        let shown = self.chats.shown;
         let messages = self.db.messages(id);
+        let forks = self.db.forks(id);
         cx.spawn(async move |this, cx| {
             let result = messages.await;
+            let forks = forks.await;
             let _ = this.update(cx, |this, cx| {
                 if this.chats.shown != shown {
                     return;
                 }
                 match result {
                     Ok(messages) => {
+                        for gone in &this.chats.messages {
+                            this.chats.parsed.borrow_mut().remove(&gone.id);
+                        }
                         this.chats.view.reset(messages.len());
                         this.chats.scrolled_up.set(false);
                         this.chats.messages = messages;
+                        this.reveal_found();
                     }
                     Err(error) => {
                         this.chats.problem =
                             Some(format!("The chat could not be read: {error}.").into());
                     }
                 }
+                // Without them the chat still shows; only the way back to other branches
+                // is missing.
+                this.chats.forks = forks.ok().map(|forks| (id, forks));
                 cx.notify();
             });
         })
         .detach();
-        cx.notify();
+    }
+
+    /// Reads again where chat `id` branched, after a reply set messages aside.
+    fn load_forks(&mut self, id: i64, cx: &mut Context<Self>) {
+        let forks = self.db.forks(id);
+        cx.spawn(async move |this, cx| {
+            let forks = forks.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.chats.current == Some(id) {
+                    this.chats.forks = forks.ok().map(|forks| (id, forks));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows branch `branch_id` of the shown chat in place of the messages it replaced.
+    fn switch_branch(&mut self, branch_id: i64, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.chats.current else {
+            return;
+        };
+        if self.chats.reply.is_some() || self.chats.editing.is_some() {
+            return;
+        }
+        let switched = self.db.switch_branch(chat_id, branch_id);
+        // A load of the chat from before the switch must not land after it.
+        self.chats.shown += 1;
+        cx.spawn(async move |this, cx| {
+            let switched = switched.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = switched {
+                    this.chats.problem =
+                        Some(format!("The other answer could not be shown: {error}.").into());
+                }
+                if this.chats.current == Some(chat_id) {
+                    // What the last reply took no longer describes the conversation shown.
+                    if this.chats.context_used.is_some_and(|(c, ..)| c == chat_id) {
+                        this.chats.context_used = None;
+                    }
+                    // Where the model is sent from may have moved with the messages.
+                    this.load_chats(cx);
+                    this.load_chat(chat_id, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_project_page();
+        self.clear_chat(cx);
+        window.focus(self.chats.composer.read(cx).focus_handle());
+        cx.notify();
+    }
+
+    /// A new chat in project `id`, on the project's model.
+    pub(crate) fn new_chat_in_project(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_chat(window, cx);
+        self.chats.project_for_new = Some(id);
+        if let Some(model) = self.project(id).and_then(|p| p.model_id) {
+            self.chats.model_for_new = Some(model);
+            self.chats.remote_for_new = None;
+        }
+        self.show_chats(cx);
+    }
+
+    pub(crate) fn open_chat_from_project(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_chats(cx);
+        self.open_chat(id, window, cx);
+    }
+
+    /// Leaves the shown chat for the project page.
+    pub(crate) fn leave_for_project(&mut self, cx: &mut Context<Self>) {
+        self.clear_chat(cx);
+    }
+
+    pub(crate) fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
+        self.chats.chat_menu_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn set_listed_chat_project(&mut self, chat_id: i64, project: Option<i64>) {
+        if let Some(chat) = self.chats.list.iter_mut().find(|c| c.id == chat_id) {
+            chat.project_id = project;
+        }
+    }
+
+    /// The chats of a deleted project stay, in no project.
+    pub(crate) fn chats_left_project(&mut self, project: i64) {
+        for chat in &mut self.chats.list {
+            if chat.project_id == Some(project) {
+                chat.project_id = None;
+            }
+        }
+        if self.chats.project_for_new == Some(project) {
+            self.chats.project_for_new = None;
+        }
+    }
+
+    /// Nothing shown: ready for a new chat.
+    fn clear_chat(&mut self, cx: &mut Context<Self>) {
         let chats = &mut self.chats;
-        if let Some(id) = chats.current.take() {
+        chats.project_for_new = None;
+        if let Some(id) = chats.current.take()
+            && let Some(last) = chats.list.iter().find(|c| c.id == id)
+        {
             // A new chat starts on the model the last one used.
-            chats.model_for_new = chats
-                .list
-                .iter()
-                .find(|c| c.id == id)
-                .and_then(|c| c.model_id)
-                .or(chats.model_for_new);
+            if last.remote_model_id.is_some() {
+                chats.remote_for_new = last.remote_model_id;
+            } else if last.model_id.is_some() {
+                chats.model_for_new = last.model_id;
+                chats.remote_for_new = None;
+            }
         }
         chats.shown += 1;
         chats.messages.clear();
@@ -445,9 +663,7 @@ impl Shell {
         chats.chat_menu_open = false;
         chats.picking_model = false;
         chats.instructions_new = None;
-        window.focus(chats.composer.read(cx).focus_handle());
         self.leave_chat(cx);
-        cx.notify();
     }
 
     /// Drops what belonged to the chat on screen: an edit in progress and the open
@@ -459,6 +675,7 @@ impl Shell {
                 .update(cx, |composer, cx| composer.set_text("", cx));
         }
         self.chats.instructions_open = false;
+        self.chats.found = None;
     }
 
     /// The instructions of the chat on screen, or of the new chat about to be created.
@@ -534,6 +751,7 @@ impl Shell {
             return;
         };
         let text = message.content.clone();
+        self.attached.replace(message.images.clone());
         self.chats.editing = Some(id);
         self.chats
             .composer
@@ -547,6 +765,7 @@ impl Shell {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
+            self.attached.take();
             cx.notify();
         }
     }
@@ -569,7 +788,7 @@ impl Shell {
     }
 
     /// Takes the messages of chat `chat_id` from `seq` on off the screen, after they were
-    /// deleted.
+    /// set aside.
     fn drop_messages_from(&mut self, chat_id: i64, seq: i64, cx: &mut Context<Self>) {
         if self.chats.current != Some(chat_id) {
             return;
@@ -578,8 +797,8 @@ impl Shell {
         let Some(at) = self.chats.messages.iter().position(|m| m.seq >= seq) else {
             return;
         };
-        // SQLite gives the next message the id of the last one deleted, so nothing kept by
-        // id may outlive the message.
+        // SQLite may give the next message the id of one deleted, so nothing kept by id may
+        // outlive the message.
         for gone in self.chats.messages.drain(at..) {
             self.chats.parsed.borrow_mut().remove(&gone.id);
             self.chats.thinking_open.remove(&gone.id);
@@ -593,6 +812,7 @@ impl Shell {
     pub(crate) fn chat_model(&self) -> Option<&Model> {
         let id = match self.chats.current {
             Some(current) => self.chats.list.iter().find(|c| c.id == current)?.model_id?,
+            None if self.chat_remote().is_some() => return None,
             None => match self.chats.model_for_new {
                 Some(id) => id,
                 // Until one is picked: the model of the most recent chat, else the first.
@@ -607,16 +827,74 @@ impl Shell {
         self.usable_models().find(|m| m.id == id)
     }
 
+    /// The remote model the shown chat runs on, if its server still lists it.
+    pub(crate) fn chat_remote(&self) -> Option<i64> {
+        let id = match self.chats.current {
+            Some(current) => {
+                self.chats
+                    .list
+                    .iter()
+                    .find(|c| c.id == current)?
+                    .remote_model_id?
+            }
+            None => self.chats.remote_for_new?,
+        };
+        self.remotes.model(id).map(|_| id)
+    }
+
+    /// The remote model of the shown chat, its server's name and the host its messages go
+    /// to.
+    pub(crate) fn chat_remote_label(&self) -> Option<(String, String, String)> {
+        let (model, server) = self.remotes.model(self.chat_remote()?)?;
+        Some((
+            model.model.clone(),
+            server.name.clone(),
+            crate::remote_page::host_of(server),
+        ))
+    }
+
+    fn pick_remote(&mut self, remote_id: i64, cx: &mut Context<Self>) {
+        self.chats.picking_model = false;
+        if self.chats.reply.is_some() {
+            return;
+        }
+        match self.chats.current {
+            None => self.chats.remote_for_new = Some(remote_id),
+            Some(chat_id) => {
+                if let Some(chat) = self.chats.list.iter_mut().find(|c| c.id == chat_id) {
+                    chat.remote_model_id = Some(remote_id);
+                    chat.model_id = None;
+                }
+                let saved = self.db.set_chat_remote_model(chat_id, remote_id);
+                cx.spawn(async move |this, cx| {
+                    if let Err(error) = saved.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.chats.problem =
+                                Some(format!("The model choice was not saved: {error}.").into());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
     fn pick_model(&mut self, model_id: i64, cx: &mut Context<Self>) {
         self.chats.picking_model = false;
         if self.chats.reply.is_some() {
             return;
         }
         match self.chats.current {
-            None => self.chats.model_for_new = Some(model_id),
+            None => {
+                self.chats.model_for_new = Some(model_id);
+                self.chats.remote_for_new = None;
+            }
             Some(chat_id) => {
                 if let Some(chat) = self.chats.list.iter_mut().find(|c| c.id == chat_id) {
                     chat.model_id = Some(model_id);
+                    chat.remote_model_id = None;
                 }
                 let saved = self.db.set_chat_model(chat_id, model_id);
                 cx.spawn(async move |this, cx| {
@@ -635,8 +913,12 @@ impl Shell {
     }
 
     pub(crate) fn model_removed(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.forget_readings(move |_, model| model == id, cx);
+        if self.measuring() == Some(id) {
+            self.stop_measuring();
+        }
         if let Some(reply) = &self.chats.reply
-            && reply.model_id == id
+            && reply.model_id == Some(id)
         {
             reply.cancel.cancel();
         }
@@ -652,6 +934,7 @@ impl Shell {
         if self.chats.model_for_new == Some(id) {
             self.chats.model_for_new = None;
         }
+        self.project_model_removed(id);
         for chat in &mut self.chats.list {
             if chat.model_id == Some(id) {
                 chat.model_id = None;
@@ -661,8 +944,11 @@ impl Shell {
 
     /// Stops any reply on model `id` and takes it out of memory, so its file can be deleted.
     pub(crate) fn unload_model(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.measuring() == Some(id) {
+            self.stop_measuring();
+        }
         if let Some(reply) = &self.chats.reply
-            && reply.model_id == id
+            && reply.model_id == Some(id)
         {
             reply.cancel.cancel();
         }
@@ -677,6 +963,14 @@ impl Shell {
         }
     }
 
+    /// The runtime, when it is loaded and ready.
+    pub(crate) fn running_server(&self) -> Option<&Server> {
+        match &self.chats.server {
+            ServerState::Ready { server, .. } => Some(server),
+            _ => None,
+        }
+    }
+
     /// Whether a reply is being written, in a chat or for the local API.
     pub(crate) fn replying(&self) -> bool {
         self.chats.reply.is_some() || self.api.leases > 0
@@ -684,6 +978,7 @@ impl Shell {
 
     pub(crate) fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.chats.server_generation += 1;
+        self.chats.slot = None;
         match std::mem::replace(&mut self.chats.server, ServerState::Stopped) {
             ServerState::Ready { server, .. } => server.stop(),
             ServerState::Starting { cancel, .. } => cancel.cancel(),
@@ -722,7 +1017,10 @@ impl Shell {
     /// nearly, when it is sent. Unsent, it unloads after the same idle time as after a
     /// reply. Nothing loads after the runtime stopped on its own: that waits for a message.
     fn warm_up(&mut self, cx: &mut Context<Self>) {
-        if self.chats.reply.is_some() || self.chats.composer.read(cx).text().trim().is_empty() {
+        if self.chats.reply.is_some()
+            || self.measuring().is_some()
+            || self.chats.composer.read(cx).text().trim().is_empty()
+        {
             return;
         }
         let Some(model) = self.chat_model().cloned() else {
@@ -765,7 +1063,9 @@ impl Shell {
             model_size: model.new.size_bytes,
             context: planned.unwrap_or(FALLBACK_CONTEXT),
             cpu_only: self.cpu_only_for(model),
+            projector: self.projector(model.id).map(|p| p.path.clone()),
             key_dir: self.folder_root().to_path_buf(),
+            readings_dir: Some(self.folder.readings_dir()),
         };
         Some((launch, target))
     }
@@ -796,7 +1096,18 @@ impl Shell {
             return;
         }
         let text = self.chats.composer.read(cx).text().trim().to_owned();
-        if text.is_empty() {
+        let images = self.attached.images.clone();
+        if text.is_empty() && images.is_empty() {
+            return;
+        }
+        if self.attached.busy() {
+            self.chats.problem = Some("The images are still being read.".into());
+            cx.notify();
+            return;
+        }
+        if !images.is_empty() && !self.chat_reads_images() {
+            self.chats.problem = Some(self.no_images_reason());
+            cx.notify();
             return;
         }
         let edited = self
@@ -807,25 +1118,52 @@ impl Shell {
             Some(message) => Ask::Edit {
                 from_seq: message.seq,
                 text,
+                images,
             },
-            None => Ask::Send(text),
+            None => Ask::Send { text, images },
         };
         self.start_reply(ask, cx);
     }
 
     fn start_reply(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        let Some(model) = self.chat_model().cloned() else {
-            self.chats.problem = Some("Choose a model for this chat first.".into());
-            cx.notify();
-            return;
-        };
-        let Some(launch) = self.launch_for(&model) else {
-            return;
+        let (engine, model_id, server_id) = if let Some(remote_id) = self.chat_remote() {
+            let Some((model, server)) = self.remotes.model(remote_id) else {
+                return;
+            };
+            let Ok(base) = net::remote_base(&server.base_url) else {
+                return;
+            };
+            let key = self.remote_key(&server.clone(), cx);
+            let server_id = server.id;
+            let engine = Engine::Remote {
+                remote_model_id: remote_id,
+                base,
+                model: model.model.clone(),
+                key,
+                temperature: self.settings.style.temperature(),
+            };
+            (engine, None, Some(server_id))
+        } else {
+            let Some(model) = self.chat_model().cloned() else {
+                self.chats.problem = Some("Choose a model for this chat first.".into());
+                cx.notify();
+                return;
+            };
+            let Some(launch) = self.launch_for(&model) else {
+                return;
+            };
+            let engine = Engine::Local {
+                model_id: model.id,
+                sampling: self.sampling(&model),
+                launch,
+            };
+            (engine, Some(model.id), None)
         };
         if !matches!(ask, Ask::Again { .. }) {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
+            self.attached.take();
         }
         self.chats.editing = None;
         self.chats.problem = None;
@@ -833,7 +1171,8 @@ impl Shell {
         let cancel = Cancel::new();
         self.chats.reply = Some(Reply {
             chat_id: self.chats.current,
-            model_id: model.id,
+            model_id,
+            server_id,
             message_id: None,
             cancel: cancel.clone(),
             phase: Phase::Saving,
@@ -842,9 +1181,8 @@ impl Shell {
             looped: false,
         });
         cx.notify();
-        let sampling = self.sampling(&model);
         cx.spawn(async move |this, cx| {
-            let outcome = run_reply(&this, cx, ask, model.id, sampling, launch, cancel).await;
+            let outcome = run_reply(&this, cx, ask, engine, cancel).await;
             let _ = this.update(cx, |this, cx| this.finish_reply(outcome, cx));
         })
         .detach();
@@ -861,9 +1199,11 @@ impl Shell {
         };
         if let (Outcome::Done(finished), Some(chat_id), ServerState::Ready { context, .. }) =
             (&outcome, reply.chat_id, &self.chats.server)
+            && let Some(model_id) = reply.model_id
             && let Some(used) = finished.context_used
         {
             self.chats.context_used = Some((chat_id, used, *context));
+            self.save_reading(chat_id, model_id, used, cx);
         }
         let (status, tokens_per_second, problem) = match outcome {
             Outcome::Cancelled if reply.looped => (
@@ -878,6 +1218,12 @@ impl Shell {
                 Status::Done,
                 finished.tokens_per_second,
                 finished.cut_short.then(|| {
+                    if reply.model_id.is_none() {
+                        return SharedString::from(
+                            "The server stopped the reply at its length limit. Start a new \
+                             chat, or ask for a shorter answer.",
+                        );
+                    }
                     SharedString::from(format!(
                         "The reply stopped because the chat reached the model's context limit \
                          of {context} tokens. Start a new chat, or choose a longer context in \
@@ -909,7 +1255,7 @@ impl Shell {
                     reasoning,
                     status,
                     tokens_per_second,
-                    model_id: Some(reply.model_id),
+                    model_id: reply.model_id,
                 },
             );
             cx.spawn(async move |this, cx| {
@@ -940,6 +1286,7 @@ impl Shell {
                 if this.chats.idle_generation == generation
                     && this.chats.reply.is_none()
                     && this.api.leases == 0
+                    && this.measuring().is_none()
                 {
                     this.stop_server(cx);
                 }
@@ -1044,7 +1391,11 @@ impl Shell {
             let result = deleted.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.chats.list.retain(|c| c.id != id),
+                    Ok(()) => {
+                        this.chats.list.retain(|c| c.id != id);
+                        this.sweep_images(false, cx);
+                        this.forget_readings(move |chat, _| chat == id, cx);
+                    }
                     Err(error) => {
                         this.chats.problem =
                             Some(format!("The chat could not be deleted: {error}.").into());
@@ -1057,13 +1408,28 @@ impl Shell {
         self.new_chat(window, cx);
     }
 
+    /// How to stop the reply being written by a model on `server_id`, if there is one.
+    pub(crate) fn remote_reply_on(&self, server_id: i64) -> Option<Cancel> {
+        self.chats
+            .reply
+            .as_ref()
+            .filter(|r| r.server_id == Some(server_id))
+            .map(|r| r.cancel.clone())
+    }
+
+    pub(crate) fn chats_current(&self) -> Option<i64> {
+        self.chats.current
+    }
+
     pub(crate) fn chats_listed(&self) -> &[Chat] {
         &self.chats.list
     }
 
     /// Starts a new chat on `id` and shows it, ready to type.
     pub(crate) fn use_model_for_new_chat(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.close_project_page();
         let chats = &mut self.chats;
+        chats.project_for_new = None;
         chats.current = None;
         chats.shown += 1;
         chats.messages.clear();
@@ -1072,6 +1438,7 @@ impl Shell {
         chats.confirm_delete = false;
         chats.picking_model = false;
         chats.model_for_new = Some(id);
+        chats.remote_for_new = None;
         chats.focus_composer = true;
         self.show_chats(cx);
     }
@@ -1103,6 +1470,9 @@ impl Shell {
     }
 
     pub(crate) fn chats_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(project) = self.open_project_id() {
+            return self.project_page(project, cx);
+        }
         let t = self.theme;
         let no_models = self.showing_picks();
         let body: AnyElement = if no_models {
@@ -1119,11 +1489,17 @@ impl Shell {
                 .child(self.picks_view(cx))
                 .into_any_element()
         } else {
+            let over = t.hover;
             div()
+                .id("chat-body")
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(over))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.drop_images(paths, cx);
+                }))
                 .children(self.instructions_panel(cx))
                 .child(self.conversation(cx))
                 .child(self.composer_box(cx))
@@ -1142,37 +1518,47 @@ impl Shell {
 
     /// The chats in the side panel, newest first.
     pub(crate) fn chat_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.side_rows();
         uniform_list(
             "chats",
-            self.chats.list.len(),
-            cx.processor(|this: &mut Shell, range: std::ops::Range<usize>, _, cx| {
-                let t = this.theme;
-                let here = this.showing_chats();
-                range
-                    .filter_map(|i| {
-                        let chat = this.chats.list.get(i)?;
-                        let id = chat.id;
-                        Some(
-                            nav_item(
-                                ("chat", id as u64),
-                                None,
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .overflow_hidden()
-                                    .child(SharedString::from(chat.title.clone())),
-                                here && this.chats.current == Some(id),
-                                &t,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.show_chats(cx);
-                                    this.open_chat(id, window, cx)
-                                }),
+            rows.len(),
+            cx.processor(
+                move |this: &mut Shell, range: std::ops::Range<usize>, _, cx| {
+                    let t = this.theme;
+                    let here = this.showing_chats() && this.open_project_id().is_none();
+                    range
+                        .filter_map(|i| {
+                            let (id, nested) = match *rows.get(i)? {
+                                SideRow::Project(id) => {
+                                    return Some(this.project_row(id, cx)?.into_any_element());
+                                }
+                                SideRow::Chat(id, nested) => (id, nested),
+                            };
+                            let chat = this.chats.list.iter().find(|c| c.id == id)?;
+                            Some(
+                                nav_item(
+                                    ("chat", id as u64),
+                                    None,
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .child(SharedString::from(chat.title.clone())),
+                                    here && this.chats.current == Some(id),
+                                    &t,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.show_chats(cx);
+                                        this.open_chat(id, window, cx)
+                                    }),
+                                )
+                                .h(px(CHAT_ROW))
+                                .when(nested, |d| d.pl(px(30.)))
+                                .into_any_element(),
                             )
-                            .h(px(CHAT_ROW)),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
+                        })
+                        .collect::<Vec<_>>()
+                },
+            ),
         )
         .flex_1()
     }
@@ -1211,7 +1597,13 @@ impl Shell {
             )
             .into_any_element()
         });
+        let move_items = chats
+            .current
+            .and_then(|id| chats.list.iter().find(|c| c.id == id))
+            .map(|chat| self.move_items(chat, cx))
+            .unwrap_or_default();
         let items: Vec<AnyElement> = std::iter::once(instructions_item)
+            .chain(move_items)
             .chain(delete_item)
             .collect();
         let badge = has_instructions.then(|| {
@@ -1302,7 +1694,11 @@ impl Shell {
 
     fn model_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let current = self.chat_model().map(|m| m.id);
+        let current = self
+            .chat_remote()
+            .is_none()
+            .then(|| self.chat_model().map(|m| m.id))
+            .flatten();
         let mut items: Vec<AnyElement> = self
             .usable_models()
             .map(|m| {
@@ -1310,6 +1706,7 @@ impl Shell {
                 let fit = self.fit_label(id);
                 // The user's name for it first; the file's own name beside it and on hover.
                 let own = m.label.is_some().then(|| m.new.name.clone());
+                let images = self.projector(id).is_some();
                 menu_item(
                     ("model", id as u64),
                     Some(if current == Some(id) { "check" } else { "box" }),
@@ -1333,6 +1730,9 @@ impl Shell {
                                 .when_some(fit, |d, (label, color)| {
                                     d.child(div().text_color(color).child(label))
                                 })
+                                .when(images, |d| {
+                                    d.child(div().text_color(t.text_muted).child("Reads images"))
+                                })
                                 .when_some(own, |d, own| {
                                     d.child(
                                         div()
@@ -1352,6 +1752,57 @@ impl Shell {
                 .into_any_element()
             })
             .collect();
+        let remote = self.chat_remote();
+        for server in &self.remotes.servers {
+            let models: Vec<_> = self
+                .remotes
+                .models
+                .iter()
+                .filter(|m| m.server_id == server.id)
+                .collect();
+            if models.is_empty() {
+                continue;
+            }
+            items.push(
+                div()
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(2.))
+                    .text_size(px(12.))
+                    .text_color(t.text_muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(format!(
+                        "{} \u{b7} sent to {}",
+                        server.name,
+                        crate::remote_page::host_of(server)
+                    ))
+                    .into_any_element(),
+            );
+            for model in models {
+                let id = model.id;
+                items.push(
+                    menu_item(
+                        ("remote-model", id as u64),
+                        Some(if remote == Some(id) {
+                            "check"
+                        } else {
+                            "external-link"
+                        }),
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(model.model.clone()),
+                        &t,
+                        cx.listener(move |this, _, _, cx| this.pick_remote(id, cx)),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
         items.push(
             menu_item(
                 "model-more",
@@ -1739,7 +2190,16 @@ impl Shell {
     fn conversation(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         if self.chats.messages.is_empty() {
+            let remote = self.chat_remote_label();
             let (head, line): (SharedString, SharedString) = match self.chat_model() {
+                _ if remote.is_some() => {
+                    let (model, server, host) = remote.unwrap_or_default();
+                    (
+                        "What can I help with?".into(),
+                        format!("{model} runs on {server}. What you type here is sent to {host}.")
+                            .into(),
+                    )
+                }
                 Some(m) => (
                     "What can I help with?".into(),
                     format!(
@@ -1853,6 +2313,8 @@ impl Shell {
                 &t,
                 format!("Reading the conversation\u{2026} {percent}%"),
             ));
+        } else if matches!(live, Some(Phase::Waiting)) {
+            body = body.child(secondary(&t, "Waiting for the server\u{2026}"));
         } else if matches!(live, Some(Phase::Saving)) {
             body = body.child(secondary(&t, "Reading your message\u{2026}"));
         }
@@ -1904,24 +2366,35 @@ impl Shell {
             )
             .mr(px(-6.))
         });
+        let ways = self.fork_control(message.seq, idle && !editing, cx);
         let footer =
-            (note.is_some() || copy.is_some() || again.is_some() || edit.is_some()).then(|| {
+            (note.is_some()
+                || copy.is_some()
+                || again.is_some()
+                || edit.is_some()
+                || ways.is_some())
+            .then(|| {
+                let ways = ways.map(|w| if user { w.mr(px(-2.)) } else { w.ml(px(-6.)) });
+                let (before, after) = if user { (None, ways) } else { (ways, None) };
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .children(before)
                     .children(copy)
                     .children(again)
                     .children(note.map(|(text, color)| {
                         div().text_size(px(12.)).text_color(color).child(text)
                     }))
+                    .children(after)
                     .children(edit)
             });
         // A width the layout knows before it measures the text: "full, at most 720" is
         // resolved after a first pass that measures the text at the wider width.
         let column = div().w(px(COLUMN)).max_w_full().flex().flex_col();
         let column = if user {
-            column.items_end().child(
+            let images = self.message_images(id, &message.images);
+            let bubble = (!message.content.is_empty() || images.is_none()).then(|| {
                 div()
                     .max_w(relative(0.8))
                     .px(px(14.))
@@ -1930,14 +2403,20 @@ impl Shell {
                     .bg(t.panel)
                     .border_1()
                     .border_color(if editing { t.focus_ring } else { t.divider })
-                    .child(body),
-            )
+                    .child(body)
+            });
+            column
+                .items_end()
+                .gap(px(6.))
+                .children(images)
+                .children(bubble)
         } else {
             column.gap(px(6.)).child(body)
         };
         // A column, not a row: in a row the text's height is measured at its one-line width
         // before the column's width limit applies, so long replies came out too short for
         // the list and their end hid under the message box.
+        let found = self.chats.found == Some(id);
         div()
             .w_full()
             .flex()
@@ -1945,9 +2424,77 @@ impl Shell {
             .items_center()
             .px(px(24.))
             .py(px(10.))
+            .when(found, |d| d.bg(t.hover))
             .children(self.context_start(ix))
+            .when(found, |d| {
+                d.child(
+                    div()
+                        .w(px(COLUMN))
+                        .max_w_full()
+                        .pb(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .when(user, |d| d.justify_end())
+                        .child(icon("search", 12., t.text_muted))
+                        .child("Found by search"),
+                )
+            })
             .child(column.children(footer))
             .into_any_element()
+    }
+
+    /// "< 2 / 3 >" under a message that was answered again or rewritten: the other ways the
+    /// conversation went from there.
+    fn fork_control(&self, seq: i64, active: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let t = self.theme;
+        let (chat, forks) = self.chats.forks.as_ref()?;
+        if self.chats.current != Some(*chat) {
+            return None;
+        }
+        let fork = forks.iter().find(|f| f.seq == seq)?;
+        let shown = fork.shown();
+        let step = |key: &'static str, name: &'static str, tip: &'static str, to: Option<i64>| {
+            let target = to.filter(|_| active);
+            div()
+                .id((key, seq as u64))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .when(target.is_none(), |d| d.opacity(0.4))
+                .when_some(target, |d, branch| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(t.hover))
+                        .tooltip(tooltip(tip, t))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switch_branch(branch, cx);
+                        }))
+                })
+                .child(icon(name, 14., t.text_muted))
+        };
+        let before = shown
+            .checked_sub(1)
+            .and_then(|ix| fork.ways.get(ix).copied().flatten());
+        let after = fork.ways.get(shown + 1).copied().flatten();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(step(
+                    "fork-back",
+                    "chevron-left",
+                    "Previous version",
+                    before,
+                ))
+                .child(format!("{} / {}", shown + 1, fork.ways.len()))
+                .child(step("fork-next", "chevron-right", "Next version", after)),
+        )
     }
 
     /// Above the first message the model is still sent, once older ones no longer fit.
@@ -2024,8 +2571,13 @@ impl Shell {
             return note;
         }
         let busy = self.chats.reply.is_some();
-        let empty = self.chats.composer.read(cx).text().trim().is_empty();
-        let ready = !busy && !empty && self.chat_model().is_some();
+        let empty = self.chats.composer.read(cx).text().trim().is_empty()
+            && self.attached.images.is_empty();
+        let remote = self.chat_remote_label();
+        let ready = !busy
+            && !empty
+            && !self.attached.busy()
+            && (self.chat_model().is_some() || remote.is_some());
         let action = if busy {
             round_button("stop", "stop-solid", "Stop (Esc)", t.text, t.bg, &t)
                 .on_click(cx.listener(|this, _, _, cx| this.chat_escape(cx)))
@@ -2038,16 +2590,27 @@ impl Shell {
             round_button("send", "arrow-up", "Send (Enter)", fg, bg, &t)
                 .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
         };
-        let model_name: SharedString = self.chat_model().map_or("Choose a model".into(), |m| {
-            m.display_name().to_owned().into()
-        });
-        let hint = self.chat_model().map(model_hint);
+        let model_name: SharedString = match (&remote, self.chat_model()) {
+            (Some((model, _, host)), _) => format!("{model} on {host}").into(),
+            (None, Some(m)) => m.display_name().to_owned().into(),
+            (None, None) => "Choose a model".into(),
+        };
+        let hint = match &remote {
+            Some((_, server, host)) => Some(format!(
+                "Runs on {server}. Messages in this chat are sent to {host}."
+            )),
+            None => self.chat_model().map(model_hint),
+        };
         let picker = div()
             .relative()
             .child(
                 text_button(
                     "pick-model",
-                    Some("box"),
+                    Some(if remote.is_some() {
+                        "external-link"
+                    } else {
+                        "box"
+                    }),
                     div()
                         .flex()
                         .items_center()
@@ -2141,6 +2704,7 @@ impl Shell {
                                 )),
                         )
                     })
+                    .children(self.attached_strip(cx))
                     .child(
                         div()
                             .px(px(4.))
@@ -2152,6 +2716,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .child(self.attach_button(cx))
                             .child(picker)
                             .child(answer)
                             .child(div().flex_1())
@@ -2443,6 +3008,22 @@ impl Shell {
         reply: oneshot::Sender<Result<api::Lease, api::Refusal>>,
         cx: &mut Context<Self>,
     ) {
+        if self.measuring().is_some() {
+            let _ = reply.send(Err(api::Refusal::Unavailable(
+                "the app is measuring a model's speed; try again in a minute".into(),
+            )));
+            return;
+        }
+        // A chat's reading being saved goes first, or the request's would be saved instead.
+        if let Some(saving) = self.chats.saving.clone() {
+            let model = model.clone();
+            cx.spawn(async move |this, cx| {
+                let _ = saving.await;
+                let _ = this.update(cx, |this, cx| this.lend_runtime(&model, api_id, reply, cx));
+            })
+            .detach();
+            return;
+        }
         let busy = self.chats.reply.is_some() || self.api.leases > 0;
         let (running, ready) = match &self.chats.server {
             ServerState::Ready {
@@ -2521,6 +3102,7 @@ impl Shell {
     ) -> api::Lease {
         let (lease, released) = api::Lease::new(port, key, api_id);
         self.api.leases += 1;
+        self.chats.slot = None;
         cx.spawn(async move |this, cx| {
             let _ = released.await;
             let _ = this.update(cx, |this, cx| {
@@ -2562,7 +3144,9 @@ impl Shell {
                 if *fell_back {
                     line.push_str(". Runs on the processor: the graphics card could not load it");
                 }
-                if self.api.leases > 0 {
+                if self.measuring().is_some() {
+                    line.push_str(". Measuring its speed");
+                } else if self.api.leases > 0 {
                     line.push_str(". Answering the local API");
                 } else if self.chats.reply.is_none() {
                     line.push_str(". Unloads after 30 min without a message");
@@ -2674,41 +3258,69 @@ enum Outcome {
 
 type Weak = gpui::WeakEntity<Shell>;
 
+/// What answers a reply: the runtime on this computer, or a remote server (ADR 0016).
+enum Engine {
+    Local {
+        model_id: i64,
+        sampling: Sampling,
+        launch: (Launch, Option<Target>),
+    },
+    Remote {
+        remote_model_id: i64,
+        base: net::Url,
+        model: String,
+        /// The server's key, being read from Credential Manager.
+        key: gpui::Task<Result<Option<String>, SharedString>>,
+        temperature: f64,
+    },
+}
+
 /// Saves the message, starts the runtime if needed and streams the reply into the chat.
 async fn run_reply(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
     ask: Ask,
-    model_id: i64,
-    sampling: Sampling,
-    launch: (Launch, Option<Target>),
+    engine: Engine,
     cancel: Cancel,
 ) -> Outcome {
+    let (model_id, remote_model_id) = match &engine {
+        Engine::Local { model_id, .. } => (Some(*model_id), None),
+        Engine::Remote {
+            remote_model_id, ..
+        } => (None, Some(*remote_model_id)),
+    };
     let failed = |what: &str, error: &dyn std::fmt::Display| {
         Outcome::Failed(Some(format!("{what}: {error}.").into()))
     };
-    let Ok((db, chat_id, instructions)) = this.update(cx, |this, _| {
+    let Ok((db, chat_id, instructions, project)) = this.update(cx, |this, _| {
         (
             this.db.clone(),
             this.chats.current,
             this.chats.instructions_new.clone(),
+            this.chats.project_for_new,
         )
     }) else {
         return Outcome::Cancelled;
     };
 
-    let (from_seq, text) = match ask {
-        Ask::Send(text) => (None, Some(text)),
-        Ask::Again { from_seq } => (Some(from_seq), None),
-        Ask::Edit { from_seq, text } => (Some(from_seq), Some(text)),
+    let (from_seq, text, images) = match ask {
+        Ask::Send { text, images } => (None, Some(text), images),
+        Ask::Again { from_seq } => (Some(from_seq), None, Vec::new()),
+        Ask::Edit {
+            from_seq,
+            text,
+            images,
+        } => (Some(from_seq), Some(text), images),
     };
     let chat_id = match chat_id {
         Some(id) => id,
         None => match db
-            .create_chat(
+            .create_chat_in(
                 title_for(text.as_deref().unwrap_or_default()),
-                Some(model_id),
+                model_id,
+                remote_model_id,
                 instructions.as_deref(),
+                project,
             )
             .await
         {
@@ -2716,6 +3328,7 @@ async fn run_reply(
                 let id = chat.id;
                 let _ = this.update(cx, |this, cx| {
                     this.chats.instructions_new = None;
+                    this.chats.project_for_new = None;
                     this.chats.list.insert(0, chat);
                     if let Some(reply) = &mut this.chats.reply {
                         reply.chat_id = Some(id);
@@ -2732,14 +3345,19 @@ async fn run_reply(
         },
     };
     if let Some(seq) = from_seq {
-        if let Err(error) = db.delete_messages_from(chat_id, seq).await {
+        if let Err(error) = db.branch_from(chat_id, seq).await {
             return failed("The chat could not be saved", &error);
         }
-        let _ = this.update(cx, |this, cx| this.drop_messages_from(chat_id, seq, cx));
+        let _ = this.update(cx, |this, cx| {
+            this.drop_messages_from(chat_id, seq, cx);
+            if let Some(chat) = this.chats.list.iter_mut().find(|c| c.id == chat_id) {
+                chat.context_from = chat.context_from.filter(|from| *from < seq);
+            }
+        });
     }
     if let Some(text) = text {
         let question = match db
-            .add_message(chat_id, Role::User, text, Status::Done)
+            .add_message_with_images(chat_id, Role::User, text, Status::Done, images)
             .await
         {
             Ok(m) => m,
@@ -2758,17 +3376,30 @@ async fn run_reply(
     let _ = this.update(cx, |this, cx| {
         if let Some(reply) = &mut this.chats.reply {
             reply.message_id = Some(answer_id);
-            reply.phase = Phase::Loading;
+            reply.phase = if model_id.is_some() {
+                Phase::Loading
+            } else {
+                Phase::Waiting
+            };
         }
         this.show_message(answer, cx);
+        // The new way is in place now, beside the ones set aside.
+        if from_seq.is_some() {
+            this.load_forks(chat_id, cx);
+        }
     });
     let (instructions, context_from) = this
         .update(cx, |this, _| {
-            this.chats
-                .list
-                .iter()
-                .find(|c| c.id == chat_id)
-                .map(|c| (c.instructions.clone(), c.context_from))
+            this.chats.list.iter().find(|c| c.id == chat_id).map(|c| {
+                let project = c
+                    .project_id
+                    .and_then(|p| this.project(p))
+                    .and_then(|p| p.instructions.as_deref());
+                (
+                    combined_instructions(project, c.instructions.as_deref()),
+                    c.context_from,
+                )
+            })
         })
         .ok()
         .flatten()
@@ -2778,16 +3409,62 @@ async fn run_reply(
         Err(error) => return failed("The chat could not be read", &error),
     };
 
+    let (model_id, sampling, launch) = match engine {
+        Engine::Local {
+            model_id,
+            sampling,
+            launch,
+        } => (model_id, sampling, launch),
+        Engine::Remote {
+            base,
+            model,
+            key,
+            temperature,
+            ..
+        } => {
+            let key = match key.await {
+                Ok(key) => key,
+                Err(problem) => return Outcome::Failed(Some(problem)),
+            };
+            let start = messages
+                .iter()
+                .position(|m| context_from.is_none_or(|seq| m.seq >= seq))
+                .unwrap_or(messages.len());
+            let history = history(instructions.as_deref(), &messages[start..], &Images::new());
+            let remote = runtime::RemoteModel { base, key, model };
+            let (sender, deltas) = futures::channel::mpsc::unbounded();
+            let Ok(done) = this.update(cx, |this, _| {
+                runtime::remote_reply(
+                    &this.net,
+                    &remote,
+                    &history,
+                    temperature,
+                    move |delta| {
+                        let _ = sender.unbounded_send(delta);
+                    },
+                    &cancel,
+                )
+            }) else {
+                return Outcome::Cancelled;
+            };
+            return stream_reply(this, cx, done, deltas).await;
+        }
+    };
     if let Err(outcome) = ensure_server(this, cx, model_id, launch, &cancel).await {
         return outcome;
     }
     if cancel.is_cancelled() {
         return Outcome::Cancelled;
     }
+    let images = match read_images(this, cx, &messages, context_from).await {
+        Ok(images) => images,
+        Err(outcome) => return outcome,
+    };
     let sent = Sent {
         chat_id,
         instructions: instructions.as_deref(),
         messages: &messages,
+        images: &images,
     };
     let history = match fit_context(
         this,
@@ -2803,8 +3480,13 @@ async fn run_reply(
         Ok(history) => history,
         Err(outcome) => return outcome,
     };
+    crate::readings::saved(this, cx).await;
+    crate::readings::restore_reading(this, cx, chat_id, model_id, &cancel).await;
+    if cancel.is_cancelled() {
+        return Outcome::Cancelled;
+    }
 
-    let (sender, mut deltas) = futures::channel::mpsc::unbounded();
+    let (sender, deltas) = futures::channel::mpsc::unbounded();
     let Ok(Some(done)) = this.update(cx, |this, _| match &this.chats.server {
         ServerState::Ready { server, .. } => Some(runtime::reply(
             &this.net,
@@ -2820,6 +3502,16 @@ async fn run_reply(
     }) else {
         return Outcome::Failed(Some("The runtime stopped before it could answer.".into()));
     };
+    stream_reply(this, cx, done, deltas).await
+}
+
+/// Shows the reply as it streams in, and what its end means.
+async fn stream_reply(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    done: impl Future<Output = Result<runtime::Finished, ChatError>>,
+    mut deltas: futures::channel::mpsc::UnboundedReceiver<Delta>,
+) -> Outcome {
     let drain = async {
         while let Some(first) = deltas.next().await {
             let mut batch = vec![first];
@@ -2832,7 +3524,20 @@ async fn run_reply(
     let (result, ()) = futures::join!(done, drain);
     match result {
         Ok(finished) => Outcome::Done(finished),
-        Err(ChatError::Local(LocalError::Cancelled)) => Outcome::Cancelled,
+        Err(
+            ChatError::Local(LocalError::Cancelled)
+            | ChatError::Remote(net::RemoteError::Cancelled),
+        ) => Outcome::Cancelled,
+        Err(ChatError::Remote(error)) if error.is_unauthorized() => Outcome::Failed(Some(
+            "The server refused the key. Remove the server in Settings > Remote servers and \
+             add it again with a working key."
+                .into(),
+        )),
+        Err(ChatError::Remote(net::RemoteError::Offline)) => Outcome::Failed(Some(
+            "Work offline is on, so nothing is sent to the server. Turn it off in Settings > \
+             Network to use remote models."
+                .into(),
+        )),
         Err(ChatError::Local(LocalError::Status { body, .. }))
             if body.contains("exceed_context_size_error") =>
         {
@@ -2855,6 +3560,79 @@ struct Sent<'a> {
     instructions: Option<&'a str>,
     /// All its messages, in order.
     messages: &'a [Message],
+    /// The images to send, by file; empty when the model does not read images.
+    images: &'a Images,
+}
+
+type Images = HashMap<String, Arc<[u8]>>;
+
+/// The images of the messages that may be sent, read off the UI thread. None when the
+/// loaded model does not read images; an image of the newest message that cannot be read
+/// stops the reply, an older one is left out.
+async fn read_images(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    messages: &[Message],
+    context_from: Option<i64>,
+) -> Result<Images, Outcome> {
+    let newest = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .map(|m| m.id);
+    let wanted: Vec<(String, bool)> = messages
+        .iter()
+        .filter(|m| context_from.is_none_or(|seq| m.seq >= seq))
+        .flat_map(|m| {
+            m.images
+                .iter()
+                .map(move |i| (i.file.clone(), Some(m.id) == newest))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Images::new());
+    }
+    let Ok((reads, dir)) = this.update(cx, |this, _| {
+        let reads = matches!(&this.chats.server, ServerState::Ready { server, .. } if server.reads_images());
+        (reads, this.folder.images_dir())
+    }) else {
+        return Err(Outcome::Cancelled);
+    };
+    if !reads {
+        if wanted.iter().any(|(_, newest)| *newest) {
+            return Err(Outcome::Failed(Some(
+                "The runtime could not load this model's image support, so it reads text \
+                 only. Edit the message and remove the images, or choose another model."
+                    .into(),
+            )));
+        }
+        return Ok(Images::new());
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let mut images = Images::new();
+            for (file, newest) in wanted {
+                if images.contains_key(&file) {
+                    continue;
+                }
+                let read = store::image_path(&dir, &file).and_then(|path| std::fs::read(path).ok());
+                match read {
+                    Some(bytes) => {
+                        images.insert(file, Arc::from(bytes));
+                    }
+                    None if newest => {
+                        return Err(Outcome::Failed(Some(
+                            "An image of this message is missing from the data folder. Edit \
+                             the message and attach it again."
+                                .into(),
+                        )));
+                    }
+                    None => {}
+                }
+            }
+            Ok(images)
+        })
+        .await
 }
 
 /// The conversation to send: from where it was last trimmed, and trimmed further when it
@@ -2874,6 +3652,7 @@ async fn fit_context(
         chat_id,
         instructions,
         messages,
+        images,
     } = sent;
     let mut from = saved_from;
     // A few rounds: the first trim is an estimate from the count, the next one checks it.
@@ -2882,7 +3661,7 @@ async fn fit_context(
             .iter()
             .position(|m| from.is_none_or(|seq| m.seq >= seq))
             .unwrap_or(messages.len());
-        let history = history(instructions, &messages[start..]);
+        let history = history(instructions, &messages[start..], images);
         let Ok(Some((count, context))) = this.update(cx, |this, _| match &this.chats.server {
             ServerState::Ready {
                 server, context, ..
@@ -2911,6 +3690,11 @@ async fn fit_context(
                 if let Some(chat) = this.chats.list.iter_mut().find(|c| c.id == chat_id) {
                     chat.context_from = from;
                 }
+                // A saved reading starts where the chat started before; it shares nothing
+                // with the trimmed one.
+                if from != saved_from {
+                    this.forget_readings(move |chat, _| chat == chat_id, cx);
+                }
                 this.chats.context_used = Some((chat_id, tokens, context));
                 // The divider moves above the first message still sent.
                 if from != saved_from
@@ -2925,7 +3709,7 @@ async fn fit_context(
         }
         let kept: Vec<(i64, runtime::Turn)> = messages[start..]
             .iter()
-            .filter(|m| !m.content.trim().is_empty())
+            .filter(|m| sendable(m))
             .map(|m| {
                 let turn = runtime::Turn {
                     role: runtime_role(m.role),
@@ -3013,6 +3797,12 @@ async fn ensure_server(
                 done,
                 ..
             } if *loading == model_id => Ok(Some(done.clone())),
+            // The runtime is measuring a model's speed (ADR 0015).
+            _ if this.measuring().is_some() => Err(Outcome::Failed(Some(
+                "My models is measuring a model's speed. Send again when it is done, or stop \
+                 it there."
+                    .into(),
+            ))),
             // A reply to the local API runs on another model; it is not cut off (ADR 0012).
             ServerState::Ready {
                 model_id: running, ..
@@ -3051,6 +3841,29 @@ async fn ensure_server(
             });
             Err(Outcome::Cancelled)
         }
+    }
+}
+
+/// Loads `model_id` exactly as `launch` says, stopping whatever runs now, for measuring
+/// its speed (ADR 0015). The error is the reason, when there is one to tell.
+pub(crate) async fn load_as_given(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    model_id: i64,
+    launch: Launch,
+    cancel: &Cancel,
+) -> Result<(), Option<SharedString>> {
+    let done = this
+        .update(cx, |this, cx| {
+            this.start_server(model_id, (launch, None), cx)
+        })
+        .map_err(|_| None)?;
+    let stopped = cancel.cancelled();
+    futures::pin_mut!(stopped);
+    match futures::future::select(done, stopped).await {
+        Either::Left((Ok(StartEnd::Ready), _)) => Ok(()),
+        Either::Left((Ok(StartEnd::Failed(reason)), _)) => Err(reason),
+        Either::Left((Ok(StartEnd::Cancelled) | Err(_), _)) | Either::Right(((), _)) => Err(None),
     }
 }
 
@@ -3199,7 +4012,28 @@ mod tests {
             status,
             tokens_per_second: None,
             created_at: 0,
+            images: Vec::new(),
         }
+    }
+
+    #[test]
+    fn images_go_with_their_message_when_they_were_read() {
+        let file = |c: char| format!("{}.jpg", c.to_string().repeat(64));
+        let image = |c: char| store::ImageFile {
+            file: file(c),
+            width: 10,
+            height: 10,
+        };
+        let mut only_images = message(Role::User, "", Status::Done);
+        only_images.images = vec![image('a'), image('b')];
+        let read = HashMap::from([(file('a'), Arc::<[u8]>::from(&b"jpeg"[..]))]);
+        let sent = history(None, &[only_images.clone()], &read);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].images.len(), 1);
+        // A model that does not read images gets none, and an empty message stays out.
+        let sent = history(None, &[only_images], &HashMap::new());
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].images.is_empty());
     }
 
     #[test]
@@ -3213,6 +4047,7 @@ mod tests {
                 message(Role::Assistant, "Half a rep", Status::Cancelled),
                 message(Role::Assistant, "", Status::Streaming),
             ],
+            &HashMap::new(),
         );
         let text: Vec<&str> = sent.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(text, ["Hi", "Again", "Half a rep"]);
@@ -3262,6 +4097,7 @@ mod tests {
         let sent = history(
             Some("Answer in one word."),
             &[message(Role::User, "Hi", Status::Done)],
+            &HashMap::new(),
         );
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].role, runtime::Role::System);

@@ -171,6 +171,7 @@ impl Shell {
                 "Only this model. Changes apply the next time it loads; the memory bar above \
                  shows the new estimate.",
             ));
+        panel = panel.child(self.speed_section(id, cx));
         if !own.is_empty() {
             panel = panel.child(div().flex().child(text_button(
                 ("tune-reset", id as u64),

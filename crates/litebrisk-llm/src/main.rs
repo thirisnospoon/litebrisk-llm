@@ -2,16 +2,22 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod attachments;
 mod chat_page;
+mod chat_search;
 mod discover;
 mod folder_move;
 mod format;
+mod hf_account;
 mod icons;
 mod local_api;
 mod markdown_view;
 mod model_settings;
 mod models_page;
 mod picks;
+mod projects_page;
+mod readings;
+mod remote_page;
 mod report_page;
 mod runtime_page;
 mod shell;
@@ -30,7 +36,14 @@ use crate::shell::{Failure, Shell, Started, StartupError};
 
 actions!(
     shell,
-    [OpenSettings, NewChat, FocusNext, FocusPrevious, Escape]
+    [
+        OpenSettings,
+        NewChat,
+        FindChats,
+        FocusNext,
+        FocusPrevious,
+        Escape
+    ]
 );
 
 const FOLDER_PROBLEM: &str = "Litebrisk LLM cannot open its data folder";
@@ -110,6 +123,7 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new("ctrl-,", OpenSettings, None),
                 KeyBinding::new("ctrl-n", NewChat, None),
+                KeyBinding::new("ctrl-k", FindChats, None),
                 KeyBinding::new("tab", FocusNext, None),
                 KeyBinding::new("shift-tab", FocusPrevious, None),
                 KeyBinding::new("escape", Escape, None),

@@ -3,28 +3,28 @@ use crate::names::{encode, file_path_ok, is_split};
 
 #[test]
 fn search_results_keep_valid_public_repositories() {
-    let hits = parse_search(include_bytes!("search-sample.json")).unwrap();
+    let hits = parse_search(include_bytes!("search-sample.json"), PAGE).unwrap();
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].id.to_string(), "unsloth/Qwen3.8-27B-GGUF");
     assert_eq!(hits[0].license.as_deref(), Some("apache-2.0"));
     assert!(hits[0].downloads > 0);
 
     let odd = br#"[{"id":"../etc/x","downloads":1},{"id":"a/b","private":true},{"id":"ok/fine"}]"#;
-    let ids: Vec<_> = parse_search(odd)
+    let ids: Vec<_> = parse_search(odd, PAGE)
         .unwrap()
         .into_iter()
         .map(|h| h.id.to_string())
         .collect();
     assert_eq!(ids, ["ok/fine"]);
     assert!(matches!(
-        parse_search(b"{\"error\":1}"),
+        parse_search(b"{\"error\":1}", PAGE),
         Err(HubError::Unreadable)
     ));
 }
 
 #[test]
 fn the_tree_lists_single_file_models_with_their_hashes() {
-    let (files, split) = parse_tree(include_bytes!("tree-sample.json")).unwrap();
+    let Tree { files, split, .. } = parse_tree(include_bytes!("tree-sample.json")).unwrap();
     assert_eq!(split, 0);
     let names: Vec<_> = files.iter().map(RemoteFile::name).collect();
     assert_eq!(
@@ -54,21 +54,68 @@ fn parts_projectors_small_files_and_odd_paths_are_left_out() {
         {{"type":"file","path":"m-00001-of-00002.gguf","lfs":{a}}},
         {{"type":"file","path":"m-00002-of-00002.gguf","lfs":{a}}},
         {{"type":"file","path":"mmproj-F16.gguf","lfs":{a}}},
+        {{"type":"file","path":"Q4/imatrix_micro3.gguf","lfs":{a}}},
         {{"type":"file","path":"tiny.gguf","lfs":{small}}},
         {{"type":"file","path":"../evil.gguf","lfs":{a}}},
         {{"type":"file","path":"sub dir/evil.gguf","lfs":{a}}},
         {{"type":"file","path":"README.md","lfs":{a}}},
         {{"type":"file","path":"no-lfs.gguf"}},
+        {{"type":"file","path":"gated.gguf","lfs":{{"oid":"{stars}","size":{big}}}}},
         {{"type":"file","path":"Q4/model-Q4_K_M.gguf","lfs":{a}}}
         ]"#,
         a = lfs(big),
-        small = lfs(1000)
+        small = lfs(1000),
+        stars = "*".repeat(64)
     );
-    let (files, split) = parse_tree(tree.as_bytes()).unwrap();
+    let Tree {
+        files,
+        split,
+        hidden,
+        projectors,
+    } = parse_tree(tree.as_bytes()).unwrap();
     assert_eq!(split, 2);
+    assert_eq!(hidden, 1);
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "Q4/model-Q4_K_M.gguf");
     assert_eq!(files[0].name(), "model-Q4_K_M.gguf");
+    assert_eq!(projectors.len(), 1);
+    assert_eq!(projectors[0].path, "mmproj-F16.gguf");
+}
+
+#[test]
+fn the_projector_comes_from_the_models_folder() {
+    let file = |path: &str, size| RemoteFile {
+        path: path.to_owned(),
+        size,
+        sha256: [0; 32],
+    };
+    let repo = Repo {
+        id: RepoId::parse("a/b").unwrap(),
+        sha: "0".repeat(40),
+        license: None,
+        downloads: 0,
+        gated: false,
+        files: Vec::new(),
+        split: 0,
+        hidden: 0,
+        projectors: vec![
+            file("mmproj-Q8_0.gguf", 600),
+            file("mmproj-model-f16.gguf", 900),
+            file("mmproj-BF16.gguf", 900),
+            file("sub/mmproj-Q8_0.gguf", 600),
+        ],
+    };
+    let at_root = file("model-Q4_K_M.gguf", 5000);
+    assert_eq!(
+        repo.projector_for(&at_root).unwrap().path,
+        "mmproj-model-f16.gguf"
+    );
+    let in_sub = file("sub/model-Q4_K_M.gguf", 5000);
+    assert_eq!(
+        repo.projector_for(&in_sub).unwrap().path,
+        "sub/mmproj-Q8_0.gguf"
+    );
+    assert!(repo.projector_for(&file("other/m.gguf", 5000)).is_none());
 }
 
 #[test]
@@ -113,20 +160,25 @@ fn search_results_carry_size_and_kinds() {
         {"id":"a/Big-Uncensored-GGUF","downloads":5,"likes":1,"tags":["gguf","abliterated"],
          "pipeline_tag":"image-text-to-text","gguf":{"total":27000000000,"chat_template":"x"}},
         {"id":"b/Proj-GGUF","downloads":9,"tags":["gguf","code","reasoning"],"gguf":{"total":26000000}},
+        {"id":"f/Named-8B-GGUF","downloads":7,"gguf":{"total":461000000}},
         {"id":"c/Plain-GGUF","downloads":7},
         {"id":"d/Image-GGUF","downloads":7,"pipeline_tag":"text-to-image"},
-        {"id":"e/Voice-GGUF","downloads":7,"pipeline_tag":"text-to-speech"}
+        {"id":"e/Voice-GGUF","downloads":7,"pipeline_tag":"text-to-speech"},
+        {"id":"Qwen/Qwen3-Embedding-0.6B-GGUF","downloads":7},
+        {"id":"g/bge-Reranker-v2-GGUF","downloads":7}
     ]"#;
-    let hits = parse_search(json).unwrap();
+    let hits = parse_search(json, PAGE).unwrap();
     // Models that do not answer in text are not offered.
-    assert_eq!(hits.len(), 3);
+    assert_eq!(hits.len(), 4);
+    // The size in the name wins over Hugging Face's count of one file.
+    assert_eq!(hits[2].params, Some(8_000_000_000));
     assert_eq!(hits[0].params, Some(27_000_000_000));
     assert_eq!(hits[0].kinds, vec![Kind::Uncensored, Kind::Vision]);
     // A projector's count is not the model's.
     assert_eq!(hits[1].params, None);
     assert_eq!(hits[1].kinds, vec![Kind::Coding, Kind::Reasoning]);
-    assert_eq!(hits[2].params, None);
-    assert!(hits[2].kinds.is_empty());
+    assert_eq!(hits[3].params, None);
+    assert!(hits[3].kinds.is_empty());
 }
 
 #[test]
@@ -135,6 +187,7 @@ fn a_kind_with_several_tags_asks_once_per_tag_and_merges() {
         text: "qwen 3".into(),
         sort: Sort::Likes,
         kinds: vec![Kind::Uncensored, Kind::Vision],
+        limit: PAGE,
     };
     let urls = search_urls(&query);
     assert_eq!(urls.len(), 2);
@@ -151,6 +204,9 @@ fn a_kind_with_several_tags_asks_once_per_tag_and_merges() {
         license: None,
         params: None,
         kinds,
+        gated: false,
+        created: None,
+        updated: None,
     };
     let both = vec![Kind::Uncensored, Kind::Vision];
     let merged = merge(
@@ -164,4 +220,85 @@ fn a_kind_with_several_tags_asks_once_per_tag_and_merges() {
     );
     let ids: Vec<String> = merged.iter().map(|h| h.id.to_string()).collect();
     assert_eq!(ids, ["b/y", "a/x"]);
+}
+
+#[test]
+fn results_carry_dates_and_whether_an_account_is_needed() {
+    let json = br#"[
+        {"id":"a/New-GGUF","gated":"manual","createdAt":"2026-12-14T13:35:56.000Z",
+         "lastModified":"2026-12-14T13:36:27.000Z"},
+        {"id":"b/Old-GGUF","gated":false,"createdAt":"not a date"},
+        {"id":"c/More-GGUF"}
+    ]"#;
+    let hits = parse_search(json, 2).unwrap();
+    assert_eq!(hits.len(), 2, "no more than asked for");
+    assert!(hits[0].gated && !hits[1].gated);
+    assert_eq!(hits[0].updated, Some(1_797_255_387));
+    assert!(hits[0].created.is_some_and(|c| c < 1_797_255_387));
+    assert_eq!(hits[1].created, None);
+}
+
+#[test]
+fn newest_asks_by_creation_and_more_results_are_capped() {
+    let query = Query {
+        sort: Sort::Newest,
+        limit: 10_000,
+        ..Query::default()
+    };
+    let urls = search_urls(&query);
+    assert!(urls[0].contains("sort=createdAt"));
+    assert!(urls[0].contains(&format!("limit={MAX_RESULTS}&")));
+    assert!(urls[0].contains("expand[]=gated"));
+    for sort in Sort::ALL {
+        assert_eq!(Sort::from_key(sort.key()), Some(sort));
+    }
+    for kind in Kind::ALL {
+        assert_eq!(Kind::from_key(kind.key()), Some(kind));
+    }
+    assert_eq!(Sort::from_key("nope"), None);
+}
+
+#[test]
+fn sizes_in_names_are_read_and_versions_are_not() {
+    let b = |n: f64| Some((n * 1e9) as u64);
+    assert_eq!(params_in_name("Qwen3.8-27B-GGUF"), b(27.0));
+    assert_eq!(params_in_name("Qwen3.5-4B-GGUF"), b(4.0));
+    assert_eq!(params_in_name("Qwen3.5-0.8B-Artemis-GGUF"), b(0.8));
+    assert_eq!(params_in_name("Qwen4-35B-A3B-GGUF"), b(35.0));
+    assert_eq!(params_in_name("gemma-3-270m-it-GGUF"), Some(270_000_000));
+    assert_eq!(params_in_name("Llama-3.1-8B-Instruct-GGUF"), b(8.0));
+    assert_eq!(params_in_name("gpt-oss-20b-GGUF"), b(20.0));
+    for none in [
+        "Qwen3-GGUF",
+        "Model-Q4_K_M",
+        "Mixtral-8x7B-GGUF",
+        "Phi-4-mini-GGUF",
+        "x-4bit-GGUF",
+        "Qwen3-Instruct-2507-GGUF",
+        "huge-99999B",
+    ] {
+        assert_eq!(params_in_name(none), None, "{none}");
+    }
+}
+
+#[test]
+fn the_account_name_is_checked() {
+    assert_eq!(
+        parse_whoami(
+            br#"{"type":"user","name":"someone-1.x","auth":{"accessToken":{"role":"read"}}}"#
+        )
+        .unwrap(),
+        "someone-1.x"
+    );
+    for bad in [
+        &br#"{"name":""}"#[..],
+        br#"{"name":"a b"}"#,
+        br#"{"name":"<script>"}"#,
+        br#"{"type":"user"}"#,
+        b"not json",
+    ] {
+        assert!(matches!(parse_whoami(bad), Err(HubError::Unreadable)));
+    }
+    let long = format!(r#"{{"name":"{}"}}"#, "a".repeat(NAME_MAX + 1));
+    assert!(parse_whoami(long.as_bytes()).is_err());
 }

@@ -51,7 +51,15 @@ struct Request {
     #[serde(default)]
     tools: Option<Value>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default)]
     functions: Option<Value>,
+    #[serde(default)]
+    function_call: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +82,8 @@ struct InMessage {
     content: Option<Content>,
     #[serde(default)]
     tool_calls: Option<Value>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,9 +116,14 @@ pub(crate) struct Chat {
 pub(crate) fn parse(body: &[u8]) -> Result<Chat, String> {
     let request: Request =
         serde_json::from_slice(body).map_err(|e| format!("the request is not valid: {e}"))?;
-    if is_present(request.tools.as_ref()) || is_present(request.functions.as_ref()) {
-        return Err("tools and functions are not supported".into());
+    if is_present(request.functions.as_ref()) || is_present(request.function_call.as_ref()) {
+        return Err("functions and function_call are not supported; use tools".into());
     }
+    let mut budget = crate::tools::Budget::default();
+    let tools = match request.tools.as_ref().filter(|t| is_present(Some(t))) {
+        Some(tools) => Some(crate::tools::tools(tools, &mut budget)?),
+        None => None,
+    };
     if request.messages.is_empty() {
         return Err("`messages` is empty".into());
     }
@@ -121,12 +136,23 @@ pub(crate) fn parse(body: &[u8]) -> Result<Chat, String> {
             "system" | "developer" => "system",
             "user" => "user",
             "assistant" => "assistant",
-            "tool" | "function" => return Err("tool messages are not supported".into()),
+            "tool" => "tool",
+            "function" => return Err("function messages are not supported; use tools".into()),
             _ => return Err(format!("messages[{i}] has an unknown role")),
         };
-        if is_present(message.tool_calls.as_ref()) {
-            return Err("tool calls are not supported".into());
-        }
+        let calls = match message.tool_calls.as_ref().filter(|c| is_present(Some(c))) {
+            Some(_) if role != "assistant" => {
+                return Err(format!(
+                    "messages[{i}] has tool calls but is not the assistant's"
+                ));
+            }
+            Some(calls) => Some(crate::tools::openai_calls(calls)?),
+            None => None,
+        };
+        let call_id = match role {
+            "tool" => Some(crate::tools::call_id(message.tool_call_id.as_deref())?),
+            _ => None,
+        };
         let text = match message.content {
             None => String::new(),
             Some(Content::Text(text)) => text,
@@ -147,7 +173,14 @@ pub(crate) fn parse(body: &[u8]) -> Result<Chat, String> {
                 text
             }
         };
-        messages.push(json!({ "role": role, "content": text }));
+        let mut out = json!({ "role": role, "content": text });
+        if let Some(calls) = calls {
+            out["tool_calls"] = calls;
+        }
+        if let Some(id) = call_id {
+            out["tool_call_id"] = id.into();
+        }
+        messages.push(out);
     }
 
     let model = request
@@ -212,6 +245,26 @@ pub(crate) fn parse(body: &[u8]) -> Result<Chat, String> {
     }
     if let Some(seed) = request.seed {
         upstream.insert("seed".into(), seed.into());
+    }
+    if tools.is_none() && request.tool_choice.as_ref().is_some_and(|c| !c.is_null()) {
+        return Err("tool_choice needs tools".into());
+    }
+    if let Some((tools, names)) = tools {
+        if let Some(choice) = request.tool_choice.as_ref().filter(|c| !c.is_null()) {
+            upstream.insert(
+                "tool_choice".into(),
+                crate::tools::tool_choice(choice, &names)?,
+            );
+        }
+        upstream.insert("tools".into(), tools);
+        if let Some(parallel) = request.parallel_tool_calls {
+            upstream.insert("parallel_tool_calls".into(), parallel.into());
+        }
+    }
+    if let Some(format) = request.response_format.as_ref().filter(|f| !f.is_null())
+        && let Some(format) = crate::tools::response_format(format, &mut budget)?
+    {
+        upstream.insert("response_format".into(), format);
     }
     // What the runtime already read of the conversation is read again only where it changed.
     upstream.insert("cache_prompt".into(), true.into());

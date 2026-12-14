@@ -4,23 +4,31 @@
 //! are checked before they become part of a URL or a path.
 
 mod names;
+mod time;
 
 use std::future::Future;
 
 use net::{Cancel, Fetch, FetchError, Net};
 use serde::Deserialize;
 
-pub use names::{RepoId, file_name, quant};
+pub use names::{RepoId, file_name, params_in_name, quant};
 
 const API: &str = "https://huggingface.co/api/models";
-const SEARCH_LIMIT: usize = 50;
+/// Results per search at first; "Show more" asks for this many more each time, up to
+/// [`MAX_RESULTS`].
+pub const PAGE: usize = 50;
+pub const MAX_RESULTS: usize = 200;
 /// Hugging Face's own parameter count covers one file of the repository, sometimes the
 /// vision projector; below this it is that, not the model.
 const MIN_PARAMS: u64 = 100_000_000;
-const SEARCH_MAX: usize = 1024 * 1024;
+const SEARCH_MAX: usize = 4 * 1024 * 1024;
 const INFO_MAX: usize = 256 * 1024;
+const WHOAMI_MAX: usize = 64 * 1024;
+const NAME_MAX: usize = 96;
 const TREE_MAX: usize = 2 * 1024 * 1024;
 const TREE_ENTRIES: usize = 1000;
+/// A repository lists a handful of projectors at most; more is not a repository to trust.
+const MAX_PROJECTORS: usize = 16;
 /// Smaller files are not models: test files, vocabularies, adapters.
 const MIN_MODEL_BYTES: u64 = 16 * 1024 * 1024;
 /// Most headers fit; long vocabularies need more, up to the reader's own limit.
@@ -34,6 +42,8 @@ pub enum HubError {
     Unreadable,
     #[error("Hugging Face has no such model")]
     NotFound,
+    #[error("Hugging Face did not accept the token")]
+    Refused,
 }
 
 /// A search result.
@@ -43,11 +53,16 @@ pub struct Hit {
     pub downloads: u64,
     pub likes: u64,
     pub license: Option<String>,
-    /// Parameters, as Hugging Face counts them; for the size shown and the size filter,
-    /// never for the verdict.
+    /// Parameters, as the repository's name gives them or else as Hugging Face counts them;
+    /// for the size shown and the size filter, never for the verdict.
     pub params: Option<u64>,
     /// What the model is marked as.
     pub kinds: Vec<Kind>,
+    /// Needs a Hugging Face account and the author's approval.
+    pub gated: bool,
+    /// When the repository was created and last changed, in seconds since 1970.
+    pub created: Option<i64>,
+    pub updated: Option<i64>,
 }
 
 /// The order of results.
@@ -57,15 +72,34 @@ pub enum Sort {
     Downloads,
     Trending,
     Likes,
+    /// Created most recently.
+    Newest,
 }
 
 impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Downloads, Sort::Trending, Sort::Likes, Sort::Newest];
+
     fn param(self) -> &'static str {
         match self {
             Sort::Downloads => "downloads",
             Sort::Trending => "trendingScore",
             Sort::Likes => "likes",
+            Sort::Newest => "createdAt",
         }
+    }
+
+    /// A stable name, for remembering the choice.
+    pub fn key(self) -> &'static str {
+        match self {
+            Sort::Downloads => "downloads",
+            Sort::Trending => "trending",
+            Sort::Likes => "likes",
+            Sort::Newest => "newest",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Sort> {
+        Sort::ALL.into_iter().find(|s| s.key() == key)
     }
 }
 
@@ -89,6 +123,21 @@ impl Kind {
         Kind::Vision,
         Kind::Roleplay,
     ];
+
+    /// A stable name, for remembering the choice.
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Uncensored => "uncensored",
+            Kind::Coding => "coding",
+            Kind::Reasoning => "reasoning",
+            Kind::Vision => "vision",
+            Kind::Roleplay => "roleplay",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.key() == key)
+    }
 
     /// The tags that mark it; any one is enough.
     fn tags(self) -> &'static [&'static str] {
@@ -114,13 +163,32 @@ impl Kind {
 }
 
 /// What to search for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     /// Words in the repository name; blank for all.
     pub text: String,
     pub sort: Sort,
     /// Results must be marked as all of these.
     pub kinds: Vec<Kind>,
+    /// How many results to ask for, from [`PAGE`] to [`MAX_RESULTS`].
+    pub limit: usize,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            sort: Sort::default(),
+            kinds: Vec::new(),
+            limit: PAGE,
+        }
+    }
+}
+
+impl Query {
+    fn limit(&self) -> usize {
+        self.limit.clamp(1, MAX_RESULTS)
+    }
 }
 
 /// A repository at one commit, with the model files the app can download.
@@ -137,6 +205,30 @@ pub struct Repo {
     pub files: Vec<RemoteFile>,
     /// Models split into parts, which the app cannot download yet.
     pub split: usize,
+    /// Model files whose hash Hugging Face hides, as it does in a gated repository from an
+    /// account that may not download it: without the hash a download cannot be pinned.
+    pub hidden: usize,
+    /// Projectors, the files that let a model read images (ADR 0014).
+    pub projectors: Vec<RemoteFile>,
+}
+
+impl Repo {
+    /// The projector to download with `file`: one in the same folder, as the app looks for
+    /// it there, F16 first (see [`gguf::projector_preference`]).
+    pub fn projector_for(&self, file: &RemoteFile) -> Option<&RemoteFile> {
+        let folder = |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+        let here = folder(&file.path);
+        self.projectors
+            .iter()
+            .filter(|p| folder(&p.path) == here)
+            .min_by(|a, b| {
+                (gguf::projector_preference(a.name()), a.size, &a.path).cmp(&(
+                    gguf::projector_preference(b.name()),
+                    b.size,
+                    &b.path,
+                ))
+            })
+    }
 }
 
 /// A model file at one commit, with the size and SHA-256 Hugging Face lists for it.
@@ -175,7 +267,7 @@ pub fn search(
     async move {
         let mut hits = Vec::new();
         for answer in answers {
-            hits.extend(parse_search(&answer.await?)?);
+            hits.extend(parse_search(&answer.await?, query.limit())?);
         }
         Ok(merge(hits, &query))
     }
@@ -183,9 +275,11 @@ pub fn search(
 
 fn search_urls(query: &Query) -> Vec<String> {
     let mut base = format!(
-        "{API}?filter=gguf&sort={}&direction=-1&limit={SEARCH_LIMIT}\
-         &expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=tags&expand[]=pipeline_tag",
-        query.sort.param()
+        "{API}?filter=gguf&sort={}&direction=-1&limit={}\
+         &expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=tags&expand[]=pipeline_tag\
+         &expand[]=gated&expand[]=createdAt&expand[]=lastModified",
+        query.sort.param(),
+        query.limit()
     );
     let text = query.text.trim();
     if !text.is_empty() {
@@ -222,10 +316,11 @@ fn merge(hits: Vec<Hit>, query: &Query) -> Vec<Hit> {
     match query.sort {
         Sort::Downloads => hits.sort_by_key(|h| std::cmp::Reverse(h.downloads)),
         Sort::Likes => hits.sort_by_key(|h| std::cmp::Reverse(h.likes)),
+        Sort::Newest => hits.sort_by_key(|h| std::cmp::Reverse(h.created)),
         // Trending has no number in the answer; each request is in order already.
         Sort::Trending => {}
     }
-    hits.truncate(SEARCH_LIMIT);
+    hits.truncate(query.limit());
     hits
 }
 
@@ -244,7 +339,12 @@ pub fn repo(
         let info = parse_info(&fetch(&net, info_url, INFO_MAX, &cancel).await?)?;
         let tree_url = format!("{API}/{id}/tree/{}?recursive=true", info.sha);
         let tree = fetch(&net, tree_url, TREE_MAX, &cancel).await?;
-        let (files, split) = parse_tree(&tree)?;
+        let Tree {
+            files,
+            split,
+            hidden,
+            projectors,
+        } = parse_tree(&tree)?;
         Ok(Repo {
             id,
             sha: info.sha,
@@ -253,6 +353,8 @@ pub fn repo(
             gated: info.gated,
             files,
             split,
+            hidden,
+            projectors,
         })
     }
 }
@@ -329,10 +431,45 @@ fn fetch(
         answer.await.map_err(|e| {
             if e.is_not_found() {
                 HubError::NotFound
+            } else if e.is_refused() {
+                HubError::Refused
             } else {
                 HubError::Fetch(e)
             }
         })
+    }
+}
+
+/// The account the token set in `net` belongs to (ADR 0013).
+pub fn whoami(
+    net: &Net,
+    cancel: &Cancel,
+) -> impl Future<Output = Result<String, HubError>> + use<> {
+    let answer = fetch(
+        net,
+        "https://huggingface.co/api/whoami-v2".to_owned(),
+        WHOAMI_MAX,
+        cancel,
+    );
+    async move { parse_whoami(&answer.await?) }
+}
+
+fn parse_whoami(bytes: &[u8]) -> Result<String, HubError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        name: String,
+    }
+    let raw: Raw = serde_json::from_slice(bytes).map_err(|_| HubError::Unreadable)?;
+    let ok = !raw.name.is_empty()
+        && raw.name.len() <= NAME_MAX
+        && raw
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if ok {
+        Ok(raw.name)
+    } else {
+        Err(HubError::Unreadable)
     }
 }
 
@@ -343,7 +480,7 @@ fn license(tags: &[String]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_search(bytes: &[u8]) -> Result<Vec<Hit>, HubError> {
+fn parse_search(bytes: &[u8], limit: usize) -> Result<Vec<Hit>, HubError> {
     #[derive(Deserialize)]
     struct Gguf {
         total: Option<u64>,
@@ -361,20 +498,34 @@ fn parse_search(bytes: &[u8]) -> Result<Vec<Hit>, HubError> {
         private: bool,
         pipeline_tag: Option<String>,
         gguf: Option<Gguf>,
+        #[serde(default)]
+        gated: serde_json::Value,
+        #[serde(rename = "createdAt")]
+        created_at: Option<String>,
+        #[serde(rename = "lastModified")]
+        last_modified: Option<String>,
     }
     let entries: Vec<Entry> = serde_json::from_slice(bytes).map_err(|_| HubError::Unreadable)?;
     Ok(entries
         .into_iter()
-        .take(SEARCH_LIMIT)
-        .filter(|e| !e.private && chats(e.pipeline_tag.as_deref()))
+        .take(limit)
+        .filter(|e| !e.private && chats(e.pipeline_tag.as_deref()) && !retrieval_only(&e.id))
         .filter_map(|e| {
+            let id = RepoId::parse(&e.id)?;
+            // Hugging Face counts one file of the repository, at times the vision
+            // projector: the size the author put in the name is the better guide.
+            let params = params_in_name(id.name())
+                .or_else(|| e.gguf.and_then(|g| g.total).filter(|n| *n >= MIN_PARAMS));
             Some(Hit {
-                id: RepoId::parse(&e.id)?,
+                id,
                 downloads: e.downloads,
                 likes: e.likes,
                 license: license(&e.tags),
-                params: e.gguf.and_then(|g| g.total).filter(|n| *n >= MIN_PARAMS),
+                params,
                 kinds: Kind::of(&e.tags, e.pipeline_tag.as_deref()),
+                gated: is_gated(&e.gated),
+                created: e.created_at.as_deref().and_then(time::parse),
+                updated: e.last_modified.as_deref().and_then(time::parse),
             })
         })
         .collect())
@@ -390,6 +541,21 @@ fn chats(pipeline: Option<&str>) -> bool {
             "text-generation" | "image-text-to-text" | "conversational" | "text2text-generation"
         )
     )
+}
+
+/// `false` when anyone may download; "auto" or "manual" when an account is needed.
+fn is_gated(value: &serde_json::Value) -> bool {
+    !matches!(
+        value,
+        serde_json::Value::Bool(false) | serde_json::Value::Null
+    )
+}
+
+/// Embedding and reranking models turn text into numbers for search; they do not write.
+/// Their repositories are often untagged, but say so in the name.
+fn retrieval_only(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.contains("embedding") || id.contains("reranker")
 }
 
 struct Info {
@@ -424,17 +590,20 @@ fn parse_info(bytes: &[u8]) -> Result<Info, HubError> {
     }
     Ok(Info {
         sha: raw.sha.to_ascii_lowercase(),
-        gated: raw.private
-            || !matches!(
-                raw.gated,
-                serde_json::Value::Bool(false) | serde_json::Value::Null
-            ),
+        gated: raw.private || is_gated(&raw.gated),
         license: license(&raw.tags),
         downloads: raw.downloads,
     })
 }
 
-fn parse_tree(bytes: &[u8]) -> Result<(Vec<RemoteFile>, usize), HubError> {
+struct Tree {
+    files: Vec<RemoteFile>,
+    split: usize,
+    hidden: usize,
+    projectors: Vec<RemoteFile>,
+}
+
+fn parse_tree(bytes: &[u8]) -> Result<Tree, HubError> {
     #[derive(Deserialize)]
     struct Entry {
         #[serde(rename = "type")]
@@ -451,13 +620,29 @@ fn parse_tree(bytes: &[u8]) -> Result<(Vec<RemoteFile>, usize), HubError> {
     let entries: Vec<Entry> = serde_json::from_slice(bytes).map_err(|_| HubError::Unreadable)?;
     let mut files = Vec::new();
     let mut split = 0;
+    let mut hidden = 0;
+    let mut projectors = Vec::new();
     for entry in entries.into_iter().take(TREE_ENTRIES) {
         if entry.kind != "file" || !names::file_path_ok(&entry.path) {
             continue;
         }
         let Some(lfs) = entry.lfs else { continue };
         let name = file_name(&entry.path).to_ascii_lowercase();
-        if name.contains("mmproj") || lfs.size < MIN_MODEL_BYTES {
+        if gguf::is_projector_name(&name) {
+            if let Some(sha256) = names::sha256(&lfs.oid)
+                && lfs.size > 0
+                && projectors.len() < MAX_PROJECTORS
+            {
+                projectors.push(RemoteFile {
+                    path: entry.path,
+                    size: lfs.size,
+                    sha256,
+                });
+            }
+            continue;
+        }
+        // Vision projectors and importance matrices are GGUF files too, but not models.
+        if name.contains("mmproj") || name.contains("imatrix") || lfs.size < MIN_MODEL_BYTES {
             continue;
         }
         if names::is_split(&name) {
@@ -465,6 +650,9 @@ fn parse_tree(bytes: &[u8]) -> Result<(Vec<RemoteFile>, usize), HubError> {
             continue;
         }
         let Some(sha256) = names::sha256(&lfs.oid) else {
+            if !lfs.oid.is_empty() && lfs.oid.bytes().all(|b| b == b'*') {
+                hidden += 1;
+            }
             continue;
         };
         files.push(RemoteFile {
@@ -474,7 +662,12 @@ fn parse_tree(bytes: &[u8]) -> Result<(Vec<RemoteFile>, usize), HubError> {
         });
     }
     files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    Ok((files, split))
+    Ok(Tree {
+        files,
+        split,
+        hidden,
+        projectors,
+    })
 }
 
 #[cfg(test)]

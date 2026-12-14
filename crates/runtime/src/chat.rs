@@ -70,10 +70,51 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// JPEG images, sent after the text when the model reads images (ADR 0014).
+    pub images: Vec<Arc<[u8]>>,
+}
+
+impl Message {
+    pub fn text(role: Role, content: String) -> Self {
+        Self {
+            role,
+            content,
+            images: Vec::new(),
+        }
+    }
+}
+
+/// Plain text as a string; with images, the OpenAI form: a list of parts, the text first,
+/// then each image as a `data:` URL, so the runtime reads bytes and never a path or address.
+impl Serialize for Message {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine;
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("role", &self.role)?;
+        if self.images.is_empty() {
+            map.serialize_entry("content", &self.content)?;
+        } else {
+            let mut parts = Vec::with_capacity(self.images.len() + 1);
+            if !self.content.is_empty() {
+                parts.push(serde_json::json!({ "type": "text", "text": self.content }));
+            }
+            for image in &self.images {
+                let data = base64::engine::general_purpose::STANDARD.encode(image);
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/jpeg;base64,{data}") },
+                }));
+            }
+            map.serialize_entry("content", &parts)?;
+        }
+        map.end()
+    }
 }
 
 /// A piece of the reply as it arrives.
@@ -108,13 +149,15 @@ pub enum ChatError {
     Incomplete,
     #[error(transparent)]
     Local(#[from] LocalError),
+    #[error(transparent)]
+    Remote(#[from] net::RemoteError),
 }
 
 #[derive(Debug, Default)]
-struct State {
-    finish: Option<Finished>,
+pub(crate) struct State {
+    pub(crate) finish: Option<Finished>,
     done: bool,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 /// Asks the server for a reply to `messages`. `on_delta` gets each piece on the network
@@ -196,11 +239,13 @@ fn request(messages: &[Message], sampling: Sampling) -> Request<'_> {
 }
 
 /// One line of the event stream. Returns `false` once the stream is over.
-fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta)) -> bool {
-    let Some(data) = line.strip_prefix(b"data: ") else {
+pub(crate) fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta)) -> bool {
+    // `data:` may or may not be followed by a space.
+    let Some(data) = line.strip_prefix(b"data:") else {
         // Blank separators and comments.
         return true;
     };
+    let data = data.trim_ascii();
     if data == b"[DONE]" {
         state.done = true;
         return false;
@@ -209,7 +254,7 @@ fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta)) -> bool 
         state.error = Some("the runtime sent a reply that could not be read".into());
         return false;
     };
-    if let Some(error) = event.get("error") {
+    if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -261,10 +306,7 @@ mod tests {
 
     #[test]
     fn thinking_goes_to_the_template_and_nothing_is_sent_by_default() {
-        let messages = [Message {
-            role: Role::User,
-            content: "Hi".into(),
-        }];
+        let messages = [Message::text(Role::User, "Hi".into())];
         let at = |temperature, thinking| {
             let r = request(
                 &messages,
@@ -405,11 +447,23 @@ mod tests {
 
     #[test]
     fn messages_serialize_as_the_api_expects() {
-        let json = serde_json::to_string(&Message {
-            role: Role::User,
-            content: "Привет".into(),
-        })
-        .unwrap();
+        let json = serde_json::to_string(&Message::text(Role::User, "Привет".into())).unwrap();
         assert_eq!(json, r#"{"role":"user","content":"Привет"}"#);
+        let with_image = Message {
+            role: Role::User,
+            content: "What is it?".into(),
+            images: vec![Arc::from(&b"\xff\xd8jpeg"[..])],
+        };
+        let value = serde_json::to_value(&with_image).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "What is it?" },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9hqcGVn" } },
+                ],
+            })
+        );
     }
 }

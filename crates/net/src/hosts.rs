@@ -6,6 +6,8 @@ pub struct Hosts {
     start: &'static [&'static str],
     redirect_suffixes: &'static [&'static str],
     https_only: bool,
+    /// The one host a token is sent to (ADR 0013), never a host it redirects to.
+    token_host: Option<&'static str>,
 }
 
 impl Hosts {
@@ -14,6 +16,7 @@ impl Hosts {
         start: &["github.com", "huggingface.co"],
         redirect_suffixes: &[".githubusercontent.com", ".huggingface.co", ".hf.co"],
         https_only: true,
+        token_host: Some("huggingface.co"),
     };
 
     /// Plain HTTP on the loopback address, for tests against a local server.
@@ -21,6 +24,7 @@ impl Hosts {
         start: &["127.0.0.1"],
         redirect_suffixes: &[],
         https_only: false,
+        token_host: Some("127.0.0.1"),
     };
 
     pub(crate) fn may_start_at(&self, url: &Url) -> bool {
@@ -36,6 +40,11 @@ impl Hosts {
                         .iter()
                         .any(|suffix| h.ends_with(suffix) && h.len() > suffix.len())
                 }))
+    }
+
+    /// Whether a request to `url` carries the token.
+    pub(crate) fn takes_token(&self, url: &Url) -> bool {
+        self.may_start_at(url) && url.host_str().is_some() && url.host_str() == self.token_host
     }
 
     fn scheme_ok(&self, url: &Url) -> bool {
@@ -63,6 +72,17 @@ mod tests {
         assert!(!h.may_start_at(&url("https://github.com.evil.example/x")));
         assert!(!h.may_start_at(&url("https://objects.githubusercontent.com/x")));
         assert!(!h.may_start_at(&url("https://127.0.0.1/x")));
+    }
+
+    #[test]
+    fn only_hugging_face_itself_gets_the_token() {
+        let h = Hosts::APP;
+        assert!(h.takes_token(&url("https://huggingface.co/api/whoami-v2")));
+        assert!(!h.takes_token(&url("http://huggingface.co/api/whoami-v2")));
+        assert!(!h.takes_token(&url("https://cas-bridge.xethub.hf.co/x")));
+        assert!(!h.takes_token(&url("https://cdn-lfs.huggingface.co/x")));
+        assert!(!h.takes_token(&url("https://github.com/x")));
+        assert!(!h.takes_token(&url("https://huggingface.co.evil.example/x")));
     }
 
     #[test]

@@ -78,6 +78,30 @@ impl Estimate {
             .fold(0u64, |sum, d| sum.saturating_add(d.usage.total()))
     }
 
+    /// Adds a projector of `bytes` (ADR 0014) where llama-server puts it: on the graphics
+    /// card the model uses, or in system memory when it uses none. The planner does not
+    /// count projectors, so this is the file's size; its working buffers are not known
+    /// before it loads.
+    pub fn add_projector(&mut self, bytes: u64) {
+        let at = self
+            .devices
+            .iter()
+            .position(|d| matches!(d.device, Device::Gpu(_)) && d.usage.weights > 0)
+            .or_else(|| self.devices.iter().position(|d| d.device == Device::Host));
+        let at = match at {
+            Some(at) => at,
+            None => {
+                self.devices.push(DeviceUsage {
+                    device: Device::Host,
+                    usage: Usage::default(),
+                });
+                self.devices.len() - 1
+            }
+        };
+        let weights = &mut self.devices[at].usage.weights;
+        *weights = weights.saturating_add(bytes);
+    }
+
     pub fn uses_gpu(&self) -> bool {
         self.devices
             .iter()
@@ -304,6 +328,46 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn a_projector_goes_with_the_model() {
+        let gpu = Device::Gpu("Vulkan0".into());
+        let mut on_card = Estimate {
+            context: 4096,
+            wanted: 4096,
+            placement: Placement::Whole,
+            devices: vec![
+                DeviceUsage {
+                    device: Device::Host,
+                    usage: usage(10, 0, 5),
+                },
+                DeviceUsage {
+                    device: gpu,
+                    usage: usage(500, 90, 20),
+                },
+            ],
+        };
+        on_card.add_projector(100 * MIB);
+        assert_eq!(on_card.devices[1].usage.weights, 600 * MIB);
+        assert_eq!(on_card.devices[0].usage.weights, 10 * MIB);
+
+        let mut on_processor = Estimate {
+            devices: vec![DeviceUsage {
+                device: Device::Host,
+                usage: usage(500, 90, 20),
+            }],
+            ..on_card.clone()
+        };
+        on_processor.add_projector(100 * MIB);
+        assert_eq!(on_processor.devices[0].usage.weights, 600 * MIB);
+
+        let mut empty = Estimate {
+            devices: Vec::new(),
+            ..on_card
+        };
+        empty.add_projector(100 * MIB);
+        assert_eq!(empty.host().weights, 100 * MIB);
+    }
 
     fn usage(weights: u64, context: u64, compute: u64) -> Usage {
         Usage {

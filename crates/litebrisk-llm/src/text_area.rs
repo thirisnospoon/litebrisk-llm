@@ -94,6 +94,14 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Submitted;
 
+/// The text changed by typing, pasting, cutting or a finished composition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Edited;
+
+/// Paste found an image and no text on the clipboard: its bytes, PNG, JPEG or GIF.
+#[derive(Debug, Clone)]
+pub(crate) struct PastedImage(pub(crate) Vec<u8>);
+
 pub(crate) struct TextArea {
     focus: FocusHandle,
     text: String,
@@ -115,6 +123,8 @@ pub(crate) struct TextArea {
 }
 
 impl EventEmitter<Submitted> for TextArea {}
+impl EventEmitter<Edited> for TextArea {}
+impl EventEmitter<PastedImage> for TextArea {}
 
 impl TextArea {
     pub(crate) fn new(placeholder: SharedString, theme: Theme, cx: &mut Context<Self>) -> Self {
@@ -352,8 +362,16 @@ impl TextArea {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
             self.insert(&text, window, cx);
+        } else if let Some(image) = item.entries().iter().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(image.bytes().to_vec()),
+            gpui::ClipboardEntry::String(_) => None,
+        }) {
+            cx.emit(PastedImage(image));
         }
     }
 
@@ -478,6 +496,7 @@ impl EntityInputHandler for TextArea {
         self.selection = inserted.end..inserted.end;
         self.reversed = false;
         self.marked = None;
+        cx.emit(Edited);
         cx.notify();
     }
 

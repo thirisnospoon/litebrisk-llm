@@ -27,6 +27,9 @@ thread.
   redirects, a 2 s connect timeout, and an address that is always `127.0.0.1`; callers
   pick only the port. A streamed answer is read in lines of at most 1 MB, and an error
   answer keeps at most 4 KB for its message.
+- Servers the user added in Settings > Remote servers (ADR 0016) are the one exception to
+  the host list: a third client reaches only the address the user typed, follows no
+  redirects, and is refused by Work offline like the rest.
 
 ### Downloads
 
@@ -79,4 +82,6 @@ The network is hostile. A changed or substituted file is caught by the pinned ha
 comes with the app, not from the server. Responses are bounded by the pinned size. A
 redirect to an unexpected host stops the request, so a compromised redirect cannot send the
 app to a tracker or a local address. Requests carry no user data: the URL names a public
-file, and there are no cookies, tokens or identifiers.
+file, and there are no cookies or identifiers. The one exception is a Hugging Face token
+the user chose to add (ADR 0013), sent to `huggingface.co` itself and never to a host it
+redirects to.

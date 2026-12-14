@@ -32,8 +32,12 @@ pub struct Launch {
     pub context: u32,
     /// Keep everything on the processor (`-dev none`).
     pub cpu_only: bool,
+    /// The file that lets the model read images (ADR 0014).
+    pub projector: Option<PathBuf>,
     /// Where the key file is written for the moment the server needs it.
     pub key_dir: PathBuf,
+    /// Where slots may be saved (ADR 0019); `None` turns saving off.
+    pub readings_dir: Option<PathBuf>,
 }
 
 /// A running server. Dropping it ends the process.
@@ -44,6 +48,7 @@ pub struct Server {
     port: u16,
     key: String,
     on_processor: bool,
+    reads_images: bool,
     buffers: Arc<Mutex<Buffers>>,
 }
 
@@ -88,6 +93,11 @@ impl Server {
         self.on_processor
     }
 
+    /// Whether the model was loaded with its projector and so reads images.
+    pub fn reads_images(&self) -> bool {
+        self.reads_images
+    }
+
     /// What the model takes on each device, measured by llama.cpp while it loaded: system
     /// memory first, then each graphics card. Empty if the log reported no buffers.
     pub fn measured(&self) -> Vec<DeviceUsage> {
@@ -116,26 +126,53 @@ pub fn start(
     let net = net.clone();
     let cancel = cancel.clone();
     async move {
-        // A port taken between picking it and the server binding it makes the server exit at
-        // once; one more try with another port covers that.
-        let first = match start_once(&net, &launch, &cancel).await {
-            Err(StartError::Exited(exited)) if exited.log.iter().any(|l| l.contains("bind")) => {
-                start_once(&net, &launch, &cancel).await
-            }
-            other => other,
-        };
-        // A graphics driver that lists a device and then fails to load the model onto it:
-        // the processor can still run it (ADR 0009).
-        match first {
-            Err(StartError::Exited(_)) if !launch.cpu_only => {
-                let on_processor = Launch {
-                    cpu_only: true,
+        let mut launch = launch;
+        // The runtime refuses to start with a save folder that does not exist; without one
+        // it only cannot save readings.
+        if let Some(dir) = &launch.readings_dir
+            && std::fs::create_dir_all(dir).is_err()
+        {
+            launch.readings_dir = None;
+        }
+        match start_on_any(&net, &launch, &cancel).await {
+            // A projector this runtime cannot load: the model still answers in text
+            // (ADR 0014).
+            Err(StartError::Exited(_)) if launch.projector.is_some() => {
+                let text_only = Launch {
+                    projector: None,
                     ..launch.clone()
                 };
-                start_once(&net, &on_processor, &cancel).await
+                start_on_any(&net, &text_only, &cancel).await
             }
             other => other,
         }
+    }
+}
+
+async fn start_on_any(
+    net: &Net,
+    launch: &Launch,
+    cancel: &Cancel,
+) -> Result<(Server, oneshot::Receiver<Exited>), StartError> {
+    // A port taken between picking it and the server binding it makes the server exit at
+    // once; one more try with another port covers that.
+    let first = match start_once(net, launch, cancel).await {
+        Err(StartError::Exited(exited)) if exited.log.iter().any(|l| l.contains("bind")) => {
+            start_once(net, launch, cancel).await
+        }
+        other => other,
+    };
+    // A graphics driver that lists a device and then fails to load the model onto it:
+    // the processor can still run it (ADR 0009).
+    match first {
+        Err(StartError::Exited(_)) if !launch.cpu_only => {
+            let on_processor = Launch {
+                cpu_only: true,
+                ..launch.clone()
+            };
+            start_once(net, &on_processor, cancel).await
+        }
+        other => other,
     }
 }
 
@@ -250,6 +287,7 @@ async fn spawn_and_wait(
             port,
             key,
             on_processor: launch.cpu_only,
+            reads_images: launch.projector.is_some(),
             buffers,
         },
         exit_rx,
@@ -284,6 +322,18 @@ fn arguments(launch: &Launch, port: u16, key_file: &Path) -> Vec<OsString> {
     if launch.cpu_only {
         add("-dev");
         add("none");
+    }
+    if launch.projector.is_some() && launch.cpu_only {
+        // The projector picks a graphics card on its own otherwise.
+        add("--no-mmproj-offload");
+    }
+    if let Some(projector) = &launch.projector {
+        args.push("--mmproj".into());
+        args.push(projector.clone().into());
+    }
+    if let Some(dir) = &launch.readings_dir {
+        args.push("--slot-save-path".into());
+        args.push(dir.into());
     }
     args.push("--api-key-file".into());
     args.push(key_file.into());
@@ -332,8 +382,52 @@ mod tests {
             model_size: 1 << 30,
             context: 4096,
             cpu_only: false,
+            projector: None,
             key_dir: r"C:\data".into(),
+            readings_dir: None,
         }
+    }
+
+    #[test]
+    fn readings_are_saved_only_where_the_app_says() {
+        let flags = |launch: &Launch| -> Vec<String> {
+            arguments(launch, 5000, Path::new(r"C:\data\server.key"))
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!flags(&launch()).iter().any(|a| a == "--slot-save-path"));
+        let with = Launch {
+            readings_dir: Some(r"C:\data\readings".into()),
+            ..launch()
+        };
+        let args = flags(&with);
+        let at = args.iter().position(|a| a == "--slot-save-path").unwrap();
+        assert_eq!(args[at + 1], r"C:\data\readings");
+    }
+
+    #[test]
+    fn a_projector_is_passed_and_kept_on_the_processor_with_the_model() {
+        let flags = |launch: &Launch| -> Vec<String> {
+            arguments(launch, 5000, Path::new(r"C:\data\server.key"))
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!flags(&launch()).iter().any(|a| a.contains("mmproj")));
+        let with = Launch {
+            projector: Some(r"C:\models\mmproj-F16.gguf".into()),
+            ..launch()
+        };
+        let args = flags(&with);
+        let at = args.iter().position(|a| a == "--mmproj").unwrap();
+        assert_eq!(args[at + 1], r"C:\models\mmproj-F16.gguf");
+        assert!(!args.iter().any(|a| a == "--no-mmproj-offload"));
+        let cpu = Launch {
+            cpu_only: true,
+            ..with
+        };
+        assert!(flags(&cpu).iter().any(|a| a == "--no-mmproj-offload"));
     }
 
     #[test]

@@ -6,9 +6,11 @@
 //! names.
 
 mod chat;
+mod compat;
 mod serve;
 #[cfg(test)]
 mod tests;
+mod tools;
 
 use std::net::{Ipv4Addr, TcpListener};
 
@@ -19,6 +21,8 @@ pub use chat::model_ids;
 
 /// The port until the user picks another.
 pub const DEFAULT_PORT: u16 = 12345;
+/// The port programs of the keyless style assume (ADR 0017).
+pub const COMPAT_PORT: u16 = 11434;
 
 /// What the API needs from the app. Each request carries the channel for its answer; an
 /// answer that is never sent fails the request.
@@ -40,6 +44,12 @@ pub struct ModelEntry {
     pub id: String,
     /// When it was added, in seconds since 1970.
     pub created: i64,
+    pub size_bytes: u64,
+    /// From the GGUF header, when it says.
+    pub architecture: Option<String>,
+    pub size_label: Option<String>,
+    pub quantization: Option<String>,
+    pub context_length: Option<u32>,
 }
 
 /// The runtime, lent to one request. Dropping it gives it back, which the app learns from
@@ -126,6 +136,26 @@ pub fn start(
     asks: mpsc::UnboundedSender<Ask>,
 ) -> Result<Listening, StartError> {
     let Config { port, key } = config;
+    listen(net, port, Some(key), serve::Dialect::OpenAi, asks)
+}
+
+/// Takes `port` on 127.0.0.1 ([`COMPAT_PORT`] in the app) and serves the keyless style
+/// (ADR 0017).
+pub fn start_compat(
+    net: &Net,
+    port: u16,
+    asks: mpsc::UnboundedSender<Ask>,
+) -> Result<Listening, StartError> {
+    listen(net, port, None, serve::Dialect::Compat, asks)
+}
+
+fn listen(
+    net: &Net,
+    port: u16,
+    key: Option<String>,
+    dialect: serve::Dialect,
+    asks: mpsc::UnboundedSender<Ask>,
+) -> Result<Listening, StartError> {
     let listener =
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| StartError::Port {
             port,
@@ -143,7 +173,7 @@ pub fn start(
         .map_err(|e| StartError::Unavailable(e.to_string()))?
         .port();
     let stop = Cancel::new();
-    let shared = serve::Shared::new(net.clone(), port, key, asks, stop.clone());
+    let shared = serve::Shared::new(net.clone(), port, key, dialect, asks, stop.clone());
     net.spawn(serve::run(listener, shared))
         .map_err(StartError::Unavailable)?;
     Ok(Listening { port, stop })

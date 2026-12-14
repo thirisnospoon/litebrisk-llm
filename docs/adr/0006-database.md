@@ -138,6 +138,70 @@ A move of the data folder (ADR 0005) copies the database with `VACUUM INTO`, on 
 thread, so the copy is consistent; the models inside the old folder are then listed at
 their place in the new one, in one transaction on the copy.
 
+### Schema 7
+
+`crates/store/src/schema/7.sql` adds `message_search`, an FTS5 index of
+`messages.content` for Search chats. It is an external-content table: it stores the index,
+not a second copy of the text, and three triggers keep it in step with inserts, deletes
+and content updates, so no code path can forget it. The migration builds it from the
+messages already there. The tokenizer is `unicode61` with diacritics removed, which folds
+case for Cyrillic and other scripts as well as Latin. Thinking text is not indexed.
+
+A search quotes each word, so nothing typed is read as FTS syntax, and treats the last
+word as a prefix. Titles are matched in Rust on the lowered text. One entry per chat, at
+most 50, from at most 500 index hits. A reply being written is re-indexed with each save,
+every two seconds.
+
+Rejected: `LIKE '%word%'` over the messages, which reads every message for every key, and
+a contentless index, which cannot produce the snippet shown under each result.
+
+### Schema 8
+
+`crates/store/src/schema/8.sql` adds `attachments`: the images a message carries, by file
+name in `images\`, position and size in pixels, deleted with the message (ADR 0014). The
+pictures themselves are files, not blobs.
+
+### Schema 9
+
+`crates/store/src/schema/9.sql` keeps branches. Answering again or rewriting a message no
+longer deletes the messages it replaces: they move, by `chat_id`, to a chat row that is
+not listed, with `branch_of` the chat and `branch_at` the `seq` of the first of them. The
+messages keep their ids, so their attachments and their place in the search index stay
+as they are; search lists only what a chat shows. A branch made inside messages that are
+later set aside moves with them, so the tree is kept however deep it gets. Switching to a
+branch is one transaction: the shown messages from `branch_at` on are set aside as a
+branch, the chosen branch's messages and branches move back, and its empty row goes.
+Messages that say nothing (a reply that failed before its first word) are deleted, not
+kept. Deleting a chat deletes its branches through `ON DELETE CASCADE`.
+
+The ways at one place are ordered by the id of their first message, which is the order
+they were written in.
+
+Rejected: a `parent_id` on every message, with the shown path as a walk from a stored
+leaf. It is the general form, but every read of a chat, the context trim and search
+would have to walk the tree; keeping the shown path as plain `seq` order leaves all of
+them as they are.
+
+### Schema 10
+
+`crates/store/src/schema/10.sql` adds `projects`: a name, instructions and the model new
+chats in it start on, and `chats.project_id`. A project's instructions are sent before
+the chat's own, as one system message, so the runtime sees what it saw before. Deleting a
+project sets `project_id` to NULL: its chats stay, in no project; deleting chats is a
+separate choice the user makes per chat. A removed model leaves the projects that named it
+through `ON DELETE SET NULL`, as it leaves chats.
+
+### Schema 11
+
+`crates/store/src/schema/11.sql` adds `remote_servers` (a name, the checked base URL and
+whether a key is kept in Credential Manager; never the key), `remote_models` (the ids a
+server listed, unique per server) and `chats.remote_model_id`. A chat on a remote model
+has `model_id` NULL, so nothing treats it as a file on this computer. Refreshing a
+server's list keeps the rows of models still listed, so their chats stay on them; a model
+that is gone, or a removed server, leaves its chats with no model through
+`ON DELETE SET NULL`. Replies from a remote model are saved with no `model_id`, so they
+do not count in the speeds shown for local models (ADR 0016).
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

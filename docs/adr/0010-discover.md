@@ -15,20 +15,29 @@ and none while Work offline is on. There are four kinds, each with a cap on the 
 
 | Request | When | Answer cap |
 |---|---|---|
-| `GET /api/models?search=<text>&filter=gguf&sort=<order>&direction=-1&limit=50&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=tags&expand[]=pipeline_tag`, with `&filter=<tag>` or `&pipeline_tag=<tag>` per kind | Discover opens (no text: the most downloaded), the user presses Enter or Search, or changes the order or a kind | 1 MB |
+| `GET /api/models?search=<text>&filter=gguf&sort=<order>&direction=-1&limit=<50 to 200>&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=tags&expand[]=pipeline_tag&expand[]=gated&expand[]=createdAt&expand[]=lastModified`, with `&filter=<tag>` or `&pipeline_tag=<tag>` per kind | Discover opens (no text: the most downloaded), typing pauses, the user presses Enter or Search, changes the order or a kind, or presses Show more | 4 MB |
 | `GET /api/models/<repo>?expand[]=sha&expand[]=gated&expand[]=tags&expand[]=downloads` | The user opens a result | 256 KB |
 | `GET /api/models/<repo>/tree/<sha>?recursive=true` | Right after, at the commit just read | 2 MB, 1,000 entries |
 | `GET /<repo>/resolve/<sha>/<path>` with `Range: bytes=0-N` | The verdict for one file is wanted | 64 MB |
 
-The order is downloads, trending or likes. A kind (uncensored, coding, reasoning, reads
-images, roleplay) is a tag set by the model's author; Hugging Face ANDs its filters, so a
-kind with two tags (uncensored is `uncensored` or `abliterated`) is two requests whose
-answers are merged. The size filter (up to 8B, 9B to 20B, over 20B) is applied to the
-answer, using Hugging Face's parameter count, which is shown and filtered on but never
-used for a verdict; a count under 100 million is a projector's, not the model's, and is
-ignored. Models whose `pipeline_tag` says they do not answer in text (image, speech,
-embedding) are dropped; untagged ones stay, and the planner refuses what llama.cpp cannot
-load.
+The order is downloads, trending, likes or newest. A kind (uncensored, coding, reasoning,
+reads images, roleplay) is a tag set by the model's author; Hugging Face ANDs its filters,
+so a kind with two tags (uncensored is `uncensored` or `abliterated`) is two requests whose
+answers are merged. The size filter (up to 4B, 4B to 8B, 9B to 20B, over 20B) is applied
+to the answer. The size is the one in the repository's name (`27B`, `0.8B`, `360M`, the
+first of `35B-A3B`), else Hugging Face's parameter count, which covers one file of the
+repository and is ignored under 100 million; either is shown and filtered on but never
+used for a verdict. Results the filter hides are counted under the list, and Show more
+asks for 50 more, up to 200. Models whose `pipeline_tag` says they do not answer in text
+(image, speech, embedding) are dropped, and so are repositories named as embedding or
+reranker models; untagged ones stay, and the planner refuses what llama.cpp cannot load.
+Importance matrices (`imatrix`) are not offered as model files.
+
+The search runs 450 ms after the last key typed, and only if the words changed, so a word
+is one request rather than one per letter. That still sends what is in the box when typing
+pauses, which may be part of a word; the page already says that searching sends the words
+to huggingface.co. The order, the size and the kinds are kept in `settings.json`; the words
+are not.
 
 The search text is the one piece of user input that leaves the computer; it goes to the
 service the user chose to search. No account, token or cookie is sent, so private and
@@ -91,12 +100,14 @@ gives for a local file, so the verdict means the same thing everywhere.
 - Hugging Face's `gguf` summary in the model info (total parameters, context length): it
   covers one file of the repository and says nothing about the KV cache or the runtime's
   buffers.
-- Searching as the user types: a request per keystroke, and the search text sent piece by
-  piece. Enter is explicit.
+- Searching on every keystroke: a request per letter. The pause above keeps it to one per
+  word.
+- Hugging Face's own `num_parameters` filter: it counts the same single file, so a 27B
+  model with a 400M projector is found under "up to 4B".
 - Downloading split models: llama.cpp loads them, but a download would be several pinned
   files with one verdict, and few people need them on a desktop. Later, if asked for.
-- Signing in to Hugging Face for gated models: needs a token in Credential Manager and an
-  account the product promises not to require. Later, behind a setting, if asked for.
+- Signing in to Hugging Face for gated models: added later as an optional token
+  (ADR 0013); nothing else in Discover needs it.
 
 ## Failure modes
 

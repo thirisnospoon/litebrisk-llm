@@ -48,6 +48,9 @@ http-body-util = "0.1"
 bytes = "1"
 unicode-segmentation = "1.14"
 sha2 = "0.10"
+# Images attached to chats (ADR 0014); already in the build through gpui.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+base64 = "0.22"
 # ed25519 signatures on release manifests (ADR 0011); already in the build through rustls.
 ring = "0.17"
 # Runtime archives (ADR 0003): only Deflate, which is what llama.cpp's releases use.

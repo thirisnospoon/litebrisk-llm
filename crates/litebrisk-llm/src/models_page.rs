@@ -1,10 +1,12 @@
 //! My models: the model files on this computer, and importing more.
 
 mod fit;
+mod speed;
 mod tune;
 
 pub(crate) use fit::{FALLBACK_CONTEXT, fit_summary};
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use std::time::Duration;
@@ -14,7 +16,7 @@ use gpui::{
     IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
-use store::{Added, Db, MAX_LABEL, Model, Ownership};
+use store::{Added, Db, MAX_LABEL, Model, Ownership, Projector};
 
 use self::fit::Fit;
 use crate::format;
@@ -37,6 +39,8 @@ struct Row {
     model: Model,
     file: FileState,
     fit: Fit,
+    /// The file next to the model that lets it read images (ADR 0014).
+    projector: Option<Projector>,
 }
 
 /// The list as shown, and the imports in flight.
@@ -60,6 +64,9 @@ pub(crate) struct ModelList {
     confirm_delete: Option<i64>,
     /// The model whose own settings are open.
     tuning: Option<i64>,
+    /// The speed measurement running, and the results of those done (ADR 0015).
+    bench: Option<speed::Bench>,
+    measured: HashMap<i64, Vec<speed::Trial>>,
 }
 
 impl Shell {
@@ -257,8 +264,8 @@ impl Shell {
                 let _ = this.update(cx, |this, cx| {
                     this.models.importing -= 1;
                     match outcome {
-                        Ok(Added::New(model)) => this.add_row(model, cx),
-                        Ok(Added::AlreadyListed(model)) => this
+                        Ok((Added::New(model), projector)) => this.add_row(model, projector, cx),
+                        Ok((Added::AlreadyListed(model), _)) => this
                             .models
                             .messages
                             .push(format!("{} is already in the list.", model.new.name).into()),
@@ -273,7 +280,12 @@ impl Shell {
     }
 
     /// Puts a model that was just added to the database into the list, in name order.
-    pub(crate) fn add_row(&mut self, model: Model, cx: &mut Context<Self>) {
+    pub(crate) fn add_row(
+        &mut self,
+        model: Model,
+        projector: Option<Projector>,
+        cx: &mut Context<Self>,
+    ) {
         let at = self
             .models
             .rows
@@ -284,9 +296,20 @@ impl Shell {
                 model,
                 file: FileState::Present,
                 fit: Fit::Pending,
+                projector,
             },
         );
         self.estimate_next(cx);
+    }
+
+    /// The projector found next to model `id`, if it reads images.
+    pub(crate) fn projector(&self, id: i64) -> Option<&Projector> {
+        self.models
+            .rows
+            .iter()
+            .find(|r| r.model.id == id)?
+            .projector
+            .as_ref()
     }
 
     /// The listed model whose path ends with `tail`, ignoring case as Windows does. The
@@ -298,6 +321,15 @@ impl Shell {
             .iter()
             .find(|r| r.model.new.path.to_lowercase().ends_with(&tail))
             .map(|r| &r.model)
+    }
+
+    /// Whether a listed model was downloaded from the repository `author/repo`.
+    pub(crate) fn repo_listed(&self, author: &str, repo: &str) -> bool {
+        let part = format!(r"\models\{author}\{repo}\").to_lowercase();
+        self.models
+            .rows
+            .iter()
+            .any(|r| r.model.new.path.to_lowercase().contains(&part))
     }
 
     /// Models whose file is where it was and as it was.
@@ -386,6 +418,17 @@ impl Shell {
             self.remove_model(id, cx);
             return;
         }
+        // The projector the app downloaded with it goes with the last model of its folder.
+        let projector = row
+            .projector
+            .as_ref()
+            .filter(|p| p.path.parent() == path.parent())
+            .filter(|p| {
+                !self.models.rows.iter().any(|r| {
+                    r.model.id != id && Path::new(&r.model.new.path).parent() == p.path.parent()
+                })
+            })
+            .map(|p| p.path.clone());
         self.unload_model(id, cx);
         let removed = self.db.remove_model(id);
         let background = cx.background_executor().clone();
@@ -403,6 +446,11 @@ impl Shell {
                             }
                             _ => break,
                         }
+                    }
+                    // By now the runtime has let go of the projector too. One left behind
+                    // is small, and is used again only by a model in the same folder.
+                    if let Some(projector) = &projector {
+                        let _ = std::fs::remove_file(projector);
                     }
                     let message = match outcome {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!(
@@ -432,12 +480,18 @@ impl Shell {
     pub(crate) fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let list = &self.models;
-        let downloaded: u64 = list
-            .rows
-            .iter()
-            .filter(|r| r.model.new.ownership == Ownership::Managed)
-            .map(|r| r.model.new.size_bytes)
-            .sum();
+        let managed = || {
+            list.rows
+                .iter()
+                .filter(|r| r.model.new.ownership == Ownership::Managed)
+        };
+        // Models of one folder share its projector; it counts once.
+        let projectors: HashMap<&Path, u64> = managed()
+            .filter_map(|r| r.projector.as_ref())
+            .map(|p| (p.path.as_path(), p.size))
+            .collect();
+        let downloaded: u64 = managed().map(|r| r.model.new.size_bytes).sum::<u64>()
+            + projectors.values().sum::<u64>();
         let summary: SharedString = match list.rows.len() {
             0 => "Models you download or import appear here.".into(),
             n if downloaded == 0 => {
@@ -680,6 +734,7 @@ impl Shell {
             m.size_label.as_deref(),
             m.file_type.as_deref(),
             Some(&format::bytes(m.size_bytes)),
+            row.projector.is_some().then_some("Reads images"),
             (!managed).then_some("Imported, stays where it is"),
             own.as_deref(),
         ]
@@ -847,14 +902,21 @@ async fn import_one(
     db: Db,
     path: PathBuf,
     background: &gpui::BackgroundExecutor,
-) -> Result<Added, String> {
-    let new = background
-        .spawn(async move { store::inspect(&path) })
+) -> Result<(Added, Option<Projector>), String> {
+    let (new, projector) = background
+        .spawn(async move {
+            store::inspect(&path).map(|new| {
+                let projector = store::find_projector(Path::new(&new.path));
+                (new, projector)
+            })
+        })
         .await
         .map_err(|error| format!("{}.", format::sentence(&error.to_string())))?;
-    db.add_model(new)
+    let added = db
+        .add_model(new)
         .await
-        .map_err(|error| format!("The model could not be added: {error}."))
+        .map_err(|error| format!("The model could not be added: {error}."))?;
+    Ok((added, projector))
 }
 
 fn check_file(model: Model) -> Row {
@@ -863,9 +925,13 @@ fn check_file(model: Model) -> Row {
         Ok(meta) if meta.is_file() => FileState::Changed,
         _ => FileState::Missing,
     };
+    let projector = (file == FileState::Present)
+        .then(|| store::find_projector(Path::new(&model.new.path)))
+        .flatten();
     Row {
         model,
         file,
         fit: Fit::Pending,
+        projector,
     }
 }

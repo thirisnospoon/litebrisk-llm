@@ -156,6 +156,16 @@ impl DataFolder {
         self.root.join("runtimes")
     }
 
+    /// Images attached to messages (ADR 0014).
+    pub fn images_dir(&self) -> PathBuf {
+        self.root.join("images")
+    }
+
+    /// The runtime's cache of long chats, saved to read them back fast (ADR 0019).
+    pub fn readings_dir(&self) -> PathBuf {
+        self.root.join("readings")
+    }
+
     /// Things the app can fetch again, such as model headers from Hugging Face; capped.
     pub fn cache_dir(&self) -> PathBuf {
         self.root.join("cache")

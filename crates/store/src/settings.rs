@@ -84,6 +84,16 @@ impl Style {
     }
 }
 
+/// The order and filters Discover was left with, by name. Names the app does not know
+/// are ignored when read.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverView {
+    pub sort: String,
+    pub size: String,
+    pub kinds: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -110,6 +120,14 @@ pub struct Settings {
     pub api_enabled: bool,
     /// The local API's port; `None` for the default.
     pub api_port: Option<u16>,
+    /// Also serve the keyless compatible API on port 11434 (ADR 0017). Off until the user
+    /// turns it on.
+    pub compat_api: bool,
+    /// How Discover was last set.
+    pub discover: DiscoverView,
+    /// The Hugging Face account the saved token belongs to, for showing it without asking
+    /// (ADR 0013). The token itself is in Credential Manager.
+    pub hf_user: Option<String>,
     /// Keys this version does not know, kept so that saving does not drop what a newer
     /// version wrote.
     #[serde(flatten)]

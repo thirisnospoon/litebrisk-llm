@@ -34,10 +34,12 @@ pub(crate) struct Fetch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Pick(usize),
-    /// A file found in Discover; `name` is what the status bar calls it.
+    /// A file found in Discover; `name` is what the status bar calls it. A projector from
+    /// the same folder comes first, when the repository has one (ADR 0014).
     File {
         source: Box<Source>,
         name: String,
+        projector: Option<Box<Source>>,
     },
 }
 
@@ -46,6 +48,13 @@ impl Wanted {
         match self {
             Wanted::Pick(ix) => PICKS.get(*ix).map(Pick::source),
             Wanted::File { source, .. } => Some((**source).clone()),
+        }
+    }
+
+    fn projector(&self) -> Option<Source> {
+        match self {
+            Wanted::Pick(_) => None,
+            Wanted::File { projector, .. } => projector.as_deref().cloned(),
         }
     }
 
@@ -96,17 +105,58 @@ impl Shell {
         }
         let cancel = Cancel::new();
         let (report, mut reports) = futures::channel::mpsc::unbounded();
-        let downloaded = self.layout.model_downloaded(&source);
-        let total = source.size;
-        let download = cx.background_executor().spawn(runtime::download_model(
+        let projector = wanted.projector();
+        // One figure for both files: the projector, then the model.
+        let offset = projector.as_ref().map_or(0, |p| p.size);
+        let total = source.size.saturating_add(offset);
+        let downloaded =
+            self.layout
+                .model_downloaded(&source)
+                .saturating_add(projector.as_ref().map_or(0, |p| {
+                    let done = self
+                        .layout
+                        .model_file(p)
+                        .and_then(|f| std::fs::metadata(f).ok())
+                        .is_some_and(|m| m.len() == p.size);
+                    if done {
+                        p.size
+                    } else {
+                        self.layout.model_downloaded(p)
+                    }
+                }));
+        let first = projector.map(|p| {
+            let report = report.clone();
+            runtime::download_model(
+                &self.net,
+                &self.layout,
+                p,
+                move |p: Progress| {
+                    let _ = report.unbounded_send(Progress {
+                        done: p.done,
+                        total,
+                    });
+                },
+                &cancel,
+            )
+        });
+        let model = runtime::download_model(
             &self.net,
             &self.layout,
             source,
-            move |p| {
-                let _ = report.unbounded_send(p);
+            move |p: Progress| {
+                let _ = report.unbounded_send(Progress {
+                    done: p.done.saturating_add(offset),
+                    total,
+                });
             },
             &cancel,
-        ));
+        );
+        let download = cx.background_executor().spawn(async move {
+            if let Some(first) = first {
+                first.await?;
+            }
+            model.await
+        });
         self.fetch.failed = None;
         self.fetch.active = Some(Active {
             wanted: wanted.clone(),
@@ -159,7 +209,20 @@ impl Shell {
                     error,
                     ModelDownloadError::Download(DownloadError::Cancelled)
                 ) {
-                    let message = format!("{}.", format::sentence(&error.to_string()));
+                    let message = match &error {
+                        ModelDownloadError::Download(e) if e.is_refused() => {
+                            if self.net.has_token() {
+                                "Hugging Face refused the download. Accept the model's terms \
+                                 on its page on huggingface.co while signed in, then try again."
+                                    .to_owned()
+                            } else {
+                                "Hugging Face refused the download: this model needs an \
+                                 account. Add a token in Settings > Network."
+                                    .to_owned()
+                            }
+                        }
+                        _ => format!("{}.", format::sentence(&error.to_string())),
+                    };
                     self.fetch.failed = Some((wanted, message.into()));
                 }
                 cx.notify();
@@ -173,20 +236,24 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             store::inspect(&path).map(|mut new| {
                 new.ownership = Ownership::Managed;
-                new
+                let projector = store::find_projector(&path);
+                (new, projector)
             })
         });
         cx.spawn(async move |this, cx| {
-            let added = match read.await {
-                Ok(new) => db.add_model(new).await.map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+            let (added, projector) = match read.await {
+                Ok((new, projector)) => (
+                    db.add_model(new).await.map_err(|e| e.to_string()),
+                    projector,
+                ),
+                Err(e) => (Err(e.to_string()), None),
             };
             let _ = this.update(cx, |this, cx| {
                 this.fetch.active = None;
                 match added {
                     Ok(Added::New(model)) => {
                         let id = model.id;
-                        this.add_row(model, cx);
+                        this.add_row(model, projector, cx);
                         this.use_model_for_new_chat(id, cx);
                     }
                     Ok(Added::AlreadyListed(model)) => this.use_model_for_new_chat(model.id, cx),
@@ -241,9 +308,13 @@ impl Shell {
             return;
         }
         let layout = self.layout.clone();
-        let removed = cx
-            .background_executor()
-            .spawn(async move { layout.discard_download(&source) });
+        let projector = wanted.projector();
+        let removed = cx.background_executor().spawn(async move {
+            if let Some(projector) = &projector {
+                layout.discard_download(projector)?;
+            }
+            layout.discard_download(&source)
+        });
         cx.spawn(async move |this, cx| {
             let result = removed.await;
             let _ = this.update(cx, |this, cx| {
@@ -533,10 +604,13 @@ impl Shell {
         }
         let have = self.layout.model_downloaded(&source);
         let resumes = have > 0;
+        let size = source
+            .size
+            .saturating_add(wanted.projector().map_or(0, |p| p.size));
         let label = if resumes {
-            format!("Resume download ({})", format::bytes(source.size))
+            format!("Resume download ({})", format::bytes(size))
         } else {
-            format!("Download {}", format::bytes(source.size))
+            format!("Download {}", format::bytes(size))
         };
         let start = wanted.clone();
         let download = button(

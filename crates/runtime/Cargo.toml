@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 domain.workspace = true
 futures-channel.workspace = true
 net.workspace = true

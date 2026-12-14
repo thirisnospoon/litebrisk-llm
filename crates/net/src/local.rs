@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use reqwest::{StatusCode, header};
 
+use crate::lines::{LineError, read_lines, truncate};
 use crate::{Cancel, Net};
 
-/// A streamed line longer than this is not one the runtime sends.
-const MAX_LINE: usize = 1024 * 1024;
 /// How much of an error answer is kept for the message.
 const MAX_ERROR_BODY: usize = 4096;
 
@@ -120,30 +119,13 @@ impl Net {
                             body,
                         });
                     }
-                    let mut pending = Vec::new();
-                    loop {
-                        let chunk = tokio::time::timeout(idle, response.chunk())
-                            .await
-                            .map_err(|_| LocalError::Stalled(idle))?
-                            .map_err(|e| LocalError::Broken(e.to_string()))?;
-                        let Some(chunk) = chunk else { break };
-                        pending.extend_from_slice(&chunk);
-                        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                            let line: Vec<u8> = pending.drain(..=end).collect();
-                            let line = line.strip_suffix(b"\n").unwrap_or(&line);
-                            let line = line.strip_suffix(b"\r").unwrap_or(line);
-                            if !on_line(line) {
-                                return Ok(());
-                            }
-                        }
-                        if pending.len() > MAX_LINE {
-                            return Err(LocalError::LineTooLong);
-                        }
-                    }
-                    if !pending.is_empty() {
-                        on_line(&pending);
-                    }
-                    Ok(())
+                    read_lines(&mut response, idle, &mut on_line)
+                        .await
+                        .map_err(|e| match e {
+                            LineError::Stalled => LocalError::Stalled(idle),
+                            LineError::TooLong => LocalError::LineTooLong,
+                            LineError::Broken(e) => LocalError::Broken(e),
+                        })
                 };
                 let result = tokio::select! {
                     result = work => result,
@@ -156,18 +138,6 @@ impl Net {
                 .map_err(|_| LocalError::Unavailable("the network thread stopped".into()))?
         }
     }
-}
-
-/// At most `max` bytes of `text`, cut at a character boundary.
-fn truncate(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 #[cfg(test)]

@@ -4,12 +4,12 @@ The model may use gigabytes; the app around it should not. These limits apply to
 release build and are checked by `cargo xtask budget` in CI. A change that goes over one is
 a bug unless the pull request makes the case for raising it.
 
-| Measure | Limit | Measured 2026-12-11 |
+| Measure | Limit | Measured 2026-12-14 |
 |---|---|---|
-| `litebrisk-llm.exe` size | 20 MB | 11.3 MB |
-| Process start to visible window, median of 5 | 500 ms | 409 ms |
-| Idle private working set, 5 s after start | 80 MB | 24.4 MB |
-| Idle CPU over 10 s | 10 M cycles | 0.1 M cycles |
+| `litebrisk-llm.exe` size | 20 MB | 13.1 MB |
+| Process start to visible window, median of 5 | 500 ms | 280 ms |
+| Idle private working set, 5 s after start | 80 MB | 24.0 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.8 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.

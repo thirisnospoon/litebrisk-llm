@@ -4,11 +4,13 @@
 mod download;
 mod fetch;
 mod hosts;
+mod lines;
 mod local;
+mod remote;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -17,6 +19,8 @@ pub use download::{Download, DownloadError, Progress};
 pub use fetch::{Fetch, FetchError};
 pub use hosts::Hosts;
 pub use local::{LocalError, LocalPost};
+pub use remote::{RemoteError, remote_base};
+pub use reqwest::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A request that receives nothing for this long fails.
@@ -34,6 +38,8 @@ struct Inner {
     user_agent: String,
     hosts: Hosts,
     offline: AtomicBool,
+    /// The Hugging Face token, if the user added one (ADR 0013).
+    token: RwLock<Option<String>>,
     started: OnceLock<Result<Started, String>>,
 }
 
@@ -43,6 +49,11 @@ struct Started {
     client: reqwest::Client,
     /// For the app's own child processes on 127.0.0.1: no proxy, no redirects.
     local: reqwest::Client,
+    /// For servers the user added (ADR 0016): no redirects.
+    remote: reqwest::Client,
+    /// The same for servers on this computer or the local network: no proxy either, which
+    /// would otherwise carry their plain-http traffic, key included, off the network.
+    remote_lan: reqwest::Client,
 }
 
 impl Net {
@@ -53,6 +64,7 @@ impl Net {
                 user_agent: user_agent.into(),
                 hosts,
                 offline: AtomicBool::new(false),
+                token: RwLock::new(None),
                 started: OnceLock::new(),
             }),
         }
@@ -65,6 +77,56 @@ impl Net {
 
     pub fn is_offline(&self) -> bool {
         self.inner.offline.load(Ordering::SeqCst)
+    }
+
+    /// Sets or clears the token sent to the one host that takes it (ADR 0013). Requests
+    /// already sent keep what they had.
+    pub fn set_token(&self, token: Option<String>) {
+        let token = token.filter(|t| !t.is_empty());
+        *self
+            .inner
+            .token
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = token;
+    }
+
+    /// The token in use, so a caller trying another one can put it back.
+    pub fn token(&self) -> Option<String> {
+        self.inner
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.inner
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// `request` with the token, if `url` is the host that takes it and there is one.
+    pub(crate) fn authorize(
+        &self,
+        request: reqwest::RequestBuilder,
+        url: &reqwest::Url,
+    ) -> reqwest::RequestBuilder {
+        if !self.inner.hosts.takes_token(url) {
+            return request;
+        }
+        let token = self
+            .inner
+            .token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match token {
+            // Marked sensitive, and dropped by reqwest on a redirect to another host.
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
 
     /// Downloads a pinned file (see [`Download`]). `progress` is called on the network
@@ -204,6 +266,19 @@ fn start(inner: &Inner) -> Result<Started, String> {
         .connect_timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| format!("the HTTP client could not start: {e}"))?;
+    let remote = reqwest::Client::builder()
+        .user_agent(inner.user_agent.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .map_err(|e| format!("the HTTP client could not start: {e}"))?;
+    let remote_lan = reqwest::Client::builder()
+        .user_agent(inner.user_agent.clone())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .map_err(|e| format!("the HTTP client could not start: {e}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -217,6 +292,8 @@ fn start(inner: &Inner) -> Result<Started, String> {
         runtime: handle,
         client,
         local,
+        remote,
+        remote_lan,
     })
 }
 

@@ -13,6 +13,8 @@ Litebrisk LLM\
   runtimes\<build>-<backend>\
   app.sqlite3                the model list and chats (ADR 0006), with -wal and -shm
   app.lock                   held while the app runs, so one copy uses the folder
+  images\                    images attached to messages, with thumbnails (ADR 0014)
+  readings\                  saved readings of long chats, capped at 2 GiB (ADR 0019)
   cache\                     Hugging Face responses, capped at 50 MB
   logs\                      rotated, capped at 10 MB
   settings.json

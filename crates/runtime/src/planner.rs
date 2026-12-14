@@ -63,6 +63,9 @@ pub struct Target {
     pub memory: Memory,
     /// Keep everything on the processor (`-dev none`).
     pub cpu_only: bool,
+    /// The size of the projector loaded with the model, if any (ADR 0014). The planner does
+    /// not take one, so its file size is added to what the planner says.
+    pub projector: u64,
 }
 
 /// A plan: what the model needs at the longest context that fits, and the memory it was
@@ -95,16 +98,24 @@ pub fn plan(runtime: &Path, model: &Path, target: Target) -> Result<Plan, PlanEr
         ..target.memory
     };
     let at = [
-        (PROBES[0], first_probe.total()),
-        (PROBES[1], second_probe.total()),
+        (
+            PROBES[0],
+            first_probe.total().saturating_add(target.projector),
+        ),
+        (
+            PROBES[1],
+            second_probe.total().saturating_add(target.projector),
+        ),
     ];
     let first = longest_context(at, memory.room(), target.wanted)
         .unwrap_or_else(|| MIN_CONTEXT.min(target.wanted));
     let mut estimate = self::estimate(runtime, model, first, target.cpu_only)?;
+    estimate.add_projector(target.projector);
     // The line through two points can be off by a little; one step shorter settles it.
     if memory.counted(&estimate) > memory.limit && first > MIN_CONTEXT {
         let shorter = (first / 10 * 9 / 1024 * 1024).max(MIN_CONTEXT);
         estimate = self::estimate(runtime, model, shorter, target.cpu_only)?;
+        estimate.add_projector(target.projector);
     }
     estimate.wanted = target.wanted;
     Ok(Plan {
@@ -715,6 +726,7 @@ mod tests {
                 wanted: 32_768,
                 memory,
                 cpu_only,
+                projector: 0,
             };
             let roomy = plan(Path::new(&runtime), Path::new(&model), target)
                 .unwrap()
