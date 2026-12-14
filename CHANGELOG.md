@@ -5,6 +5,8 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-14
+
 ### Added
 
 - Settings > Local API can also answer on port 11434 in the `/api/chat`, `/api/generate`,

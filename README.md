@@ -31,10 +31,10 @@ the computer, there is no account, and once a model is downloaded it works witho
 internet connection. Inference runs in [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
 `llama-server`; the app around it is a native Rust program on
 [GPUI](https://www.gpui.rs/), the GPU-rendered UI framework behind the Zed editor. It is a
-11 MB executable that idles at about 24 MB of memory, so the memory goes to the model.
+13 MB executable that idles at about 24 MB of memory, so the memory goes to the model.
 
 > [!WARNING]
-> **Litebrisk LLM is in early development.** Version 0.1 works today: find a GGUF model on
+> **Litebrisk LLM is in early development.** Version 0.2 works today: find a GGUF model on
 > Hugging Face or import your own file, see whether it fits, and chat with it. Settings and
 > the data format may still change.
 > Bug reports are welcome: [open an issue](https://github.com/thirisnospoon/litebrisk-llm/issues).
@@ -47,11 +47,21 @@ internet connection. Inference runs in [llama.cpp](https://github.com/ggml-org/l
   with tables and code blocks you can copy. Regenerate a reply, edit an earlier message,
   give a chat its own instructions (a system prompt), and stop a reply with Esc. Chats are
   saved on your disk as you go.
+- **Versions and projects.** Regenerate and Edit keep what they replace, so you can go
+  back to an earlier answer. Projects group chats under shared instructions and a model.
+  Search chats (Ctrl+K) finds any chat by what was said in it.
+- **Images.** Models that read images, such as Gemma 3 and Qwen2.5-VL, take pictures you
+  attach, drop or paste.
 - **Thinking models.** For reasoning models such as Qwen3 and gpt-oss you choose how much
   the model thinks before it answers: off, low, medium or high. The thinking folds away
   under the reply.
 - **Fast first reply.** The model starts loading while you type your first message, and
-  stays loaded for 30 minutes after the last one, then frees the memory.
+  stays loaded for 30 minutes after the last one, then frees the memory. Going back to a
+  long chat, the model loads what it already read from disk instead of reading the whole
+  conversation again.
+- **Models on other computers.** Add a server that speaks the OpenAI API, such as
+  llama-server on a stronger machine on your network, and pick its models in any chat.
+  The model button always says where a chat runs.
 - **Your names for models.** Rename a model to something you will recognise; its real name
   stays visible next to it.
 - **Downloads you control.** Model downloads show progress, pause and resume, and can be
@@ -68,7 +78,8 @@ bar for the split between weights, context (the KV cache) and overhead.
 The estimate comes from llama.cpp's own memory planner, not from a rule of thumb about
 parameters and quantization, and it is labelled as an estimate. Once a model has written
 replies on your computer, its card also shows the speed it reached there, in tokens per
-second.
+second, and Measure speed shows whether this model runs faster on the graphics card or
+the processor.
 
 You set one number, the memory models may use, or keep the default. The app gives each
 model the longest context that fits, up to 32K tokens, and puts as much of it on the
@@ -108,8 +119,8 @@ is experimental, since it has not been tested on NVIDIA hardware by the maintain
 
 - No telemetry, no analytics, no accounts, no crash reports sent anywhere.
 - The network is used only for a download you started, and only with GitHub (for
-  llama.cpp) and Hugging Face (for models). Work offline in Settings turns it off
-  completely.
+  llama.cpp) and Hugging Face (for models), or with a remote server you added yourself.
+  Work offline in Settings turns it off completely.
 - Everything lives in one folder, `%USERPROFILE%\Litebrisk LLM`: models, the runtime,
   chats and settings. You can see, measure, back up and move it. Models you import stay
   where they are and are never deleted by the app.
@@ -129,7 +140,7 @@ you download.
 | Source | MIT or Apache-2.0 | Closed | MIT | Apache-2.0 | MIT |
 | Engine | llama.cpp | llama.cpp, MLX | Own engine and llama.cpp | llama.cpp | llama.cpp |
 | Platforms | Windows | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux |
-| Local API for other programs | OpenAI-compatible, off by default | Yes | Yes | Yes | Yes |
+| Local API for other programs | OpenAI-compatible, with tools and JSON schemas, off by default | Yes | Yes | Yes | Yes |
 
 If you need other platforms or a large model library today, use one of the others.
 Litebrisk LLM is for people who want a quiet, light app that tells them plainly what will
@@ -142,10 +153,10 @@ Radeon 680M, 28 GB RAM, with an empty data folder.
 
 | Metric | Measured | Limit checked in CI |
 |---|---|---|
-| `litebrisk-llm.exe` size | 11.1 MB | 20 MB |
-| Startup, process start to visible window | 0.26 s | 0.5 s |
-| App process, idle, private working set | 23.9 MB | 80 MB |
-| Idle CPU over 10 s | 0 cycles | 10 M cycles |
+| `litebrisk-llm.exe` size | 13.1 MB | 20 MB |
+| Startup, process start to visible window | 0.28 s | 0.5 s |
+| App process, idle, private working set | 24.0 MB | 80 MB |
+| Idle CPU over 10 s | 0.8 M cycles | 10 M cycles |
 
 The model runs in its own process and its memory is always shown apart from the app's.
 Method and history: [docs/budget.md](docs/budget.md).
@@ -164,7 +175,7 @@ More info, then Run anyway. To check a file, compare its hash with the release's
 `SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\litebrisk-llm-0.1.0-setup.exe
+Get-FileHash .\litebrisk-llm-0.2.0-setup.exe
 ```
 
 Updates are off until you turn on Settings > Updates > Check for updates. The app then
@@ -229,7 +240,10 @@ No. Chats are stored in the data folder on your computer and are not sent anywhe
 
 **Can other programs use my models?**
 Yes. Turn on Settings > Local API: it serves an OpenAI-compatible API on `127.0.0.1` with
-a key, so tools that speak to OpenAI can use a model on this computer instead. Their
+a key, so tools that speak to OpenAI can use a model on this computer instead. Tool calls
+and structured output (`tools`, `response_format` with a JSON schema) are supported, and
+the model's output is constrained to the schema. For programs that only know the
+`/api/chat` style and send no key, the same page can also answer on port 11434. API
 requests are not saved in your chats.
 
 **Is there a macOS or Linux version?**
@@ -246,7 +260,7 @@ The UI is one GPUI crate; everything else is a plain Rust library tested without
 | `hub` | Hugging Face search and file lists, bounded and pinned |
 | `gguf` | Reading GGUF headers, bounded and defensive |
 | `markdown` | Parsing replies as they stream; only the unfinished tail is parsed again. Coloring code |
-| `api` | The local OpenAI-compatible API: checks, limits and passing requests to the runtime |
+| `api` | The local APIs: checks, limits, tools and schemas, and passing requests to the runtime |
 | `net` | The one HTTP client: allowed hosts, Work offline, resumable pinned downloads |
 | `store` | The data folder, settings and the SQLite database |
 | `platform` | Every Windows API call and all `unsafe` |
