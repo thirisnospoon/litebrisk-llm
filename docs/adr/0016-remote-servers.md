@@ -42,7 +42,7 @@ network is reached directly, never through the proxy, which would carry its plai
 traffic and key off the network. The model list must arrive within 20 s and be at most
 4 MB; a reply fails when nothing arrives for 120 s, and is stopped past 16 MB of stream;
 the body of an error answer is read for at most 10 s. Work offline refuses remote requests
-before they connect; a reply already streaming finishes.
+before they connect, and turning it on stops a remote reply being written.
 
 What shows it:
 

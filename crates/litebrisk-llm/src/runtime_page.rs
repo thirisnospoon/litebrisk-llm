@@ -256,6 +256,8 @@ impl Shell {
         self.net.set_offline(offline);
         if offline {
             self.cancel_install();
+            // New connections are refused from now on; one already open would go on.
+            self.stop_remote_reply();
         }
         self.save_settings(cx);
         cx.notify();

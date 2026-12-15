@@ -173,6 +173,10 @@ fn only_local_programs_with_the_key_get_in() {
         ("host", "LocalHost:4000"),
         ("authorization", "bearer lbk-secret")
     ]));
+    assert!(ok(&[
+        ("host", "[::1]:4000"),
+        ("authorization", "Bearer lbk-secret")
+    ]));
     // Wrong or missing key.
     assert!(!ok(&[
         ("host", "127.0.0.1:4000"),
@@ -383,6 +387,32 @@ fn models_are_listed() {
         serde_json::json!([{"created": 1, "id": "qwen", "object": "model", "owned_by": "local"}])
     );
     assert!(!answer.to_ascii_lowercase().contains("access-control"));
+}
+
+#[test]
+fn programs_that_find_localhost_at_ipv6_get_in_too() {
+    let runtime = FakeRuntime::start("");
+    let (_api, port) = api(&runtime, Arc::default());
+    // A machine without IPv6 on the loopback has only the 127.0.0.1 listener.
+    let Ok(mut stream) = TcpStream::connect(("::1", port)) else {
+        return;
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /v1/models HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer \
+                 lbk-test\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
 #[test]

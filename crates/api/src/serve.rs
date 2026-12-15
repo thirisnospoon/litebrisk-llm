@@ -56,6 +56,8 @@ pub(crate) struct Shared {
     dialect: Dialect,
     asks: mpsc::UnboundedSender<Ask>,
     in_flight: Arc<Semaphore>,
+    /// Open connections, over both addresses the listener takes.
+    connections: Arc<Semaphore>,
     stop: Cancel,
 }
 
@@ -75,6 +77,7 @@ impl Shared {
             dialect,
             asks,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             stop,
         })
     }
@@ -93,7 +96,7 @@ pub(crate) async fn run(listener: std::net::TcpListener, shared: Arc<Shared>) {
         return;
     };
     let stop = shared.stop.clone();
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let connections = shared.connections.clone();
     loop {
         let permit = tokio::select! {
             permit = connections.clone().acquire_owned() => match permit {
@@ -184,13 +187,15 @@ pub(crate) fn check(headers: &HeaderMap, port: u16, key: Option<&[u8]>) -> Optio
         .and_then(|h| h.to_str().ok())
         .is_some_and(|h| {
             let h = h.to_ascii_lowercase();
-            h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
+            h == format!("127.0.0.1:{port}")
+                || h == format!("localhost:{port}")
+                || h == format!("[::1]:{port}")
         });
     if !host_ok {
         return Some(error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "the Host header must be 127.0.0.1 or localhost with the API's port",
+            "the Host header must be 127.0.0.1, [::1] or localhost with the API's port",
         ));
     }
     // The keyless listener (ADR 0017) stops here.

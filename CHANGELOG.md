@@ -5,6 +5,23 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+### Added
+
+- Large models write faster with a helper: a small model with the same tokenizer, such
+  as Qwen3 0.6B for Qwen3 14B, guesses the next words and the large model checks them.
+  The answers are the large model's own. The app picks the helper from the models you
+  have, plans its memory with the large model's (the context is never shortened for it)
+  and starts without it if it cannot load. My models shows "Writes faster with ..." on
+  the model; its settings turn the helper off, and offer Qwen3 0.6B (610 MB) for larger
+  Qwen3 models that have none. Models that read images run without one.
+
+### Fixed
+
+- Turning on Work offline now stops a remote reply being written, instead of letting it
+  finish.
+- The local APIs also answer on `::1`, so programs that look up `localhost` and try IPv6
+  first, such as those built on Node.js, reach them.
+
 ## 0.2.0 - 2026-12-14
 
 ### Added

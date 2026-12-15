@@ -202,6 +202,13 @@ that is gone, or a removed server, leaves its chats with no model through
 `ON DELETE SET NULL`. Replies from a remote model are saved with no `model_id`, so they
 do not count in the speeds shown for local models (ADR 0016).
 
+### Schema 12
+
+`crates/store/src/schema/12.sql` adds two columns to `models` for helper models
+(ADR 0020): `vocab`, what names the model's tokenizer as read from its header (NULL for a
+row listed before this schema, read again at start; empty when the header names none),
+and `helper`, `'off'` when the user turned the model's helper off, NULL for Automatic.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

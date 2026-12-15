@@ -58,12 +58,14 @@ API requests and replies are not saved and do not appear in the chats.
 
 - `127.0.0.1` only, on a port the user picks (12345 until changed). The port is taken when
   the API is turned on or the app starts with it on; if it is in use, Settings says so and
-  the API stays off. Changing the port restarts the listener.
+  the API stays off. Changing the port restarts the listener. The same port on `::1` is
+  taken too when it can be, since programs that look up `localhost` may try IPv6 first;
+  without it, `127.0.0.1` still answers. Both are loopback only.
 - Every request needs `Authorization: Bearer <key>`. The key is 32 random bytes from the
   system generator, shown in Settings with Copy and New key, and kept in Windows Credential
   Manager, not in `settings.json`. A wrong or missing key gets 401 after the comparison,
   which takes the same time whatever the key.
-- The `Host` header must name `127.0.0.1` or `localhost` with the API's port, which stops
+- The `Host` header must name `127.0.0.1`, `[::1]` or `localhost` with the API's port, which stops
   DNS rebinding: a web page that points its own host name at 127.0.0.1 sends its own name.
 - A request carrying an `Origin` header is refused with 403, and no CORS header is ever
   sent. Browsers add `Origin` to every cross-site request; programs do not. So a web page

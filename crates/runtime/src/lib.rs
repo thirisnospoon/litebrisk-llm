@@ -29,7 +29,7 @@ pub use context::{Turn, count_tokens, repeating, reply_room, trim_point};
 pub use diagnose::{Diagnosis, diagnose};
 pub use models::{ModelDownloadError, PICKS, Pick, Source, download_model};
 pub use package::{Archive, Backend, CPU, CUDA, CUDA_MIN_DRIVER, Package, VULKAN, for_machine};
-pub use planner::{Gpu, Plan, PlanError, Target, estimate, plan};
+pub use planner::{Gpu, HelperTarget, Plan, PlanError, Target, estimate, plan, plan_with_helper};
 pub use remote::{HeaderCache, plan_header};
 pub use remote_chat::{MAX_REMOTE_MODELS, RemoteModel, remote_models, remote_reply};
 pub use server::{Exited, Launch, Server, StartError, start};
@@ -298,6 +298,7 @@ pub(crate) mod tests {
             projector: None,
             key_dir: dir.0.clone(),
             readings_dir: Some(dir.0.clone()),
+            helper: None,
         };
         let started = Instant::now();
         let (server, exited) = block_on(start(&net, launch, &Cancel::new())).unwrap();
@@ -404,5 +405,39 @@ pub(crate) mod tests {
                 .map(|o| !String::from_utf8_lossy(&o.stdout).contains("llama-server"))
                 .unwrap()
         );
+    }
+
+    /// Starts the real server with a helper, then with a file that is not a model as the
+    /// helper, which must be dropped rather than fail the load. Same variables as above.
+    #[test]
+    #[ignore = "needs an installed runtime and a model file"]
+    fn a_helper_is_used_or_dropped() {
+        let runtime = std::env::var_os("LITEBRISK_TEST_RUNTIME_DIR").expect("runtime dir");
+        let model =
+            std::path::PathBuf::from(std::env::var_os("LITEBRISK_TEST_GGUF").expect("model"));
+        let dir = Dir::new("helper");
+        let net = Net::new("test", net::Hosts::APP);
+        let launch = |helper: std::path::PathBuf| Launch {
+            runtime: runtime.clone().into(),
+            model_size: std::fs::metadata(&model).unwrap().len(),
+            model: model.clone(),
+            context: 4096,
+            cpu_only: false,
+            projector: None,
+            key_dir: dir.0.clone(),
+            readings_dir: None,
+            helper: Some(helper),
+        };
+        let (server, _) = block_on(start(&net, launch(model.clone()), &Cancel::new())).unwrap();
+        assert!(server.helped());
+        server.stop();
+
+        let junk = dir.0.join("junk.gguf");
+        std::fs::write(&junk, b"not a model").unwrap();
+        let (server, _) = block_on(start(&net, launch(junk), &Cancel::new())).unwrap();
+        assert!(!server.helped());
+        let speed = block_on(measure_speed(&net, &server, &Cancel::new())).unwrap();
+        assert!(speed.write > 0.0);
+        server.stop();
     }
 }

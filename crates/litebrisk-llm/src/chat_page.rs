@@ -20,8 +20,8 @@ use gpui::{
 };
 use net::{Cancel, LocalError, Progress};
 use runtime::{
-    ChatError, Delta, Diagnosis, Exited, Gpu, Launch, Sampling, Server, Stage, StartError, Target,
-    ThinkingArg,
+    ChatError, Delta, Diagnosis, Exited, Gpu, HelperTarget, Launch, Sampling, Server, Stage,
+    StartError, ThinkingArg,
 };
 use store::{
     Chat, Effort, Fork, ImageFile, Message, MessageUpdate, Model, Role, Status, Style, Thinking,
@@ -113,6 +113,9 @@ pub(crate) struct Chats {
     pub(crate) slot: Option<(i64, i64)>,
     /// How many tokens each chat's reading held when it was last saved in this session.
     pub(crate) saved_readings: HashMap<(i64, i64), u32>,
+    /// The model whose helper the runtime could not load the last time it started
+    /// (ADR 0020); cleared when it loads with one.
+    pub(crate) helper_dropped: Option<i64>,
     /// Resolves when the reading being saved is written.
     pub(crate) saving: Option<Shared<oneshot::Receiver<()>>>,
     /// A message to scroll to once its chat is read, from Search chats.
@@ -366,6 +369,7 @@ impl Chats {
             context_used: None,
             slot: None,
             saved_readings: HashMap::new(),
+            helper_dropped: None,
             saving: None,
             reveal: None,
             found: None,
@@ -952,13 +956,34 @@ impl Shell {
         {
             reply.cancel.cancel();
         }
-        let runs_it = match &self.chats.server {
+        let running = match &self.chats.server {
             ServerState::Starting { model_id, .. } | ServerState::Ready { model_id, .. } => {
-                *model_id == id
+                Some(*model_id)
+            }
+            _ => None,
+        };
+        // The runtime keeps its helper's file open too (ADR 0020): the one it was started
+        // with when it runs, the one planned while it loads.
+        let path = self.listed_model(id).map(|m| PathBuf::from(&m.new.path));
+        let helps_it = match &self.chats.server {
+            ServerState::Ready { server, .. } => {
+                server.helper().is_some_and(|h| Some(h) == path.as_deref())
+            }
+            ServerState::Starting { model_id, .. } => {
+                self.listed_model(*model_id).is_some_and(|m| {
+                    self.helper_for(m).is_some_and(|h| h.id == id)
+                        || self.planned_helper(*model_id).is_some_and(|h| h.id == id)
+                })
             }
             _ => false,
         };
-        if runs_it {
+        if helps_it
+            && let Some(reply) = &self.chats.reply
+            && reply.model_id == running
+        {
+            reply.cancel.cancel();
+        }
+        if running == Some(id) || helps_it {
             self.stop_server(cx);
         }
     }
@@ -991,7 +1016,7 @@ impl Shell {
     fn start_server(
         &mut self,
         model_id: i64,
-        launch: (Launch, Option<Target>),
+        launch: (Launch, Option<HelperTarget>),
         cx: &mut Context<Self>,
     ) -> Shared<oneshot::Receiver<StartEnd>> {
         self.stop_server(cx);
@@ -1047,7 +1072,7 @@ impl Shell {
     }
 
     /// What starting `model` takes, or `None` without a runtime.
-    pub(crate) fn launch_for(&self, model: &Model) -> Option<(Launch, Option<Target>)> {
+    pub(crate) fn launch_for(&self, model: &Model) -> Option<(Launch, Option<HelperTarget>)> {
         let RuntimeState::Installed(runtime_dir) = &self.runtime else {
             return None;
         };
@@ -1055,7 +1080,7 @@ impl Shell {
         // My models has not planned this model yet: plan it before it loads.
         let target = match planned {
             Some(_) => None,
-            None => self.plan_target(model),
+            None => self.helper_target(model),
         };
         let launch = Launch {
             runtime: runtime_dir.clone(),
@@ -1066,7 +1091,19 @@ impl Shell {
             projector: self.projector(model.id).map(|p| p.path.clone()),
             key_dir: self.folder_root().to_path_buf(),
             readings_dir: Some(self.folder.readings_dir()),
+            // A helper that failed to load once is not tried again this session: each try
+            // loads the model a second time.
+            helper: self
+                .planned_helper(model.id)
+                .filter(|_| self.chats.helper_dropped != Some(model.id))
+                .map(|helper| PathBuf::from(&helper.new.path)),
         };
+        let target = target.map(|mut target| {
+            if self.chats.helper_dropped == Some(model.id) {
+                target.helper = None;
+            }
+            target
+        });
         Some((launch, target))
     }
 
@@ -1406,6 +1443,13 @@ impl Shell {
         })
         .detach();
         self.new_chat(window, cx);
+    }
+
+    /// Stops a reply a remote server is writing, if there is one.
+    pub(crate) fn stop_remote_reply(&self) {
+        if let Some(reply) = self.chats.reply.as_ref().filter(|r| r.server_id.is_some()) {
+            reply.cancel.cancel();
+        }
     }
 
     /// How to stop the reply being written by a model on `server_id`, if there is one.
@@ -3263,7 +3307,7 @@ enum Engine {
     Local {
         model_id: i64,
         sampling: Sampling,
-        launch: (Launch, Option<Target>),
+        launch: (Launch, Option<HelperTarget>),
     },
     Remote {
         remote_model_id: i64,
@@ -3784,7 +3828,7 @@ async fn ensure_server(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
     model_id: i64,
-    launch: (Launch, Option<Target>),
+    launch: (Launch, Option<HelperTarget>),
     cancel: &Cancel,
 ) -> Result<(), Outcome> {
     let done = this
@@ -3873,22 +3917,26 @@ async fn load(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
     model_id: i64,
-    (mut launch, target): (Launch, Option<Target>),
+    (mut launch, target): (Launch, Option<HelperTarget>),
     cancel: &Cancel,
     generation: u64,
 ) -> StartEnd {
     if let Some(target) = target {
         let (runtime_dir, model) = (launch.runtime.clone(), launch.model.clone());
+        let helper = target.helper.clone();
         let planned = cx
             .background_executor()
-            .spawn(async move { runtime::plan(&runtime_dir, &model, target) })
+            .spawn(async move { runtime::plan_with_helper(&runtime_dir, &model, target) })
             .await;
-        // Without a plan the model still gets a short context that nearly always fits.
+        // Without a plan the model still gets a short context that nearly always fits, and
+        // no helper.
         if let Ok(plan) = planned {
             launch.context = plan.estimate.context;
+            launch.helper = plan.helper.and(helper);
         }
     }
     let (context, cpu_only) = (launch.context, launch.cpu_only);
+    let wants_helper = launch.helper.is_some();
     let Ok(start) = this.update(cx, |this, _| {
         (this.chats.server_generation == generation && !cancel.is_cancelled())
             .then(|| runtime::start(&this.net, launch, cancel))
@@ -3904,6 +3952,9 @@ async fn load(
         let current = this.chats.server_generation == generation;
         let end = match result {
             Ok((server, exited)) if current => {
+                if wants_helper && !server.helped() {
+                    this.chats.helper_dropped = Some(model_id);
+                }
                 this.chats.server = ServerState::Ready {
                     model_id,
                     fell_back: server.on_processor() && !cpu_only,

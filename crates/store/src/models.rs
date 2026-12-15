@@ -90,6 +90,9 @@ pub struct NewModel {
     pub context_length: Option<u64>,
     /// `None` for a model listed before the app read this from headers.
     pub thinking: Option<Thinking>,
+    /// What names its tokenizer (ADR 0020): `None` for a model listed before the app read
+    /// it, empty when the header does not name one.
+    pub vocab: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +111,8 @@ pub struct Overrides {
     /// The context length; `Some(None)` is Automatic, as in the settings.
     pub context_tokens: Option<Option<u32>>,
     pub run_on: Option<RunOn>,
+    /// The user turned its helper model off (ADR 0020).
+    pub helper_off: bool,
 }
 
 impl Overrides {
@@ -218,6 +223,7 @@ pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
                 .string("tokenizer.chat_template")
                 .map_or(Thinking::None, Thinking::from_template),
         ),
+        vocab: Some(header.vocab().unwrap_or_default()),
     })
 }
 
@@ -288,6 +294,7 @@ mod tests {
         assert!(!m.path.starts_with(r"\\?\"), "{}", m.path);
         assert!(Path::new(&m.path).is_absolute());
         assert!(m.modified_at > 1_700_000_000);
+        assert_eq!(m.vocab.as_deref(), Some(""), "the file names no tokenizer");
     }
 
     #[test]
@@ -354,6 +361,11 @@ mod tests {
         let db = crate::Db::open(&dir.path().join("app.sqlite3")).unwrap();
         let new = inspect(Path::new(&path)).unwrap();
         println!("{new:?}");
+        assert!(
+            new.vocab
+                .as_deref()
+                .is_some_and(|v| v.starts_with("gpt2/qwen2/151936/"))
+        );
         let added = crate::test_dir::block_on(db.add_model(new)).unwrap();
         assert!(matches!(added, crate::Added::New(_)));
     }

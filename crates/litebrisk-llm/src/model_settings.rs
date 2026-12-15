@@ -4,7 +4,7 @@
 use domain::fit::{AUTO_CONTEXT, ContextChoice, Memory, default_limit};
 use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
 use platform::memory::SystemMemory;
-use runtime::{Backend, CUDA_MIN_DRIVER, Gpu, Target};
+use runtime::{Backend, CUDA_MIN_DRIVER, Gpu, HelperTarget, Target};
 use store::{Model, RunOn, Settings};
 
 use crate::format;
@@ -113,6 +113,16 @@ impl Shell {
             memory,
             cpu_only: settings.run_on == RunOn::Processor,
             projector: self.projector(model.id).map_or(0, |p| p.size),
+        })
+    }
+
+    /// [`Self::plan_target`] with the helper `model` would load with (ADR 0020).
+    pub(crate) fn helper_target(&self, model: &Model) -> Option<HelperTarget> {
+        Some(HelperTarget {
+            target: self.plan_target(model)?,
+            helper: self
+                .helper_for(model)
+                .map(|helper| std::path::PathBuf::from(&helper.new.path)),
         })
     }
 

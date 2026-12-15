@@ -13,7 +13,7 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -68,6 +68,13 @@ pub struct Target {
     pub projector: u64,
 }
 
+/// What a plan is for, with the helper the model would load with (ADR 0020).
+#[derive(Debug, Clone)]
+pub struct HelperTarget {
+    pub target: Target,
+    pub helper: Option<PathBuf>,
+}
+
 /// A plan: what the model needs at the longest context that fits, and the memory it was
 /// planned against.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +84,9 @@ pub struct Plan {
     pub memory: Memory,
     /// The graphics cards the model would use; empty for the processor alone.
     pub gpus: Vec<Gpu>,
+    /// What the helper adds, already in `estimate`; `None` when there is none or it does
+    /// not fit beside the model.
+    pub helper: Option<u64>,
 }
 
 /// The longest context up to `target.wanted` that fits the memory limit, and what the model
@@ -86,8 +96,8 @@ pub struct Plan {
 /// Whether a graphics card has memory of its own, which the limit then does not cover, is
 /// what the runtime says about it, not a guess from its name or size (ADR 0009).
 pub fn plan(runtime: &Path, model: &Path, target: Target) -> Result<Plan, PlanError> {
-    let first_probe = printed(runtime, model, PROBES[0], None, target.cpu_only)?;
-    let second_probe = printed(runtime, model, PROBES[1], None, target.cpu_only)?;
+    let first_probe = printed(runtime, model, PROBES[0], None, target.cpu_only, &[])?;
+    let second_probe = printed(runtime, model, PROBES[1], None, target.cpu_only, &[])?;
     let gpus = first_probe.gpus.clone();
     let own: u64 = gpus
         .iter()
@@ -122,7 +132,44 @@ pub fn plan(runtime: &Path, model: &Path, target: Target) -> Result<Plan, PlanEr
         estimate,
         memory,
         gpus,
+        helper: None,
     })
+}
+
+/// [`plan`], then the helper at the same context if both fit the limit. The context is
+/// never shortened for the helper, and a helper the planner cannot read is left out.
+pub fn plan_with_helper(
+    runtime: &Path,
+    model: &Path,
+    target: HelperTarget,
+) -> Result<Plan, PlanError> {
+    let cpu_only = target.target.cpu_only;
+    let mut plan = plan(runtime, model, target.target)?;
+    let Some(helper) = target.helper else {
+        return Ok(plan);
+    };
+    if plan.estimate.placement == Placement::None {
+        return Ok(plan);
+    }
+    let Ok(alone) = estimate_with(
+        runtime,
+        &helper,
+        plan.estimate.context,
+        cpu_only,
+        &HELPER_CACHE.map(OsStr::new),
+    ) else {
+        return Ok(plan);
+    };
+    if alone.placement == Placement::None {
+        return Ok(plan);
+    }
+    let mut both = plan.estimate.clone();
+    both.add(&alone);
+    if plan.memory.holds(&both) {
+        plan.estimate = both;
+        plan.helper = Some(alone.total());
+    }
+    Ok(plan)
 }
 
 /// What the model in `model` needs at `context` tokens, using the planner in `runtime`.
@@ -132,6 +179,21 @@ pub fn estimate(
     model: &Path,
     context: u32,
     cpu_only: bool,
+) -> Result<Estimate, PlanError> {
+    estimate_with(runtime, model, context, cpu_only, &[])
+}
+
+/// The helper's KV cache type, as `llama-fit-params` takes it; the server takes the same
+/// values as `--spec-draft-type-k/v` (ADR 0020).
+pub(crate) const HELPER_CACHE: [&str; 4] = ["-ctk", "q8_0", "-ctv", "q8_0"];
+
+/// [`estimate`] with more planner arguments, such as another KV cache type.
+fn estimate_with(
+    runtime: &Path,
+    model: &Path,
+    context: u32,
+    cpu_only: bool,
+    extra: &[&OsStr],
 ) -> Result<Estimate, PlanError> {
     let exe = runtime.join("llama-fit-params.exe");
     let ctx = context.to_string();
@@ -144,6 +206,7 @@ pub fn estimate(
     if cpu_only {
         base.extend::<[&OsStr; 2]>(["-dev".as_ref(), "none".as_ref()]);
     }
+    base.extend_from_slice(extra);
 
     let fitted = run(&exe, runtime, &base, TIMEOUT, false)?;
     let placement = if fitted.success {
@@ -159,7 +222,7 @@ pub fn estimate(
         context,
         wanted: context,
         placement,
-        devices: printed(runtime, model, context, layers, cpu_only)?.devices,
+        devices: printed(runtime, model, context, layers, cpu_only, extra)?.devices,
     })
 }
 
@@ -183,6 +246,7 @@ fn printed(
     context: u32,
     gpu_layers: Option<u32>,
     cpu_only: bool,
+    extra: &[&OsStr],
 ) -> Result<Printed, PlanError> {
     let exe = runtime.join("llama-fit-params.exe");
     let ctx = context.to_string();
@@ -203,6 +267,7 @@ fn printed(
     if cpu_only {
         args.extend::<[&OsStr; 2]>(["-dev".as_ref(), "none".as_ref()]);
     }
+    args.extend_from_slice(extra);
     let printed = run(&exe, runtime, &args, TIMEOUT, true)?;
     if !printed.success {
         return Err(Error::Unreadable);

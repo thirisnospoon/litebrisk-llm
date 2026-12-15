@@ -15,6 +15,7 @@ use net::{Cancel, LocalError, Net};
 use platform::job::Job;
 
 use crate::buffers::Buffers;
+use crate::planner::HELPER_CACHE;
 
 /// Lines of the server's log kept to explain a crash. They stay in memory and are shown
 /// only when the server stops on its own; they are never written to disk.
@@ -38,6 +39,8 @@ pub struct Launch {
     pub key_dir: PathBuf,
     /// Where slots may be saved (ADR 0019); `None` turns saving off.
     pub readings_dir: Option<PathBuf>,
+    /// A small model with the same tokenizer that guesses ahead (ADR 0020).
+    pub helper: Option<PathBuf>,
 }
 
 /// A running server. Dropping it ends the process.
@@ -49,6 +52,8 @@ pub struct Server {
     key: String,
     on_processor: bool,
     reads_images: bool,
+    /// The helper it was started with (ADR 0020).
+    helper: Option<PathBuf>,
     buffers: Arc<Mutex<Buffers>>,
 }
 
@@ -98,6 +103,16 @@ impl Server {
         self.reads_images
     }
 
+    /// Whether the model was loaded with its helper.
+    pub fn helped(&self) -> bool {
+        self.helper.is_some()
+    }
+
+    /// The helper's file, which the runtime keeps open while it runs.
+    pub fn helper(&self) -> Option<&Path> {
+        self.helper.as_deref()
+    }
+
     /// What the model takes on each device, measured by llama.cpp while it loaded: system
     /// memory first, then each graphics card. Empty if the log reported no buffers.
     pub fn measured(&self) -> Vec<DeviceUsage> {
@@ -134,6 +149,15 @@ pub fn start(
         {
             launch.readings_dir = None;
         }
+        // A helper the runtime cannot load (another tokenizer inside, not enough memory at
+        // this moment) is dropped before anything else is tried: the model alone is what
+        // the user asked for.
+        if launch.helper.is_some() {
+            match start_retrying_port(&net, &launch, &cancel).await {
+                Err(StartError::Exited(_)) => launch.helper = None,
+                other => return other,
+            }
+        }
         match start_on_any(&net, &launch, &cancel).await {
             // A projector this runtime cannot load: the model still answers in text
             // (ADR 0014).
@@ -154,14 +178,7 @@ async fn start_on_any(
     launch: &Launch,
     cancel: &Cancel,
 ) -> Result<(Server, oneshot::Receiver<Exited>), StartError> {
-    // A port taken between picking it and the server binding it makes the server exit at
-    // once; one more try with another port covers that.
-    let first = match start_once(net, launch, cancel).await {
-        Err(StartError::Exited(exited)) if exited.log.iter().any(|l| l.contains("bind")) => {
-            start_once(net, launch, cancel).await
-        }
-        other => other,
-    };
+    let first = start_retrying_port(net, launch, cancel).await;
     // A graphics driver that lists a device and then fails to load the model onto it:
     // the processor can still run it (ADR 0009).
     match first {
@@ -171,6 +188,21 @@ async fn start_on_any(
                 ..launch.clone()
             };
             start_once(net, &on_processor, cancel).await
+        }
+        other => other,
+    }
+}
+
+/// A port taken between picking it and the server binding it makes the server exit at
+/// once; one more try with another port covers that.
+async fn start_retrying_port(
+    net: &Net,
+    launch: &Launch,
+    cancel: &Cancel,
+) -> Result<(Server, oneshot::Receiver<Exited>), StartError> {
+    match start_once(net, launch, cancel).await {
+        Err(StartError::Exited(exited)) if exited.log.iter().any(|l| l.contains("bind")) => {
+            start_once(net, launch, cancel).await
         }
         other => other,
     }
@@ -256,7 +288,12 @@ async fn spawn_and_wait(
         })
         .map_err(StartError::Spawn)?;
 
-    let limit = load_limit(launch.model_size);
+    let helper_size = launch
+        .helper
+        .as_ref()
+        .and_then(|h| std::fs::metadata(h).ok())
+        .map_or(0, |m| m.len());
+    let limit = load_limit(launch.model_size.saturating_add(helper_size));
     let started = Instant::now();
     loop {
         if let Ok(Some(exited)) = exit_rx.try_recv() {
@@ -288,6 +325,7 @@ async fn spawn_and_wait(
             key,
             on_processor: launch.cpu_only,
             reads_images: launch.projector.is_some(),
+            helper: launch.helper.clone(),
             buffers,
         },
         exit_rx,
@@ -334,6 +372,18 @@ fn arguments(launch: &Launch, port: u16, key_file: &Path) -> Vec<OsString> {
     if let Some(dir) = &launch.readings_dir {
         args.push("--slot-save-path".into());
         args.push(dir.into());
+    }
+    if let Some(helper) = &launch.helper {
+        // It follows the model's devices, `-dev none` included. Its KV cache is as long as
+        // the model's; q8_0 halves it and guesses as well, and the plan counts it so.
+        args.push("--spec-type".into());
+        args.push("draft-simple".into());
+        args.push("--spec-draft-type-k".into());
+        args.push(HELPER_CACHE[1].into());
+        args.push("--spec-draft-type-v".into());
+        args.push(HELPER_CACHE[3].into());
+        args.push("--spec-draft-model".into());
+        args.push(helper.clone().into());
     }
     args.push("--api-key-file".into());
     args.push(key_file.into());
@@ -385,7 +435,34 @@ mod tests {
             projector: None,
             key_dir: r"C:\data".into(),
             readings_dir: None,
+            helper: None,
         }
+    }
+
+    #[test]
+    fn a_helper_is_passed_only_when_there_is_one() {
+        let flags = |launch: &Launch| -> Vec<String> {
+            arguments(launch, 5000, Path::new(r"C:\data\server.key"))
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let alone = flags(&launch());
+        assert!(!alone.iter().any(|a| a.starts_with("--spec")));
+        let with = Launch {
+            helper: Some(r"C:\models\small.gguf".into()),
+            ..launch()
+        };
+        let args = flags(&with);
+        let at = args.iter().position(|a| a == "--spec-type").unwrap();
+        assert_eq!(args[at + 1], "draft-simple");
+        let at = args
+            .iter()
+            .position(|a| a == "--spec-draft-type-v")
+            .unwrap();
+        assert_eq!(args[at + 1], "q8_0");
+        let at = args.iter().position(|a| a == "--spec-draft-model").unwrap();
+        assert_eq!(args[at + 1], r"C:\models\small.gguf");
     }
 
     #[test]

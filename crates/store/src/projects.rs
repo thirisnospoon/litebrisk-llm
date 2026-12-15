@@ -236,6 +236,7 @@ mod tests {
             file_type: None,
             context_length: None,
             thinking: None,
+            vocab: None,
         };
         let crate::Added::New(model) = block_on(db.add_model(new)).unwrap() else {
             panic!("new model expected");

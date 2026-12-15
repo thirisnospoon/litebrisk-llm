@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/9.sql"),
     include_str!("schema/10.sql"),
     include_str!("schema/11.sql"),
+    include_str!("schema/12.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -143,8 +144,9 @@ impl Db {
             }
             tx.execute(
                 "INSERT INTO models (path, ownership, size_bytes, modified_at, header_bytes, name,
-                     architecture, size_label, file_type, context_length, thinking, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, unixepoch())",
+                     architecture, size_label, file_type, context_length, thinking, vocab,
+                     added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, unixepoch())",
                 params![
                     model.path,
                     model.ownership.as_str(),
@@ -157,6 +159,7 @@ impl Db {
                     model.file_type,
                     model.context_length,
                     model.thinking.map(Thinking::as_str),
+                    model.vocab,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -166,17 +169,18 @@ impl Db {
         })
     }
 
-    /// Records what a model's template lets the app set about its thinking, for a model
-    /// listed before the app read it.
-    pub fn set_model_thinking(
+    /// Records what the app reads from a model's header, for a model listed before the app
+    /// read it: what its template lets the app set about thinking, and its tokenizer.
+    pub fn set_model_header_facts(
         &self,
         id: i64,
         thinking: Thinking,
+        vocab: String,
     ) -> impl Future<Output = Result<(), DbError>> + use<> {
         self.call(move |conn| {
             conn.execute(
-                "UPDATE models SET thinking = ?2 WHERE id = ?1",
-                params![id, thinking.as_str()],
+                "UPDATE models SET thinking = ?2, vocab = ?3 WHERE id = ?1",
+                params![id, thinking.as_str(), vocab],
             )?;
             Ok(())
         })
@@ -211,8 +215,13 @@ impl Db {
         self.call(move |conn| {
             let context = overrides.context_tokens.map(|c| c.unwrap_or(0));
             conn.execute(
-                "UPDATE models SET context_tokens = ?2, run_on = ?3 WHERE id = ?1",
-                params![id, context, overrides.run_on.map(RunOn::as_str)],
+                "UPDATE models SET context_tokens = ?2, run_on = ?3, helper = ?4 WHERE id = ?1",
+                params![
+                    id,
+                    context,
+                    overrides.run_on.map(RunOn::as_str),
+                    overrides.helper_off.then_some("off"),
+                ],
             )?;
             Ok(())
         })
@@ -275,7 +284,7 @@ fn moved_path(path: &str, old_root: &str, new_root: &str) -> Option<String> {
 
 const SELECT_MODEL: &str = "SELECT id, path, ownership, size_bytes, modified_at, header_bytes, \
      name, architecture, size_label, file_type, context_length, added_at, thinking, label, \
-     context_tokens, run_on FROM models";
+     context_tokens, run_on, vocab, helper FROM models";
 
 fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
     let ownership: String = row.get(2)?;
@@ -310,6 +319,7 @@ fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
                     })
                 })
                 .transpose()?,
+            vocab: row.get(16)?,
         },
         added_at: row.get(11)?,
         label: row.get(13)?,
@@ -319,6 +329,7 @@ fn model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Model> {
             run_on: row
                 .get::<_, Option<String>>(15)?
                 .and_then(|r| RunOn::parse(&r)),
+            helper_off: row.get::<_, Option<String>>(17)?.as_deref() == Some("off"),
         },
     })
 }
@@ -393,6 +404,7 @@ mod tests {
             file_type: Some("Q8_0".into()),
             context_length: Some(40960),
             thinking: Some(Thinking::Switch),
+            vocab: Some("gpt2/qwen2/151936/151387/151643/151645".into()),
         }
     }
 
@@ -443,10 +455,12 @@ mod tests {
             Overrides {
                 context_tokens: Some(Some(8192)),
                 run_on: Some(RunOn::Processor),
+                helper_off: true,
             },
             Overrides {
                 context_tokens: Some(None),
                 run_on: Some(RunOn::Auto),
+                helper_off: false,
             },
             Overrides::default(),
         ] {
@@ -498,13 +512,17 @@ mod tests {
         let db = Db::open(&dir.path().join("app.sqlite3")).unwrap();
         let mut old = new_model("D:\\m\\old.gguf");
         old.thinking = None;
+        old.vocab = None;
         let Added::New(old) = block_on(db.add_model(old)).unwrap() else {
             panic!("expected a new row");
         };
         assert_eq!(old.new.thinking, None);
-        block_on(db.set_model_thinking(old.id, Thinking::Levels)).unwrap();
+        assert_eq!(old.new.vocab, None);
+        block_on(db.set_model_header_facts(old.id, Thinking::Levels, "gpt2/-/3/-/1/2".into()))
+            .unwrap();
         let listed = block_on(db.models()).unwrap();
         assert_eq!(listed[0].new.thinking, Some(Thinking::Levels));
+        assert_eq!(listed[0].new.vocab.as_deref(), Some("gpt2/-/3/-/1/2"));
     }
 
     #[test]

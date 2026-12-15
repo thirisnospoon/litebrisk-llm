@@ -926,6 +926,7 @@ mod tests {
             file_type: None,
             context_length: None,
             thinking: None,
+            vocab: None,
         };
         let Added::New(model) = block_on(db.add_model(model)).unwrap() else {
             panic!("new model expected");
@@ -954,6 +955,7 @@ mod tests {
             file_type: None,
             context_length: None,
             thinking: None,
+            vocab: None,
         };
         let (Added::New(a), Added::New(b)) = (
             block_on(db.add_model(model("D:/a.gguf"))).unwrap(),

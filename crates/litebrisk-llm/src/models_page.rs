@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
+use domain::helper::{Candidate, pick_helper};
 use gpui::{
     AnyElement, AppContext, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
@@ -97,7 +98,7 @@ impl Shell {
                 this.models.loaded = true;
                 cx.notify();
                 this.estimate_next(cx);
-                this.read_thinking(cx);
+                this.read_header_facts(cx);
             });
         })
         .detach();
@@ -128,14 +129,17 @@ impl Shell {
             .map(|(_, speed)| *speed)
     }
 
-    /// Models listed before the app read what their templates allow about thinking: read
-    /// it from each header once and record it.
-    fn read_thinking(&mut self, cx: &mut Context<Self>) {
+    /// Models listed before the app read what their templates allow about thinking, or
+    /// their tokenizer: read both from each header once and record them.
+    fn read_header_facts(&mut self, cx: &mut Context<Self>) {
         let unread: Vec<(i64, String)> = self
             .models
             .rows
             .iter()
-            .filter(|r| r.model.new.thinking.is_none() && r.file == FileState::Present)
+            .filter(|r| {
+                (r.model.new.thinking.is_none() || r.model.new.vocab.is_none())
+                    && r.file == FileState::Present
+            })
             .map(|r| (r.model.id, r.model.new.path.clone()))
             .collect();
         if unread.is_empty() {
@@ -149,21 +153,29 @@ impl Shell {
                     unread
                         .into_iter()
                         .filter_map(|(id, path)| {
-                            let thinking = store::inspect(Path::new(&path)).ok()?.thinking?;
-                            Some((id, thinking))
+                            let read = store::inspect(Path::new(&path)).ok()?;
+                            Some((id, read.thinking?, read.vocab?))
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
-            for &(id, thinking) in &read {
+            for (id, thinking, vocab) in &read {
                 // Not recorded means it is read again next start; nothing else depends on it.
-                let _ = db.set_model_thinking(id, thinking).await;
+                let _ = db
+                    .set_model_header_facts(*id, *thinking, vocab.clone())
+                    .await;
             }
             let _ = this.update(cx, |this, cx| {
-                for (id, thinking) in read {
+                let pairs_changed = !read.is_empty();
+                for (id, thinking, vocab) in read {
                     if let Some(row) = this.models.rows.iter_mut().find(|r| r.model.id == id) {
                         row.model.new.thinking = Some(thinking);
+                        row.model.new.vocab = Some(vocab);
                     }
+                }
+                // A model may now have a helper, or be one.
+                if pairs_changed {
+                    this.replan(cx);
                 }
                 cx.notify();
             });
@@ -290,6 +302,7 @@ impl Shell {
             .models
             .rows
             .partition_point(|r| r.model.new.name <= model.new.name);
+        let pairs = self.shares_vocab(&model);
         self.models.rows.insert(
             at,
             Row {
@@ -299,7 +312,32 @@ impl Shell {
                 projector,
             },
         );
+        // Another model may now have it as a helper (ADR 0020).
+        if pairs {
+            self.replan(cx);
+        }
         self.estimate_next(cx);
+    }
+
+    /// Whether another listed model has `model`'s tokenizer, so that one may help the
+    /// other.
+    fn shares_vocab(&self, model: &Model) -> bool {
+        let Some(vocab) = model.new.vocab.as_deref().filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        self.models
+            .rows
+            .iter()
+            .any(|r| r.model.id != model.id && r.model.new.vocab.as_deref() == Some(vocab))
+    }
+
+    /// Takes model `id` off the list, planning again the models it may have helped.
+    fn drop_row(&mut self, id: i64, cx: &mut Context<Self>) {
+        let pairs = self.listed_model(id).is_some_and(|m| self.shares_vocab(m));
+        self.models.rows.retain(|r| r.model.id != id);
+        if pairs {
+            self.replan(cx);
+        }
     }
 
     /// The projector found next to model `id`, if it reads images.
@@ -310,6 +348,32 @@ impl Shell {
             .find(|r| r.model.id == id)?
             .projector
             .as_ref()
+    }
+
+    /// The model that helps `model` write faster, among those present (ADR 0020); `None`
+    /// when there is none or the user turned it off for this model.
+    pub(crate) fn helper_for(&self, model: &Model) -> Option<&Model> {
+        if model.overrides.helper_off {
+            return None;
+        }
+        fn candidate(m: &Model, reads_images: bool) -> Candidate<'_> {
+            Candidate {
+                id: m.id,
+                vocab: m.new.vocab.as_deref().unwrap_or(""),
+                size_bytes: m.new.size_bytes,
+                reads_images,
+            }
+        }
+        let candidate = |m| candidate(m, self.projector(m.id).is_some());
+        let present: Vec<Candidate<'_>> = self
+            .models
+            .rows
+            .iter()
+            .filter(|r| r.file == FileState::Present)
+            .map(|r| candidate(&r.model))
+            .collect();
+        let pick = pick_helper(&candidate(model), &present)?;
+        self.listed_model(pick.id)
     }
 
     /// The listed model whose path ends with `tail`, ignoring case as Windows does. The
@@ -386,7 +450,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.models.rows.retain(|r| r.model.id != id);
+                        this.drop_row(id, cx);
                         this.model_removed(id, cx);
                     }
                     Err(error) => this
@@ -465,7 +529,7 @@ impl Shell {
             };
             let _ = this.update(cx, |this, cx| {
                 if gone {
-                    this.models.rows.retain(|r| r.model.id != id);
+                    this.drop_row(id, cx);
                     this.model_removed(id, cx);
                 }
                 if let Some(message) = message {
@@ -730,12 +794,16 @@ impl Shell {
         let id = row.model.id;
         let managed = m.ownership == Ownership::Managed;
         let own = tune::summary(row.model.overrides);
+        let helper = self
+            .planned_helper(id)
+            .map(|h| format!("Writes faster with {}", h.display_name()));
         let details = [
             m.size_label.as_deref(),
             m.file_type.as_deref(),
             Some(&format::bytes(m.size_bytes)),
             row.projector.is_some().then_some("Reads images"),
             (!managed).then_some("Imported, stays where it is"),
+            helper.as_deref(),
             own.as_deref(),
         ]
         .into_iter()

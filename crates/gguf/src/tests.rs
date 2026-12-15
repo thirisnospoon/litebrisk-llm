@@ -301,3 +301,55 @@ fn reads_a_real_model() {
         h.data_bytes
     );
 }
+
+fn tokenizer(pre: Option<&str>, tokens: u64, eos: Option<u32>) -> Header {
+    let keys = 2 + u64::from(pre.is_some()) + u64::from(eos.is_some()) + 1;
+    let mut g = Gguf::new(3, 0, keys);
+    g.kv_str("tokenizer.ggml.model", "gpt2");
+    if let Some(pre) = pre {
+        g.kv_str("tokenizer.ggml.pre", pre);
+    }
+    g.str("tokenizer.ggml.tokens").u32(9).u32(8).u64(tokens);
+    for i in 0..tokens {
+        g.str(&format!("t{i}"));
+    }
+    g.kv_u32("tokenizer.ggml.bos_token_id", 1);
+    if let Some(eos) = eos {
+        g.kv_u32("tokenizer.ggml.eos_token_id", eos);
+    }
+    g.read().unwrap()
+}
+
+#[test]
+fn the_vocabulary_is_named_by_its_tokenizer_fields() {
+    let h = tokenizer(Some("qwen2"), 3, Some(2));
+    assert_eq!(h.vocab().as_deref(), Some("gpt2/qwen2/3/-/1/2"));
+    assert_eq!(
+        tokenizer(None, 3, Some(2)).vocab().as_deref(),
+        Some("gpt2/-/3/-/1/2")
+    );
+    assert_ne!(h.vocab(), tokenizer(Some("qwen2"), 4, Some(2)).vocab());
+    assert_ne!(h.vocab(), tokenizer(Some("llama3"), 3, Some(2)).vocab());
+}
+
+#[test]
+fn a_vocabulary_without_an_end_token_or_tokens_has_no_name() {
+    assert_eq!(tokenizer(Some("qwen2"), 3, None).vocab(), None);
+    assert_eq!(tokenizer(Some("qwen2"), 0, Some(2)).vocab(), None);
+    assert_eq!(model().read().unwrap().vocab(), None);
+}
+
+#[test]
+fn odd_tokenizer_names_are_not_used() {
+    let long = "x".repeat(65);
+    assert_eq!(
+        tokenizer(Some(&long), 3, Some(2)).vocab().as_deref(),
+        Some("gpt2/-/3/-/1/2")
+    );
+    assert_eq!(
+        tokenizer(Some("qw\u{202e}en"), 3, Some(2))
+            .vocab()
+            .as_deref(),
+        Some("gpt2/-/3/-/1/2")
+    );
+}

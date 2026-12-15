@@ -26,6 +26,8 @@ const MAX_TENSOR_NAME_LEN: u64 = 1024;
 const MAX_DIMS: u32 = 4;
 const MAX_ALIGNMENT: u32 = 1024 * 1024;
 const DEFAULT_ALIGNMENT: u32 = 32;
+/// Tokenizer type and pre-tokenizer names are short words such as `gpt2` and `qwen2`.
+const MAX_VOCAB_PART: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -145,6 +147,31 @@ impl Header {
             return Some(label.to_owned());
         }
         count_label(self.parameters)
+    }
+
+    /// What identifies the model's tokenizer: its type, pre-tokenizer, the number of tokens
+    /// and merges, and the begin and end token ids. Two models with the same one can share
+    /// guesses (ADR 0020). `None` when the type, the tokens or the end token is missing.
+    pub fn vocab(&self) -> Option<String> {
+        let text = |key: &str| {
+            self.string(key)
+                .filter(|s| !s.is_empty() && s.len() <= MAX_VOCAB_PART && s.is_ascii())
+        };
+        let count = |key: &str| match self.get(key) {
+            Some(Value::Array { len, .. }) => Some(*len),
+            _ => None,
+        };
+        let id = |key: &str| self.get(key).and_then(Value::as_u64);
+        let model = text("tokenizer.ggml.model")?;
+        let tokens = count("tokenizer.ggml.tokens").filter(|&n| n > 0)?;
+        let eos = id("tokenizer.ggml.eos_token_id")?;
+        let or_none = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |v| v.to_string());
+        Some(format!(
+            "{model}/{}/{tokens}/{}/{}/{eos}",
+            text("tokenizer.ggml.pre").unwrap_or("-"),
+            or_none(count("tokenizer.ggml.merges")),
+            or_none(id("tokenizer.ggml.bos_token_id")),
+        ))
     }
 
     /// Checks that a file of `len` bytes holds all the tensor data the header describes.

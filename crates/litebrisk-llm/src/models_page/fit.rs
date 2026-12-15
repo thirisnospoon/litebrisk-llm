@@ -9,6 +9,8 @@ use gpui::{
 };
 
 use super::{FileState, Row};
+use store::Model;
+
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
@@ -43,6 +45,9 @@ pub(super) enum Fit {
         estimate: Estimate,
         memory: Memory,
         assessment: Assessment,
+        /// The helper planned with it and the bytes it adds, already in `estimate`
+        /// (ADR 0020).
+        helper: Option<(i64, u64)>,
     },
     Failed(SharedString),
 }
@@ -57,6 +62,35 @@ impl Shell {
         }
         self.forget_remote_fits(cx);
         self.estimate_next(cx);
+    }
+
+    /// The helper model `id` was planned with, if it is still listed and present.
+    pub(crate) fn planned_helper(&self, id: i64) -> Option<&Model> {
+        let row = self.models.rows.iter().find(|r| r.model.id == id)?;
+        let Fit::Known {
+            helper: Some((helper, _)),
+            ..
+        } = &row.fit
+        else {
+            return None;
+        };
+        self.models
+            .rows
+            .iter()
+            .find(|r| r.model.id == *helper && r.file == FileState::Present)
+            .map(|r| &r.model)
+    }
+
+    /// What the planned helper of model `id` adds to its memory, in bytes.
+    pub(crate) fn planned_helper_bytes(&self, id: i64) -> Option<u64> {
+        let row = self.models.rows.iter().find(|r| r.model.id == id)?;
+        match &row.fit {
+            Fit::Known {
+                helper: Some((_, bytes)),
+                ..
+            } => Some(*bytes),
+            _ => None,
+        }
     }
 
     /// The context a chat on model `id` runs with: the one planned for it, if known.
@@ -86,9 +120,14 @@ impl Shell {
         else {
             return;
         };
-        let Some(target) = self.plan_target(&self.models.rows[ix].model) else {
+        let Some(target) = self.helper_target(&self.models.rows[ix].model) else {
             return;
         };
+        let helper_id = target
+            .helper
+            .as_ref()
+            .and_then(|_| self.helper_for(&self.models.rows[ix].model))
+            .map(|m| m.id);
         let row = &mut self.models.rows[ix];
         row.fit = Fit::Checking;
         let id = row.model.id;
@@ -97,7 +136,7 @@ impl Shell {
         self.models.estimating = true;
         let work = cx
             .background_executor()
-            .spawn(async move { runtime::plan(&runtime, &path, target) });
+            .spawn(async move { runtime::plan_with_helper(&runtime, &path, target) });
         cx.spawn(async move |this, cx| {
             let planned = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -117,6 +156,7 @@ impl Shell {
                     row.fit = match planned {
                         Ok(plan) => Fit::Known {
                             assessment: assess(&plan.estimate, plan.memory),
+                            helper: helper_id.zip(plan.helper),
                             estimate: plan.estimate,
                             memory: plan.memory,
                         },
@@ -164,6 +204,7 @@ impl Shell {
                     estimate,
                     memory,
                     assessment,
+                    ..
                 },
                 _,
             ) => {

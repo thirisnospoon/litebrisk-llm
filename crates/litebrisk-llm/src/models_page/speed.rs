@@ -102,8 +102,9 @@ impl Shell {
             cx.notify();
             return;
         };
-        // Text only, and a context that loads anywhere.
+        // Text only, the model alone (ADR 0020), and a context that loads anywhere.
         launch.projector = None;
+        launch.helper = None;
         launch.context = model
             .new
             .context_length

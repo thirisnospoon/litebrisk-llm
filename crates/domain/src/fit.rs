@@ -102,6 +102,20 @@ impl Estimate {
         *weights = weights.saturating_add(bytes);
     }
 
+    /// Adds what another model loaded with this one takes, device by device (ADR 0020).
+    pub fn add(&mut self, other: &Estimate) {
+        for d in &other.devices {
+            match self.devices.iter_mut().find(|own| own.device == d.device) {
+                Some(own) => {
+                    own.usage.weights = own.usage.weights.saturating_add(d.usage.weights);
+                    own.usage.context = own.usage.context.saturating_add(d.usage.context);
+                    own.usage.compute = own.usage.compute.saturating_add(d.usage.compute);
+                }
+                None => self.devices.push(d.clone()),
+            }
+        }
+    }
+
     pub fn uses_gpu(&self) -> bool {
         self.devices
             .iter()
@@ -152,6 +166,20 @@ impl Memory {
     }
 
     /// Room for everything a model uses, on any device: what [`longest_context`] fills.
+    /// Whether `e` fits: what the limit covers within it, everything within [`Self::room`],
+    /// and what goes on a graphics card with its own memory within that card's memory.
+    pub fn holds(&self, e: &Estimate) -> bool {
+        let on_cards = e
+            .devices
+            .iter()
+            .filter(|d| matches!(d.device, Device::Gpu(_)))
+            .fold(0u64, |sum, d| sum.saturating_add(d.usage.total()));
+        let cards_ok = self
+            .discrete_gpu
+            .is_none_or(|gpu| on_cards <= gpu.saturating_sub(GPU_MARGIN));
+        self.counted(e) <= self.limit && e.total() <= self.room() && cards_ok
+    }
+
     pub fn room(&self) -> u64 {
         self.limit.saturating_add(
             self.discrete_gpu
@@ -367,6 +395,75 @@ mod tests {
         };
         empty.add_projector(100 * MIB);
         assert_eq!(empty.host().weights, 100 * MIB);
+    }
+
+    #[test]
+    fn a_card_with_its_own_memory_must_hold_what_goes_on_it() {
+        let gpu = Device::Gpu("CUDA0".into());
+        let both = Estimate {
+            context: 8192,
+            wanted: 8192,
+            placement: Placement::Split { gpu_layers: 30 },
+            devices: vec![
+                DeviceUsage {
+                    device: Device::Host,
+                    usage: usage(2000, 200, 100),
+                },
+                DeviceUsage {
+                    device: gpu,
+                    usage: usage(6000, 1000, 500),
+                },
+            ],
+        };
+        let memory = |card_gb: u64| Memory {
+            total: 32 * GIB,
+            available: 20 * GIB,
+            limit: 24 * GIB,
+            discrete_gpu: Some(card_gb * GIB),
+        };
+        assert!(
+            !memory(8).holds(&both),
+            "7.3 GB on an 8 GB card leaves no margin"
+        );
+        assert!(memory(12).holds(&both));
+        let shared = Memory {
+            discrete_gpu: None,
+            ..memory(8)
+        };
+        assert!(shared.holds(&both));
+    }
+
+    #[test]
+    fn a_helper_adds_up_device_by_device() {
+        let gpu = Device::Gpu("Vulkan0".into());
+        let mut model = Estimate {
+            context: 8192,
+            wanted: 8192,
+            placement: Placement::Whole,
+            devices: vec![DeviceUsage {
+                device: gpu.clone(),
+                usage: usage(8600, 1280, 300),
+            }],
+        };
+        let helper = Estimate {
+            devices: vec![
+                DeviceUsage {
+                    device: Device::Host,
+                    usage: usage(158, 0, 16),
+                },
+                DeviceUsage {
+                    device: gpu,
+                    usage: usage(604, 896, 30),
+                },
+            ],
+            ..model.clone()
+        };
+        let before = model.total();
+        model.add(&helper);
+        assert_eq!(model.total(), before + helper.total());
+        assert_eq!(model.devices.len(), 2);
+        assert_eq!(model.devices[0].usage, usage(9204, 2176, 330));
+        assert_eq!(model.host(), usage(158, 0, 16));
     }
 
     fn usage(weights: u64, context: u64, compute: u64) -> Usage {

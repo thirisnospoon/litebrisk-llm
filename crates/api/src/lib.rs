@@ -12,7 +12,7 @@ mod serve;
 mod tests;
 mod tools;
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 
 use futures_channel::{mpsc, oneshot};
 use net::{Cancel, Net};
@@ -128,7 +128,7 @@ impl Drop for Listening {
     }
 }
 
-/// Takes the port on 127.0.0.1 and serves on the network thread. The port is bound before
+/// Takes the port on 127.0.0.1, and on ::1 where it can, and serves on the network thread. The port is bound before
 /// this returns, so a port in use is reported here.
 pub fn start(
     net: &Net,
@@ -172,10 +172,20 @@ fn listen(
         .local_addr()
         .map_err(|e| StartError::Unavailable(e.to_string()))?
         .port();
+    // Programs that look up `localhost` may get ::1 first (Node.js does), so the same port
+    // is taken there too when it can be. Without IPv6, or with ::1 taken by another
+    // program, 127.0.0.1 still answers.
+    let second = TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+        .ok()
+        .filter(|l| l.set_nonblocking(true).is_ok());
     let stop = Cancel::new();
     let shared = serve::Shared::new(net.clone(), port, key, dialect, asks, stop.clone());
-    net.spawn(serve::run(listener, shared))
+    net.spawn(serve::run(listener, shared.clone()))
         .map_err(StartError::Unavailable)?;
+    // Not having ::1 is not a failure; 127.0.0.1 already answers.
+    if let Some(second) = second {
+        let _ = net.spawn(serve::run(second, shared));
+    }
     Ok(Listening { port, stop })
 }
 

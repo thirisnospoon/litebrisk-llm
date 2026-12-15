@@ -17,7 +17,7 @@ Programs that speak this style never send one, so the listener accepts requests 
 `Authorization`. That makes it weaker than the OpenAI-style API, and the setting says so
 in words: any program on this computer can use the models through it. What still holds:
 
-- `127.0.0.1` only, so nothing on the network reaches it.
+- `127.0.0.1` (and `::1`, as in ADR 0012) only, so nothing on the network reaches it.
 - The `Host` check stops DNS rebinding, and a request with `Origin` gets 403, so web pages
   cannot use it at all. Without the key these two checks are the whole defence against
   pages, and they stay before everything else.
