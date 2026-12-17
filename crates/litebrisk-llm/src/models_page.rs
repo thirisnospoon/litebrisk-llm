@@ -65,9 +65,10 @@ pub(crate) struct ModelList {
     confirm_delete: Option<i64>,
     /// The model whose own settings are open.
     tuning: Option<i64>,
-    /// The speed measurement running, and the results of those done (ADR 0015).
+    /// The speed run going on, and each model's runs once its settings were opened
+    /// (ADR 0021).
     bench: Option<speed::Bench>,
-    measured: HashMap<i64, Vec<speed::Trial>>,
+    measured: HashMap<i64, speed::Measured>,
 }
 
 impl Shell {
@@ -356,6 +357,11 @@ impl Shell {
         if model.overrides.helper_off {
             return None;
         }
+        self.helper_pick(model)
+    }
+
+    /// The model that would help `model`, whether or not the user turned helpers off for it.
+    pub(crate) fn helper_pick(&self, model: &Model) -> Option<&Model> {
         fn candidate(m: &Model, reads_images: bool) -> Candidate<'_> {
             Candidate {
                 id: m.id,

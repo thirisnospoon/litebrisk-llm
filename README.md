@@ -115,9 +115,9 @@ are no layer counts to tune, which is a shame only if tuning layer counts was yo
 - Going back to a long chat, the app loads what the model already read from disk instead
   of making it read the whole conversation again. With Qwen3 0.6B a 3,000-token chat went
   from 3.7 seconds to 0.2.
-- Measure speed tells you whether a model runs faster on your graphics card or on the
-  processor, and switches it in one click. Integrated graphics sometimes lose that race;
-  now you will know.
+- Find the fastest settings tries a model on your graphics card, on the processor and
+  with its helper, and switches to the winner in one click. Integrated graphics sometimes
+  lose that race; now you will know.
 
 ### Find any GGUF model on Hugging Face
 

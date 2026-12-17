@@ -42,6 +42,18 @@ pub(crate) fn thousands(n: u32) -> String {
     }
 }
 
+/// "today", "3 days ago", "2 months ago", "1 year ago": coarse on purpose.
+pub(crate) fn ago(now: i64, then: i64) -> String {
+    let days = (now - then).max(0) / 86_400;
+    let (n, unit) = match days {
+        0 => return "today".to_owned(),
+        1..31 => (days, "day"),
+        31..365 => (days / 30, "month"),
+        _ => (days / 365, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
 /// `text` with its first letter capitalized, for an error message that starts a sentence.
 pub(crate) fn sentence(text: &str) -> String {
     let mut chars = text.chars();

@@ -14,9 +14,18 @@ All notable changes are listed here. The project follows
   and starts without it if it cannot load. My models shows "Writes faster with ..." on
   the model; its settings turn the helper off, and offer Qwen3 0.6B (610 MB) for larger
   Qwen3 models that have none. Models that read images run without one.
+- Measure speed is now Find the fastest settings: it tries the model on the graphics
+  card, on the processor and with its helper, times three short chat replies each way,
+  and shows writing and reading speed, the time to the first word and the memory used.
+  When another way writes at least 10% faster than the model's settings, one button
+  switches to it. Runs are kept, up to 20 per model, with the llama.cpp build, so a new
+  runtime or driver can be compared with the last run.
 
 ### Fixed
 
+- A model loaded on the processor only showed far too little memory in use after loading
+  (1.7 GB for Qwen3 14B, which takes about 10 GB): pieces of the mapped file past the 64th
+  were not counted.
 - Turning on Work offline now stops a remote reply being written, instead of letting it
   finish.
 - The local APIs also answer on `::1`, so programs that look up `localhost` and try IPv6

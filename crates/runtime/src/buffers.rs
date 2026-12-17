@@ -5,7 +5,8 @@
 
 use domain::fit::{Device, DeviceUsage, Usage};
 
-/// A model loads a few buffers per device; more lines than this are not a load.
+/// Distinct buffers kept, by device and kind. A model mapped from disk on the processor
+/// reports one line per mapped piece, a hundred or more, which add up into one.
 const MAX_BUFFERS: usize = 64;
 const MIB: f64 = 1024.0 * 1024.0;
 /// A petabyte: any figure above it is a misreading.
@@ -41,9 +42,8 @@ impl Buffers {
                 (self.projector.take(), rest.trim().strip_suffix(" backend"))
                 && !device.is_empty()
                 && !device.contains(char::is_whitespace)
-                && self.found.len() < MAX_BUFFERS
             {
-                self.found.push((device.to_owned(), Kind::Weights, bytes));
+                self.add(device, Kind::Weights, bytes);
             }
             return;
         }
@@ -66,12 +66,24 @@ impl Buffers {
             _ => return,
         };
         // A line with no device before the kind starts with the function's name.
-        if device.ends_with(':') || self.found.len() == MAX_BUFFERS {
+        if device.ends_with(':') {
             return;
         }
-        // Models with a sliding window report two KV caches on one device, so lines add up.
-        self.found
-            .push((device.to_owned(), kind, (mib * MIB) as u64));
+        self.add(device, kind, (mib * MIB) as u64);
+    }
+
+    /// Lines for the same device and kind add up: a mapped model comes in pieces, and a
+    /// model with a sliding window reports two KV caches on one device.
+    fn add(&mut self, device: &str, kind: Kind, bytes: u64) {
+        if let Some(found) = self
+            .found
+            .iter_mut()
+            .find(|(d, k, _)| d == device && *k == kind)
+        {
+            found.2 = found.2.saturating_add(bytes);
+        } else if self.found.len() < MAX_BUFFERS {
+            self.found.push((device.to_owned(), kind, bytes));
+        }
     }
 
     /// What the model takes on each device: system memory first, then each graphics card
@@ -207,11 +219,20 @@ mod tests {
     #[test]
     fn a_flood_of_lines_is_bounded() {
         let mut buffers = Buffers::default();
-        for _ in 0..10_000 {
-            buffers.read("x: CPU model buffer size = 1000000000.00 MiB");
+        for n in 0..10_000 {
+            buffers.read(&format!("x: Vulkan{n} model buffer size = 10.00 MiB"));
         }
         assert_eq!(buffers.found.len(), MAX_BUFFERS);
-        assert!(buffers.usage()[0].usage.weights > 0);
+        let mut buffers = Buffers::default();
+        for _ in 0..20_000 {
+            buffers.read("x: CPU model buffer size = 1000000000.00 MiB");
+        }
+        assert_eq!(buffers.found.len(), 1);
+        assert_eq!(
+            buffers.usage()[0].usage.weights,
+            u64::MAX,
+            "adds up without overflow"
+        );
     }
 
     #[test]
@@ -242,5 +263,19 @@ mod tests {
         assert_eq!(usage[0].usage.weights, (98.95 * MIB) as u64);
         // A backend line without a size before it adds nothing.
         assert!(read("mtmd_backends: using Vulkan0 backend").is_empty());
+    }
+
+    #[test]
+    fn a_model_mapped_in_many_pieces_adds_up() {
+        let mut log = String::new();
+        for _ in 0..150 {
+            log.push_str("load_tensors:   CPU_Mapped model buffer size =    10.00 MiB\n");
+        }
+        log.push_str("load_tensors:   CPU_REPACK model buffer size =  6075.00 MiB\n");
+        log.push_str("llama_kv_cache:        CPU KV buffer size =  1280.00 MiB\n");
+        let usage = read(&log);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].usage.weights, (1500 + 6075) * M);
+        assert_eq!(usage[0].usage.context, 1280 * M);
     }
 }

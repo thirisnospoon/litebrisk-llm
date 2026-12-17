@@ -1,5 +1,8 @@
 # 0015: Measuring a model's speed
 
+Superseded by ADR 0021, which measures with chat replies, tries the helper too, and keeps
+the results.
+
 ## Decision
 
 A model's settings panel in My models has Measure speed. It loads the model once on the

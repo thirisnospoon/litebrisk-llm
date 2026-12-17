@@ -15,7 +15,7 @@ use hub::{Hit, HubError, Kind, MAX_RESULTS, PAGE, Query, RemoteFile, Repo, RepoI
 use net::{Cancel, FetchError};
 use runtime::{HeaderCache, PICKS, Source};
 
-use crate::format;
+use crate::format::{self, ago};
 use crate::icons::icon;
 use crate::model_settings::context_choice;
 use crate::models_page::fit_summary;
@@ -1190,18 +1190,6 @@ fn size_phrase(size: Size) -> String {
         Size::Any => "of any size".to_owned(),
         other => other.label().to_lowercase(),
     }
-}
-
-/// "today", "3 days ago", "2 months ago", "1 year ago": coarse on purpose.
-fn ago(now: i64, then: i64) -> String {
-    let days = (now - then).max(0) / 86_400;
-    let (n, unit) = match days {
-        0 => return "today".to_owned(),
-        1..31 => (days, "day"),
-        31..365 => (days / 30, "month"),
-        _ => (days / 365, "year"),
-    };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn kind_label(kind: Kind) -> &'static str {

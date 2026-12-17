@@ -209,6 +209,14 @@ do not count in the speeds shown for local models (ADR 0016).
 row listed before this schema, read again at start; empty when the header names none),
 and `helper`, `'off'` when the user turned the model's helper off, NULL for Automatic.
 
+### Schema 13
+
+`crates/store/src/schema/13.sql` adds `speed_runs` and `speed_trials` for Find the fastest
+settings (ADR 0021): per run the model, the runtime folder name, the context and the time,
+and per way it ran (processor or not, helper or not) the speeds, the time to the first
+token, the memory and the helper's guesses. Numbers only. At most 20 runs per model; a
+model's runs go with it.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

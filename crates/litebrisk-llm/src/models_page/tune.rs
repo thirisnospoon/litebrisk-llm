@@ -49,6 +49,9 @@ pub(super) fn summary(own: Overrides) -> Option<String> {
 impl Shell {
     pub(super) fn toggle_tuning(&mut self, id: i64, cx: &mut Context<Self>) {
         self.models.tuning = (self.models.tuning != Some(id)).then_some(id);
+        if self.models.tuning == Some(id) {
+            self.load_speed_runs(id, cx);
+        }
         cx.notify();
     }
 

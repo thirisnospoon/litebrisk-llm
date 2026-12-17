@@ -14,6 +14,7 @@ mod readings;
 pub mod relocate;
 mod remotes;
 mod settings;
+mod speeds;
 
 pub use chats::{
     Chat, Fork, Found, MATCH_END, MATCH_START, MAX_FOUND, Message, MessageUpdate, Role, Status,
@@ -39,6 +40,7 @@ pub use settings::{
     Appearance, DiscoverView, Effort, Loaded, RunOn, Settings, SettingsError, SettingsProblem,
     SettingsWriter, Style,
 };
+pub use speeds::{MAX_SPEED_RUNS, SpeedRun, SpeedTrial};
 
 #[cfg(test)]
 pub(crate) mod test_dir {

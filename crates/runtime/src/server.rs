@@ -382,6 +382,10 @@ fn arguments(launch: &Launch, port: u16, key_file: &Path) -> Vec<OsString> {
         args.push(HELPER_CACHE[1].into());
         args.push("--spec-draft-type-v".into());
         args.push(HELPER_CACHE[3].into());
+        // Guesses the helper is unsure of are mostly thrown away and cost a pass each
+        // (ADR 0020, measured).
+        args.push("--spec-draft-p-min".into());
+        args.push("0.6".into());
         args.push("--spec-draft-model".into());
         args.push(helper.clone().into());
     }
@@ -461,6 +465,8 @@ mod tests {
             .position(|a| a == "--spec-draft-type-v")
             .unwrap();
         assert_eq!(args[at + 1], "q8_0");
+        let at = args.iter().position(|a| a == "--spec-draft-p-min").unwrap();
+        assert_eq!(args[at + 1], "0.6");
         let at = args.iter().position(|a| a == "--spec-draft-model").unwrap();
         assert_eq!(args[at + 1], r"C:\models\small.gguf");
     }

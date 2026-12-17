@@ -1,4 +1,4 @@
-# 0020. Helper models
+# 0020: Helper models
 
 Accepted, 2026-12-14.
 
@@ -57,13 +57,26 @@ still guessed well here: Qwen3 0.6B on a 3,115-token conversation kept 149 of 14
 after a restore and 148 of 152 without one.
 
 Deleting a model that is loaded as a helper stops the runtime, as deleting the loaded model
-does, so the file is not in use when it goes. Measure speed (ADR 0015) loads the model
-alone, so its numbers describe the model; the speed shown per reply in chats is what the
-chat really got, with the helper.
+does, so the file is not in use when it goes. Find the fastest settings (ADR 0021) times
+the model with and without its helper on chat replies, so whether the helper pays off on
+this computer is measured, not assumed.
 
-Not measured yet: the speed gain of Qwen3 14B with Qwen3 0.6B on this machine's Radeon
-680M. If it turns out slower there, Automatic becomes Off by default for shared-memory
-graphics.
+Measured on the reference PC (Radeon 680M, shared memory), Qwen3 14B Q4_K_M with Qwen3
+0.6B Q8_0, 8,192 tokens of context, 300-token replies, writing speed in tokens per second,
+the mean of a run at temperature 0 and one at 0.7:
+
+| Reply | Alone | Helper | Helper, `--spec-draft-p-min 0.6` |
+|---|---|---|---|
+| Python function | 6.3 | 9.4 | 9.3 |
+| Explanation | 6.4 | 7.5 | 7.8 |
+| Answer in Russian | 6.2 | 6.8 | 7.3 |
+| Short story | 6.4 | 6.1 | 6.7 |
+
+Runs differ by about 5%. Without a floor the helper keeps guessing when it is unsure, and
+on prose two of three guesses are thrown away, which costs more than it saves; with
+`--spec-draft-p-min 0.6` it stops a run of guesses at the first token it gives less than
+0.6, and no reply was slower than without it. Up to 6 guesses a run instead of 3 did not
+help. So the runtime starts with that floor, and Automatic stays the default.
 
 ## Rejected
 
@@ -77,9 +90,9 @@ graphics.
 - Shortening the context to fit a helper. A longer memory of the conversation matters more
   than faster writing, and the user chose the context.
 - A helper for remote models. The remote server decides how it runs.
-- Measuring the helper in Measure speed. Its fixed prompt is prose repeated five times;
-  a helper guesses repeated text far better than a real reply, so the number would
-  overstate the gain.
+- Measuring the helper on ADR 0015's fixed prompt, prose repeated five times: a helper
+  guesses repeated text far better than a real reply, so the number would overstate the
+  gain. ADR 0021 measures it on chat replies instead.
 
 ## Failure modes
 
