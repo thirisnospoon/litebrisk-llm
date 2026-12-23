@@ -46,7 +46,7 @@ uninstalls (`--modify` changes the shortcuts). `--silent` does either without a 
 
 ### Updates in the app
 
-Settings > Updates has **Check for updates**, off by default (the family standard), and
+Settings > General has **Check for updates**, off by default (the family standard), and
 **Check now**. Neither runs while Work offline is on.
 
 - With the switch on, the app checks once at start when the last check is a day old. There

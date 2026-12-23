@@ -12,7 +12,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-blue" alt="Platform: Windows 11 x64">
-  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green" alt="License: MIT or Apache-2.0">
+  <img src="https://img.shields.io/badge/license-GPL--3.0-green" alt="License: GPL-3.0">
   <img src="https://img.shields.io/badge/status-early%20development-orange" alt="Status: early development">
 </p>
 
@@ -104,6 +104,8 @@ are no layer counts to tune, which is a shame only if tuning layer counts was yo
   a message switch between them.
 - Give a chat its own instructions (a system prompt), or put chats in a project that
   shares instructions and a model.
+- The interface speaks English, Russian and Ukrainian, and follows the language of Windows
+  unless told otherwise.
 - Search all chats with Ctrl+K, by title or by anything said in them.
 - Attach, drop or paste images for models that can see, such as Gemma 3 and Qwen2.5-VL.
 - Thinking models such as Qwen3 and gpt-oss think as much as you choose (off, low, medium
@@ -199,7 +201,7 @@ download.
 | | Litebrisk LLM | LM Studio | Ollama | Jan | GPT4All |
 |---|---|---|---|---|---|
 | Interface | Native window | Desktop app (Electron) | Command line, service, desktop app | Desktop app (Tauri) | Desktop app (Qt) |
-| Source | MIT or Apache-2.0 | Closed | MIT | Apache-2.0 | MIT |
+| Source | GPL-3.0 | Closed | MIT | Apache-2.0 | MIT |
 | Engine | llama.cpp | llama.cpp, MLX | Own engine and llama.cpp | llama.cpp | llama.cpp |
 | Platforms | Windows | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux | Windows, macOS, Linux |
 | Local API | OpenAI-compatible, tools and JSON schemas, off by default | Yes | Yes | Yes | Yes |
@@ -236,7 +238,7 @@ info, then Run anyway. To check a file, compare its hash with the release's `SHA
 Get-FileHash .\litebrisk-llm-0.2.0-setup.exe
 ```
 
-Updates are off until you turn on Settings > Updates > Check for updates. The app then
+Updates are off until you turn on Settings > General > Check for updates. The app then
 asks GitHub at most once a day and installs a new version only when you click Update.
 
 ## Build from source
@@ -344,13 +346,29 @@ Security issues: see [SECURITY.md](SECURITY.md).
 
 ## License
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT) at your option. Third-party licenses are in
-[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+Litebrisk LLM is free software under the [GNU General Public License v3.0](LICENSE), with
+one additional term allowed by its section 7(b): keep the credit line below (see
+[NOTICE](NOTICE)).
+
+Up to 0.2.0 it was MIT OR Apache-2.0. Then I read the fine print, saw that it lets anyone
+rename the app, close the source and sell it without a word about where it came from,
+clutched my head, and switched to GPLv3. Fork it, change it, even sell it: just keep it
+open and keep this line in the About section and the notices:
+
+```
+This software is based on Litebrisk LLM developed by Andrii Yelshyn
+Original project: https://github.com/thirisnospoon/litebrisk-llm
+```
+
+For you as a user nothing changes: the license covers the app itself, not your chats, not
+the models and not what you build on its local API. Work, closed projects, anything goes.
+
+Releases up to 0.2.0 stay under MIT OR Apache-2.0, as they were published. Third-party
+licenses are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 Models have their own licenses, independent of this one. The app shows each model's
 license before you download it. llama.cpp is MIT licensed and downloaded at run time.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for
-inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed
-as above, without any additional terms or conditions.
+inclusion in the work by you shall be licensed as above, under GPL-3.0 with the same
+additional term.

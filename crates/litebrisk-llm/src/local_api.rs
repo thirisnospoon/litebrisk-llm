@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use crate::shell::{Shell, secondary, title};
+use crate::text::tr;
 use crate::text_area::{Submitted, TextArea};
 use crate::theme::Theme;
 use crate::widgets::{ButtonKind, button, checkbox};
@@ -78,17 +79,18 @@ fn load_or_make_key(fresh: bool) -> Result<String, String> {
             }
             Ok(None) => {}
             Err(e) => {
-                return Err(format!(
-                    "the key could not be read from Credential Manager ({e})"
+                return Err(tr!(
+                    "the key could not be read from Credential Manager ({e})",
+                    e
                 ));
             }
         }
     }
     let mut random = [0u8; 32];
-    platform::secret::random(&mut random).map_err(|e| format!("a key could not be made ({e})"))?;
+    platform::secret::random(&mut random).map_err(|e| tr!("a key could not be made ({e})", e))?;
     let key = api::new_key(random);
     platform::credential::write(KEY_TARGET, key.as_bytes())
-        .map_err(|e| format!("the key could not be saved in Credential Manager ({e})"))?;
+        .map_err(|e| tr!("the key could not be saved in Credential Manager ({e})", e))?;
     Ok(key)
 }
 
@@ -139,16 +141,18 @@ impl Shell {
             }
             Err(api::StartError::Port { port, reason }) => {
                 self.api.compat_problem = Some(
-                    format!(
-                        "Port {port} cannot be used: {reason}. Another local model server may \
-                         be running; stop it, then turn this on again."
+                    tr!(
+                        "Port {port} cannot be used: {reason}. Another local model server may be \
+                         running; stop it, then turn this on again.",
+                        port,
+                        reason
                     )
                     .into(),
                 );
             }
             Err(api::StartError::Unavailable(reason)) => {
                 self.api.compat_problem =
-                    Some(format!("Port 11434 could not be opened: {reason}.").into());
+                    Some(tr!("Port 11434 could not be opened: {reason}.", reason).into());
             }
         }
         cx.notify();
@@ -188,7 +192,11 @@ impl Shell {
                     }
                     Err(reason) => {
                         this.api.problem = Some(
-                            format!("{}. Try New key.", crate::format::sentence(&reason)).into(),
+                            tr!(
+                                "{error}. Try New key.",
+                                error = crate::format::sentence(&reason)
+                            )
+                            .into(),
                         );
                     }
                 }
@@ -213,12 +221,17 @@ impl Shell {
             }
             Err(api::StartError::Port { port, reason }) => {
                 self.api.problem = Some(
-                    format!("Port {port} cannot be used: {reason}. Pick another port below.")
-                        .into(),
+                    tr!(
+                        "Port {port} cannot be used: {reason}. Pick another port below.",
+                        port,
+                        reason
+                    )
+                    .into(),
                 );
             }
             Err(api::StartError::Unavailable(reason)) => {
-                self.api.problem = Some(format!("The local API could not start: {reason}.").into());
+                self.api.problem =
+                    Some(tr!("The local API could not start: {reason}.", reason).into());
             }
         }
         cx.notify();
@@ -253,8 +266,13 @@ impl Shell {
         let port = match text.parse::<u16>() {
             Ok(port) if port >= LOWEST_PORT => port,
             _ => {
-                self.api.problem =
-                    Some(format!("The port must be a number from {LOWEST_PORT} to 65535.").into());
+                self.api.problem = Some(
+                    tr!(
+                        "The port must be a number from {LOWEST_PORT} to 65535.",
+                        LOWEST_PORT
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -355,15 +373,15 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Local API"))
-            .child(div().pt(px(8.)).child(
+            .child(title(tr("Local API")))
+            .child(div().pt(px(8.)).child(tr(
                 "Other programs on this computer, such as editors, scripts and chat apps, can \
-                 use your models through an OpenAI-compatible API. What they send and receive \
-                 is not saved in your chats.",
-            ))
+                 use your models through an OpenAI-compatible API. What they send and receive is \
+                 not saved in your chats.",
+            )))
             .child(div().pt(px(8.)).flex().child(checkbox(
                 "api-enabled",
-                "Turn on the local API",
+                tr("Turn on the local API"),
                 on,
                 t,
                 cx.listener(move |this, _, _, cx| this.set_api_enabled(!on, cx)),
@@ -387,11 +405,11 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(label("Address"))
+                        .child(label(tr("Address")))
                         .child(div().min_w_0().child(SharedString::from(address)))
                         .child(button(
                             "api-copy-address",
-                            "Copy",
+                            tr("Copy"),
                             ButtonKind::Secondary,
                             t,
                             move |_, _, cx| {
@@ -416,7 +434,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(label("Key"))
+                        .child(label(tr("Key")))
                         .child(
                             div()
                                 .min_w_0()
@@ -427,7 +445,7 @@ impl Shell {
                         )
                         .child(button(
                             "api-show-key",
-                            if key_shown { "Hide" } else { "Show" },
+                            if key_shown { tr("Hide") } else { tr("Show") },
                             ButtonKind::Secondary,
                             t,
                             cx.listener(|this, _, _, cx| {
@@ -437,7 +455,7 @@ impl Shell {
                         ))
                         .child(button(
                             "api-copy-key",
-                            "Copy",
+                            tr("Copy"),
                             ButtonKind::Secondary,
                             t,
                             move |_, _, cx| {
@@ -446,7 +464,7 @@ impl Shell {
                         ))
                         .child(button(
                             "api-new-key",
-                            "New key",
+                            tr("New key"),
                             ButtonKind::Secondary,
                             t,
                             cx.listener(|this, _, _, cx| this.new_api_key(cx)),
@@ -457,9 +475,11 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(12.))
-                        .child(label("Port"))
+                        .child(label(tr("Port")))
                         .child(
                             div()
+                                .flex()
+                                .flex_col()
                                 .w(px(96.))
                                 .px(px(8.))
                                 .py(px(4.))
@@ -470,7 +490,7 @@ impl Shell {
                         )
                         .child(button(
                             "api-apply-port",
-                            "Change port",
+                            tr("Change port"),
                             ButtonKind::Secondary,
                             t,
                             cx.listener(|this, _, _, cx| this.apply_api_port(cx)),
@@ -478,13 +498,17 @@ impl Shell {
                 )
                 .child(secondary(
                     t,
-                    "Only programs on this computer can connect, and only with the key; web \
-                     pages cannot. New key stops the old one from working.",
+                    tr(
+                        "Only programs on this computer can connect, and only with the key; web \
+                         pages cannot. New key stops the old one from working.",
+                    ),
                 ))
                 .child(secondary(
                     t,
-                    "A request for another model loads it, unless a reply is being written. \
-                     Requests that name no model use the loaded one.",
+                    tr(
+                        "A request for another model loads it, unless a reply is being written. \
+                         Requests that name no model use the loaded one.",
+                    ),
                 ))
             })
             .child(self.compat_section(cx))
@@ -500,23 +524,25 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Port 11434"))
-            .child(div().child(
+            .child(title(tr("Port 11434")))
+            .child(div().child(tr(
                 "Some editor extensions and chat apps only know the /api/chat and /api/generate \
-                 style on http://127.0.0.1:11434 and send no key. The app can answer them too.",
-            ))
+                 style on 127.0.0.1:11434 and send no key. The app can answer them too.",
+            )))
             .child(div().pt(px(4.)).flex().child(checkbox(
                 "compat-enabled",
-                "Answer on port 11434, without a key",
+                tr("Answer on port 11434, without a key"),
                 on,
                 t,
                 cx.listener(move |this, _, _, cx| this.set_compat_enabled(!on, cx)),
             )))
             .child(secondary(
                 t,
-                "Any program on this computer can use your models through it, without asking. \
-                 Web pages cannot. It answers with the models in My models only: it cannot \
-                 download, change or delete them, and it sees no chats.",
+                tr(
+                    "Any program on this computer can use your models through it, without \
+                     asking. Web pages cannot. It answers with the models in My models only: it \
+                     cannot download, change or delete them, and it sees no chats.",
+                ),
             ))
             .when_some(self.api.compat_problem.clone(), |d, problem| {
                 d.child(

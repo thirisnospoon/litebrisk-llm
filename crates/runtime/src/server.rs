@@ -2,10 +2,11 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,12 +16,17 @@ use net::{Cancel, LocalError, Net};
 use platform::job::Job;
 
 use crate::buffers::Buffers;
-use crate::planner::HELPER_CACHE;
+use crate::planner::{HELPER_CACHE, next_line};
 
 /// Lines of the server's log kept to explain a crash. They stay in memory and are shown
 /// only when the server stops on its own; they are never written to disk.
 const LOG_LINES: usize = 20;
 const LOG_LINE_CHARS: usize = 300;
+/// What is read of one line; the rest of a longer one is dropped.
+const LOG_LINE_BYTES: usize = 16 * 1024;
+/// Percent of the files the runtime may read before the weights: headers, twice, and its own
+/// libraries.
+const HEADERS: u64 = 4;
 const KEY_FILE: &str = "server.key";
 
 /// What to start.
@@ -41,6 +47,35 @@ pub struct Launch {
     pub readings_dir: Option<PathBuf>,
     /// A small model with the same tokenizer that guesses ahead (ADR 0020).
     pub helper: Option<PathBuf>,
+    /// Told how far the load is.
+    pub progress: LoadProgress,
+}
+
+/// How much of the model's files a starting server has read.
+#[derive(Debug, Clone, Default)]
+pub struct LoadProgress(Arc<AtomicU8>);
+
+impl LoadProgress {
+    /// `None` while nothing is known: before the reading starts, and for good when the
+    /// runtime maps the file into memory, as it does on the processor.
+    pub fn percent(&self) -> Option<u8> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|p| *p > 0)
+    }
+
+    fn set(&self, read: u64, total: u64) {
+        self.0.store(percent_read(read, total), Ordering::Relaxed);
+    }
+}
+
+/// 0 below [`HEADERS`] percent. Never 100: after the last byte the runtime still prepares the
+/// context, and it reads a little more than the files.
+fn percent_read(read: u64, total: u64) -> u8 {
+    let percent = read.saturating_mul(100) / total.max(1);
+    if percent < HEADERS {
+        0
+    } else {
+        percent.min(99) as u8
+    }
 }
 
 /// A running server. Dropping it ends the process.
@@ -67,9 +102,9 @@ pub struct Exited {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    #[error("the runtime could not be started: {0}")]
+    #[error("llama.cpp could not be started: {0}")]
     Spawn(io::Error),
-    #[error("the runtime stopped while loading the model (exit code {})", code_text(.0.code))]
+    #[error("llama.cpp stopped while loading the model (exit code {})", code_text(.0.code))]
     Exited(Exited),
     #[error("the model did not finish loading within {} seconds", .0.as_secs())]
     TimedOut(Duration),
@@ -266,7 +301,9 @@ async fn spawn_and_wait(
         .name("runtime-log".into())
         .spawn(move || {
             // The pipe closes when the process ends.
-            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+            let mut stderr = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while next_line(&mut stderr, &mut line, LOG_LINE_BYTES) {
                 let line = plain(&String::from_utf8_lossy(&line));
                 if let Ok(mut buffers) = measured.lock() {
                     buffers.read(&line);
@@ -288,12 +325,16 @@ async fn spawn_and_wait(
         })
         .map_err(StartError::Spawn)?;
 
-    let helper_size = launch
-        .helper
-        .as_ref()
-        .and_then(|h| std::fs::metadata(h).ok())
-        .map_or(0, |m| m.len());
-    let limit = load_limit(launch.model_size.saturating_add(helper_size));
+    let size = |file: &Option<PathBuf>| {
+        file.as_ref()
+            .and_then(|f| std::fs::metadata(f).ok())
+            .map_or(0, |m| m.len())
+    };
+    let to_read = launch
+        .model_size
+        .saturating_add(size(&launch.helper))
+        .saturating_add(size(&launch.projector));
+    let limit = load_limit(to_read);
     let started = Instant::now();
     loop {
         if let Ok(Some(exited)) = exit_rx.try_recv() {
@@ -314,6 +355,10 @@ async fn spawn_and_wait(
         if started.elapsed() > limit {
             drop(job);
             return Err(StartError::TimedOut(limit));
+        }
+        // A process that just ended says so above on the next turn.
+        if let Ok(read) = platform::process::bytes_read(pid) {
+            launch.progress.set(read, to_read);
         }
         net.wait(Duration::from_millis(100)).await;
     }
@@ -440,7 +485,22 @@ mod tests {
             key_dir: r"C:\data".into(),
             readings_dir: None,
             helper: None,
+            progress: LoadProgress::default(),
         }
+    }
+
+    #[test]
+    fn progress_starts_with_the_weights_and_never_says_done() {
+        assert_eq!(percent_read(0, 1000), 0);
+        assert_eq!(percent_read(20, 1000), 0);
+        assert_eq!(percent_read(500, 1000), 50);
+        assert_eq!(percent_read(1300, 1000), 99);
+        assert_eq!(percent_read(5, 0), 99);
+        let progress = LoadProgress::default();
+        assert_eq!(progress.percent(), None);
+        let seen = progress.clone();
+        progress.set(1, 4);
+        assert_eq!(seen.percent(), Some(25));
     }
 
     #[test]

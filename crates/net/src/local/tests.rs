@@ -190,3 +190,37 @@ fn a_status_is_read() {
     let status = block_on(net().local_status(port, "/health", Duration::from_secs(2)));
     assert_eq!(status.unwrap(), 503);
 }
+
+fn answer(port: u16, max: usize) -> Result<Vec<u8>, LocalError> {
+    let post = LocalPost {
+        port,
+        path: "/tokenize",
+        bearer: "key".into(),
+        body: b"{}".to_vec(),
+        idle: Duration::from_secs(5),
+    };
+    block_on(net().local_answer(post, max, &Cancel::new()))
+}
+
+#[test]
+fn a_whole_answer_may_be_one_line_longer_than_a_streamed_one() {
+    const LEN: usize = crate::lines::MAX_LINE * 2;
+    let port = serve(|s| {
+        let _ = s.write_all(HEAD);
+        let _ = s.write_all(&vec![b'1'; LEN]);
+    });
+    assert_eq!(answer(port, LEN).unwrap().len(), LEN);
+}
+
+#[test]
+fn a_whole_answer_past_its_limit_is_refused() {
+    let port = serve(|s| {
+        let _ = s.write_all(HEAD);
+        let _ = s.write_all(&[b'1'; 4096]);
+    });
+    let result = answer(port, 4095);
+    assert!(
+        matches!(result, Err(LocalError::AnswerTooLong(4095))),
+        "{result:?}"
+    );
+}

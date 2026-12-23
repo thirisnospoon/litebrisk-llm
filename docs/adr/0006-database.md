@@ -217,6 +217,17 @@ and per way it ran (processor or not, helper or not) the speeds, the time to the
 token, the memory and the helper's guesses. Numbers only. At most 20 runs per model; a
 model's runs go with it.
 
+### Schema 14
+
+`crates/store/src/schema/14.sql` adds `chats.pinned`: 1 lists the chat above the projects and
+the other chats, whichever project it is in.
+
+### Schema 15
+
+`crates/store/src/schema/15.sql` adds `prompts`: texts the user saved to put into the message
+box by typing `/`. They belong to no chat, and are cut like a chat's instructions. A prompt has
+no name of its own; the list shows its first line.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

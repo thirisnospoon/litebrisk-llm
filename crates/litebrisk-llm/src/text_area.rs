@@ -3,6 +3,7 @@
 //! keys.
 
 mod edit;
+mod history;
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -17,6 +18,8 @@ use gpui::{
     Window, WrappedLine, actions, div, fill, point, px, relative, size,
 };
 
+use self::history::{By, History};
+use crate::text::tr;
 use crate::theme::Theme;
 
 actions!(
@@ -47,6 +50,8 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Undo,
+        Redo,
     ]
 );
 
@@ -87,6 +92,9 @@ pub(crate) fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-x", Cut, c),
         KeyBinding::new("ctrl-c", Copy, c),
         KeyBinding::new("ctrl-insert", Copy, c),
+        KeyBinding::new("ctrl-z", Undo, c),
+        KeyBinding::new("ctrl-y", Redo, c),
+        KeyBinding::new("ctrl-shift-z", Redo, c),
     ]
 }
 
@@ -111,6 +119,7 @@ pub(crate) struct TextArea {
     reversed: bool,
     /// Text the input method is still composing.
     marked: Option<Range<usize>>,
+    history: History,
     selecting: bool,
     /// The column kept across consecutive up and down moves.
     goal_x: Option<Pixels>,
@@ -135,6 +144,7 @@ impl TextArea {
             selection: 0..0,
             reversed: false,
             marked: None,
+            history: History::default(),
             selecting: false,
             goal_x: None,
             painted: None,
@@ -159,6 +169,8 @@ impl TextArea {
 
     pub(crate) fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.text = edit::clip(&edit::normalize(text), MAX_TEXT).to_owned();
+        // What was sent, or a key that was saved, does not come back with Ctrl+Z.
+        self.history.clear();
         self.selection = self.text.len()..self.text.len();
         self.reversed = false;
         self.marked = None;
@@ -390,15 +402,40 @@ impl TextArea {
         }
     }
 
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(History::undo, cx);
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(History::redo, cx);
+    }
+
+    fn step(
+        &mut self,
+        step: fn(&mut History, &mut String) -> Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        // The input method still holds the text it is composing.
+        if self.marked.is_some() {
+            return;
+        }
+        if let Some(cursor) = step(&mut self.history, &mut self.text) {
+            self.move_to(cursor, cx);
+            cx.emit(Edited);
+        }
+    }
+
     fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.replace_text_in_range(None, text, window, cx);
     }
 
     /// Replaces `range` with `new`, within the length limit; returns where the new text is.
-    fn splice(&mut self, range: Range<usize>, new: &str) -> Range<usize> {
+    fn splice(&mut self, range: Range<usize>, new: &str, by: By) -> Range<usize> {
         let new = edit::normalize(new);
         let room = MAX_TEXT.saturating_sub(self.text.len() - range.len());
         let new = edit::clip(&new, room);
+        self.history
+            .record(range.start, &self.text[range.clone()], new, by);
         self.text.replace_range(range.clone(), new);
         self.goal_x = None;
         self.reveal = true;
@@ -492,7 +529,12 @@ impl EntityInputHandler for TextArea {
             .map(|r| edit::range_from_utf16(&self.text, &r))
             .or(self.marked.clone())
             .unwrap_or(self.selection.clone());
-        let inserted = self.splice(range, new);
+        let by = if self.marked.is_some() {
+            By::Recomposing
+        } else {
+            By::Hand
+        };
+        let inserted = self.splice(range, new, by);
         self.selection = inserted.end..inserted.end;
         self.reversed = false;
         self.marked = None;
@@ -512,7 +554,12 @@ impl EntityInputHandler for TextArea {
             .map(|r| edit::range_from_utf16(&self.text, &r))
             .or(self.marked.clone())
             .unwrap_or(self.selection.clone());
-        let inserted = self.splice(range, new);
+        let by = if self.marked.is_some() {
+            By::Recomposing
+        } else {
+            By::Composing
+        };
+        let inserted = self.splice(range, new, by);
         self.marked = (!inserted.is_empty()).then(|| inserted.clone());
         // The selection the input method gives is within the new text.
         let marked_text = &self.text[inserted.clone()];
@@ -590,11 +637,18 @@ impl Render for TextArea {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
+            // Not a block, and neither is what holds a field: taffy lays out the inside of a
+            // block again when it only measures it, and the text keeps the width of that try,
+            // one long line.
+            .flex()
+            .flex_col()
             .max_h(line_height * VISIBLE_LINES)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -769,14 +823,17 @@ impl Element for TextAreaElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let area = self.area.read(cx);
         let text = area.text.clone();
-        let placeholder = area.placeholder.clone();
+        // The language may have changed since the field was made.
+        let placeholder = SharedString::from(tr(&area.placeholder).to_owned());
         let colors = (area.theme.text, area.theme.text_muted);
         let marked = area.marked.clone();
         let shaped = Rc::new(RefCell::new(None));
         let kept = shaped.clone();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
+        style.flex_shrink = 0.;
         let layout = window.request_measured_layout(style, move |known, available, window, _| {
+            let mut kept = kept.borrow_mut();
             let width = known.width.or(match available.width {
                 gpui::AvailableSpace::Definite(w) => Some(w),
                 _ => None,
@@ -789,7 +846,11 @@ impl Element for TextAreaElement {
                 .map(|l| l.width())
                 .fold(px(0.), Pixels::max);
             let size = size(width.unwrap_or(natural), laid.height);
-            *kept.borrow_mut() = Some(laid);
+            // The layout tries sizes, and the last one it asks about is not always the one it
+            // takes: a try without a width does not replace one with a width.
+            if width.is_some() || kept.is_none() {
+                *kept = Some(laid);
+            }
             size
         });
         (layout, shaped)

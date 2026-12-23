@@ -24,4 +24,19 @@ tick instead of within one refresh. Changed lines in `platform.rs`, `window.rs`,
 `src/taffy.rs` spells two literals as `0.0_f32` and `1.0_f32`: as a path dependency GPUI's
 warnings show in every build, and the current compiler warns about the untyped ones.
 
-This copy goes once a GPUI release has both fixes.
+`src/text_system/line_wrapper.rs` broke lines before any character it did not know as part of
+a word: `don’t` split at the apostrophe, and a question mark or a closing bracket could start
+a line. Typographic apostrophes and closing marks now stay with the word before them. A long
+address still breaks at `/` and `&`.
+
+`src/elements/text.rs` kept the first measurement of a line that may not wrap, usually made
+before its width was known, so `text_ellipsis` cut such text without an ellipsis. It now
+measures again when the width to cut to changes, keeps the runs whole for that second
+measurement, cuts only text that does not fit once shaped, and gives a known width as many
+lines as an available one. Changed lines are marked `patch:`.
+
+`src/platform/windows/directx_devices.rs` created a Direct3D device to check the adapter,
+dropped it and created the same one again. It now keeps the first, which takes 130 to 150 ms
+off the start on the reference laptop.
+
+This copy goes once a GPUI release has these fixes.

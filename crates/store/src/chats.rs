@@ -22,6 +22,8 @@ pub struct Chat {
     pub project_id: Option<i64>,
     /// The remote model it runs on (ADR 0016); when set, `model_id` is `None`.
     pub remote_model_id: Option<i64>,
+    /// Listed first.
+    pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -160,7 +162,7 @@ pub struct Found {
     pub snippet: Option<String>,
 }
 
-const SELECT_CHAT: &str = "SELECT id, title, model_id, instructions, created_at, updated_at, context_from, project_id, remote_model_id \
+const SELECT_CHAT: &str = "SELECT id, title, model_id, instructions, created_at, updated_at, context_from, project_id, remote_model_id, pinned \
      FROM chats";
 /// Chats as listed: not the branches kept inside them.
 const LISTED: &str = "branch_of IS NULL";
@@ -219,6 +221,20 @@ impl Db {
             conn.execute(
                 "UPDATE chats SET title = ?2 WHERE id = ?1",
                 params![id, title],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn pin_chat(
+        &self,
+        id: i64,
+        pinned: bool,
+    ) -> impl Future<Output = Result<(), DbError>> + use<> {
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE chats SET pinned = ?2 WHERE id = ?1",
+                params![id, pinned],
             )?;
             Ok(())
         })
@@ -639,6 +655,7 @@ fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         context_from: row.get(6)?,
         project_id: row.get(7)?,
         remote_model_id: row.get(8)?,
+        pinned: row.get(9)?,
     })
 }
 
@@ -889,6 +906,13 @@ mod tests {
         block_on(db.rename_chat(old.id, "renamed".into())).unwrap();
         let chats = block_on(db.chats()).unwrap();
         assert_eq!(chats[1].title, "renamed");
+        assert!(!chats[1].pinned);
+        // Pinning is not use: the order stays.
+        block_on(db.pin_chat(old.id, true)).unwrap();
+        let chats = block_on(db.chats()).unwrap();
+        assert_eq!((chats[1].id, chats[1].pinned), (old.id, true));
+        block_on(db.pin_chat(old.id, false)).unwrap();
+        assert!(!block_on(db.chats()).unwrap()[1].pinned);
     }
 
     #[test]

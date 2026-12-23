@@ -12,9 +12,13 @@ use store::RunOn;
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{SettingsSection, Shell, secondary, title};
+use crate::text::tr;
 use crate::widgets::{ButtonKind, button, segment, segments};
 
 const REPOSITORY: &str = "https://github.com/thirisnospoon/litebrisk-llm";
+/// The credit the license's additional term asks every copy to show (NOTICE).
+const CREDIT: &str = "This software is based on Litebrisk LLM developed by Andrii Yelshyn. \
+    Original project: https://github.com/thirisnospoon/litebrisk-llm";
 
 /// What Windows says about the machine, read once off the UI thread.
 #[derive(Clone, Default)]
@@ -87,9 +91,9 @@ fn usage_lines(devices: &[DeviceUsage]) -> Vec<String> {
             };
             format!(
                 "{device}: {} weights, {} context, {} compute",
-                format::bytes(d.usage.weights),
-                format::bytes(d.usage.context),
-                format::bytes(d.usage.compute)
+                format::english_bytes(d.usage.weights),
+                format::english_bytes(d.usage.context),
+                format::english_bytes(d.usage.compute)
             )
         })
         .collect()
@@ -151,7 +155,7 @@ impl Shell {
                     } else {
                         "own memory"
                     },
-                    format::bytes(g.free)
+                    format::english_bytes(g.free)
                 )
             })
             .collect();
@@ -223,18 +227,23 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("About"))
+            .child(title(tr("About")))
             .child(div().pt(px(8.)).child(SharedString::from(format!(
                 "Litebrisk LLM {}",
                 env!("CARGO_PKG_VERSION")
             ))))
+            .child(secondary(t, "Copyright (C) 2026 Andrii Yelshyn"))
             .child(secondary(
                 t,
-                "Free and open source under the MIT or Apache 2.0 license. Inference by llama.cpp.",
+                tr(
+                    "Free software under the GNU General Public License v3.0, with the \
+                     additional term in NOTICE. Inference by llama.cpp.",
+                ),
             ))
+            .child(secondary(t, CREDIT))
             .child(div().flex().gap(px(8.)).child(button(
                 "open-project",
-                "Open the project page",
+                tr("Open the project page"),
                 ButtonKind::Secondary,
                 t,
                 |_, _, cx| cx.open_url(REPOSITORY),
@@ -243,18 +252,21 @@ impl Shell {
                 div()
                     .pt(px(16.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Report a problem"),
+                    .child(tr("Report a problem")),
             );
         let Some(kind) = self.report.kind else {
             return section
                 .child(secondary(
                     t,
-                    "Opens an issue on GitHub with a description of this computer that you see \
-                     first. It holds no file paths, no user name and nothing from your chats.",
+                    tr(
+                        "Opens an issue on GitHub with a description of this computer that you \
+                         see first. It holds no file paths, no user name and nothing from your \
+                         chats.",
+                    ),
                 ))
                 .child(div().flex().child(button(
                     "report-start",
-                    "Report a problem",
+                    tr("Report a problem"),
                     ButtonKind::Secondary,
                     t,
                     cx.listener(|this, _, _, cx| this.open_report(Kind::Other, false, cx)),
@@ -279,24 +291,24 @@ impl Shell {
                 segments(t)
                     .child(choice(
                         "kind-run",
-                        "A model does not run",
+                        tr("A model does not run"),
                         Kind::ModelDoesNotRun,
                         cx,
                     ))
                     .child(choice(
                         "kind-estimate",
-                        "Wrong memory estimate",
+                        tr("Wrong memory estimate"),
                         Kind::WrongEstimate,
                         cx,
                     ))
-                    .child(choice("kind-other", "Something else", Kind::Other, cx)),
+                    .child(choice("kind-other", tr("Something else"), Kind::Other, cx)),
             ),
         );
         let Some(machine) = &self.report.machine else {
             return section
                 .child(secondary(
                     t,
-                    "Reading what Windows says about this computer\u{2026}",
+                    tr("Reading what Windows says about this computer\u{2026}"),
                 ))
                 .into_any_element();
         };
@@ -311,9 +323,11 @@ impl Shell {
         section
             .child(secondary(
                 t,
-                "This is everything the report includes. Open on GitHub shows it in an issue \
-                 you can edit; nothing is sent until you submit it there, which needs a GitHub \
-                 account.",
+                tr(
+                    "This is everything the report includes. Open on GitHub shows it in an issue \
+                     you can edit; nothing is sent until you submit it there, which needs a \
+                     GitHub account.",
+                ),
             ))
             .child(
                 div()
@@ -335,14 +349,14 @@ impl Shell {
                     .gap(px(8.))
                     .child(button(
                         "report-open",
-                        "Open on GitHub",
+                        tr("Open on GitHub"),
                         ButtonKind::Primary,
                         t,
                         move |_, _, cx| cx.open_url(&url),
                     ))
                     .child(button(
                         "report-copy",
-                        "Copy",
+                        tr("Copy"),
                         ButtonKind::Secondary,
                         t,
                         move |_, _, cx| {
@@ -351,7 +365,7 @@ impl Shell {
                     ))
                     .child(button(
                         "report-close",
-                        "Cancel",
+                        tr("Cancel"),
                         ButtonKind::Secondary,
                         t,
                         cx.listener(|this, _, _, cx| {
@@ -364,8 +378,10 @@ impl Shell {
             .when(self.report.crash.is_some(), |d| {
                 d.child(secondary(
                     t,
-                    "The runtime's last log lines are included, with file paths and your user \
-                     name taken out.",
+                    tr(
+                        "llama.cpp's last log lines are included, with file paths and your user \
+                         name taken out.",
+                    ),
                 ))
             })
             .into_any_element()

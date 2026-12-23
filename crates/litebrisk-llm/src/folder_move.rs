@@ -14,6 +14,7 @@ use store::{Environment, SettingsWriter, Source};
 
 use crate::format;
 use crate::shell::{Shell, secondary, title};
+use crate::text::{count, tr};
 use crate::widgets::{ButtonKind, button};
 
 /// Room left on the target drive beyond the copy, so the move never fills it to the brim.
@@ -53,9 +54,9 @@ impl Moving {
 }
 
 fn failure(error: &MoveError) -> SharedString {
-    format!(
-        "The folder was not moved: {}.",
-        format::sentence(&error.to_string())
+    tr!(
+        "The folder was not moved: {error}.",
+        error = format::sentence(&error.to_string())
     )
     .into()
 }
@@ -75,19 +76,25 @@ impl Shell {
     /// What would stop a move now: something writing into the folder.
     fn move_blocker(&self) -> Option<&'static str> {
         if self.downloading() {
-            return Some("A model is downloading. Wait for it to finish or cancel it first.");
+            return Some(tr(
+                "A model is downloading. Wait for it to finish or pause it first.",
+            ));
         }
         if matches!(
             self.runtime,
             crate::runtime_page::RuntimeState::Installing { .. }
         ) {
-            return Some("llama.cpp is being installed. Wait for it to finish first.");
+            return Some(tr(
+                "llama.cpp is being installed. Wait for it to finish first.",
+            ));
         }
         if self.update_downloading() {
-            return Some("An update is downloading. Wait for it to finish first.");
+            return Some(tr("An update is downloading. Wait for it to finish first."));
         }
         if self.replying() {
-            return Some("A reply is being written. Stop it or wait for it first.");
+            return Some(tr(
+                "A reply is being written. Stop it or wait for it first.",
+            ));
         }
         None
     }
@@ -97,7 +104,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Move here".into()),
+            prompt: Some(tr("Move here").into()),
         });
         let folder = self.folder.clone();
         cx.spawn(async move |this, cx| {
@@ -117,11 +124,11 @@ impl Shell {
                 this.moving = match surveyed {
                     Ok((target, files, total)) => match free_space(&target) {
                         Some(free) if free < total.saturating_add(SPARE) => Moving::Failed(
-                            format!(
-                                "{} has {} free; the folder needs {}.",
-                                target.display(),
-                                format::bytes(free),
-                                format::bytes(total.saturating_add(SPARE))
+                            tr!(
+                                "{drive} has {free} free; the folder needs {needed}.",
+                                drive = target.display(),
+                                free = format::bytes(free),
+                                needed = format::bytes(total.saturating_add(SPARE))
                             )
                             .into(),
                         ),
@@ -262,9 +269,10 @@ impl Shell {
             Err(e) => {
                 // The pointer is switched; the next start uses the new folder whatever happens.
                 self.moving = Moving::Failed(
-                    format!(
+                    tr!(
                         "The folder was copied, but Litebrisk LLM could not start again ({e}). \
-                         Close it and start it again to finish the move."
+                         Close it and start it again to finish the move.",
+                        e
                     )
                     .into(),
                 );
@@ -294,17 +302,18 @@ impl Shell {
                 let here = this.folder.root().display().to_string();
                 this.notice = Some(
                     if finished.kept == 0 {
-                        format!("The data folder is now {here}. The old folder was deleted.")
+                        tr!(
+                            "The data folder is now {here}. The old folder was deleted.",
+                            here
+                        )
                     } else {
-                        format!(
-                            "The data folder is now {here}. {} the app did not write stayed \
-                             in {}.",
-                            if finished.kept == 1 {
-                                "One file".to_owned()
-                            } else {
-                                format!("{} files", finished.kept)
-                            },
-                            finished.old.display()
+                        let files = count!(finished.kept, "1 file", "{n} files");
+                        tr!(
+                            "The data folder is now {here}. The app did not write {files}, so \
+                             they stayed in {old}.",
+                            here,
+                            files,
+                            old = finished.old.display()
                         )
                     }
                     .into(),
@@ -323,29 +332,33 @@ impl Shell {
             .flex_col()
             .gap(px(8.))
             .pt(px(16.))
-            .child("Move");
+            .child(tr("Move"));
         if !self.can_move() {
             return section
                 .child(secondary(
                     t,
-                    "This folder is set by the LITEBRISK_LLM_DATA variable or by a portable \
-                     copy, so it moves with them, not from here.",
+                    tr(
+                        "This folder is set by the LITEBRISK_LLM_DATA variable or by a portable \
+                         copy, so it moves with them, not from here.",
+                    ),
                 ))
                 .into_any_element();
         }
         section = section.child(secondary(
             t,
-            "Copies everything to another folder or drive, checks the copy, then starts again \
-             from there and deletes the old folder. Imported models outside it stay where \
-             they are.",
+            tr(
+                "Copies everything to another folder or drive, checks the copy, then starts \
+                 again from there and deletes the old folder. Imported models outside it stay \
+                 where they are.",
+            ),
         ));
         match &self.moving {
             Moving::Confirm { target, total, .. } => {
                 section = section
-                    .child(format!(
-                        "Move {} to {}? A loaded model stops while the folder is copied.",
-                        format::bytes(*total),
-                        target.display()
+                    .child(tr!(
+                        "Move {size} to {folder}? A loaded model stops while the folder is copied.",
+                        size = format::bytes(*total),
+                        folder = target.display()
                     ))
                     .child(
                         div()
@@ -353,14 +366,14 @@ impl Shell {
                             .gap(px(8.))
                             .child(button(
                                 "move-yes",
-                                "Move",
+                                tr("Move"),
                                 ButtonKind::Primary,
                                 t,
                                 cx.listener(|this, _, _, cx| this.start_move(cx)),
                             ))
                             .child(button(
                                 "move-no",
-                                "Cancel",
+                                tr("Cancel"),
                                 ButtonKind::Secondary,
                                 t,
                                 cx.listener(|this, _, _, cx| {
@@ -376,7 +389,7 @@ impl Shell {
                 }
                 section = section.child(div().flex().child(button(
                     "move-pick",
-                    "Move to another folder",
+                    tr("Move to another folder"),
                     ButtonKind::Secondary,
                     t,
                     cx.listener(|this, _, _, cx| this.pick_move_target(cx)),
@@ -400,10 +413,10 @@ impl Shell {
                 let fraction = (*done as f64 / whole as f64).clamp(0., 1.);
                 (
                     target,
-                    format!(
-                        "Copying and checking: {} of {}",
-                        format::bytes(done / 2),
-                        format::bytes(*total)
+                    tr!(
+                        "Copying and checking: {done} of {total}",
+                        done = format::bytes(done / 2),
+                        total = format::bytes(*total)
                     ),
                     fraction,
                     true,
@@ -411,7 +424,7 @@ impl Shell {
             }
             Moving::Switching { target } => (
                 target,
-                "Copying the database and switching to the new folder".to_owned(),
+                tr("Copying the database and switching to the new folder").to_owned(),
                 1.,
                 false,
             ),
@@ -423,8 +436,8 @@ impl Shell {
             .flex_col()
             .gap(px(12.))
             .p(px(32.))
-            .child(title("Moving the data folder"))
-            .child(secondary(t, format!("To {}", target.display())))
+            .child(title(tr("Moving the data folder")))
+            .child(secondary(t, tr!("To {folder}", folder = target.display())))
             .child(line)
             .child(
                 div()
@@ -442,13 +455,16 @@ impl Shell {
             )
             .child(secondary(
                 t,
-                "Litebrisk LLM starts again from the new folder when the copy is checked. Until \
-                 then the old folder stays in use, so cancelling or a crash loses nothing.",
+                tr(
+                    "Litebrisk LLM starts again from the new folder when the copy is checked. \
+                     Until then the old folder stays in use, so cancelling or a crash loses \
+                     nothing.",
+                ),
             ));
         if cancel {
             screen = screen.child(div().flex().child(button(
                 "move-cancel",
-                "Cancel",
+                tr("Cancel"),
                 ButtonKind::Secondary,
                 t,
                 cx.listener(|this, _, _, cx| {

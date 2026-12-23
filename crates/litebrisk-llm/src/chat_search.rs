@@ -15,6 +15,7 @@ use store::{Found, MATCH_END, MATCH_START};
 
 use crate::icons::icon;
 use crate::shell::{Shell, secondary};
+use crate::text::tr;
 use crate::text_area::{Edited, Submitted, TextArea};
 use crate::theme::Theme;
 
@@ -125,7 +126,7 @@ impl Shell {
                 }
                 this.chat_search.results = match result {
                     Ok(found) => Results::Found(found),
-                    Err(error) => Results::Failed(format!("Search failed: {error}.").into()),
+                    Err(error) => Results::Failed(tr!("Search failed: {error}.", error).into()),
                 };
                 cx.notify();
             });
@@ -154,6 +155,8 @@ impl Shell {
             .child(icon("search", 14., t.text_muted))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .child(self.chat_search.field.clone()),
@@ -173,12 +176,12 @@ impl Shell {
         let t = self.theme;
         let note = |text: SharedString| div().px(px(8.)).py(px(6.)).child(secondary(&t, text));
         let body = match &self.chat_search.results {
-            Results::None | Results::Searching => note("Searching\u{2026}".into()),
+            Results::None | Results::Searching => note(tr("Searching\u{2026}").into()),
             Results::Failed(problem) => note(problem.clone()),
             Results::Found(found) if found.is_empty() => note(
-                format!(
-                    "No chat contains \u{201c}{}\u{201d}.",
-                    self.chat_search.words
+                tr!(
+                    "No chat contains \u{201c}{query}\u{201d}.",
+                    query = self.chat_search.words
                 )
                 .into(),
             ),

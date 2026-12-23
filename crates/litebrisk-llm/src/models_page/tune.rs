@@ -1,7 +1,9 @@
 //! A model's own settings: the context length and where it runs, when they should differ
 //! from Settings > Models for this model.
 
-use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, Context, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder, px,
+};
 use store::{Overrides, RunOn};
 
 use runtime::PICKS;
@@ -11,6 +13,7 @@ use crate::format;
 use crate::model_settings::CONTEXTS;
 use crate::picks::Wanted;
 use crate::shell::{Shell, secondary};
+use crate::text::tr;
 use crate::widgets::{segment, segments, text_button};
 
 /// Qwen3 0.6B, offered as a helper for larger models with its tokenizer.
@@ -20,15 +23,20 @@ const HELPER_PICK_VOCAB: &str = "gpt2/qwen2/151936/151387/151643/151645";
 
 fn context_label(tokens: Option<u32>) -> String {
     CONTEXTS.iter().find(|(t, _)| *t == tokens).map_or_else(
-        || tokens.map_or_else(|| "Automatic".to_owned(), |n| format!("{} tokens", n)),
-        |(_, label)| (*label).to_owned(),
+        || {
+            tokens.map_or_else(
+                || tr("Automatic").to_owned(),
+                |n| tr!("{count} tokens", count = n),
+            )
+        },
+        |(_, label)| tr(label).to_owned(),
     )
 }
 
 fn run_on_label(run_on: RunOn) -> &'static str {
     match run_on {
-        RunOn::Auto => "Automatic",
-        RunOn::Processor => "Processor only",
+        RunOn::Auto => tr("Automatic"),
+        RunOn::Processor => tr("Processor only"),
     }
 }
 
@@ -36,20 +44,23 @@ fn run_on_label(run_on: RunOn) -> &'static str {
 pub(super) fn summary(own: Overrides) -> Option<String> {
     let parts: Vec<String> = [
         own.context_tokens
-            .map(|c| format!("{} context", context_label(c))),
+            .map(|c| tr!("{context} context", context = context_label(c))),
         own.run_on.map(|r| run_on_label(r).to_lowercase()),
-        own.helper_off.then(|| "no helper".to_owned()),
+        own.helper_off.then(|| tr("no helper").to_owned()),
     ]
     .into_iter()
     .flatten()
     .collect();
-    (!parts.is_empty()).then(|| format!("Own settings: {}", parts.join(", ")))
+    (!parts.is_empty()).then(|| tr!("Own settings: {settings}", settings = parts.join(", ")))
 }
 
 impl Shell {
     pub(super) fn toggle_tuning(&mut self, id: i64, cx: &mut Context<Self>) {
         self.models.tuning = (self.models.tuning != Some(id)).then_some(id);
         if self.models.tuning == Some(id) {
+            self.models.by_hand = self
+                .listed_model(id)
+                .is_some_and(|m| !m.overrides.is_empty());
             self.load_speed_runs(id, cx);
         }
         cx.notify();
@@ -81,9 +92,9 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             if let Err(error) = saved.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.models
-                        .messages
-                        .push(format!("The model's settings could not be saved: {error}.").into());
+                    this.models.messages.push(
+                        tr!("The model's settings could not be saved: {error}.", error).into(),
+                    );
                     cx.notify();
                 });
             }
@@ -102,29 +113,33 @@ impl Shell {
         };
         let line = |text: String| secondary(&t, text).into_any_element();
         if own.helper_off {
-            return line("Off: this model writes alone.".into());
+            return line(tr("Off: this model writes alone.").into());
         }
         if self.projector(id).is_some() {
-            return line("Models that read images run without a helper.".into());
+            return line(tr("Models that read images run without a helper.").into());
         }
         let dropped = if self.chats.helper_dropped == Some(id) {
-            " The helper could not be loaded with it, so it runs alone until the app restarts."
+            tr(" The helper could not be loaded with it, so it runs alone until the app restarts.")
         } else {
             ""
         };
         if let Some(helper) = self.helper_for(model) {
             let name = helper.display_name();
             let text = match (self.planned_helper_bytes(id), self.planned_context(id)) {
-                (Some(bytes), _) => format!(
-                    "{name} guesses the next words and this model checks them: the same \
-                     answers, written faster. It adds {} to the memory above.{dropped}",
-                    format::bytes(bytes)
+                (Some(bytes), _) => tr!(
+                    "{name} guesses the next words and this model checks them: the same answers, \
+                     written faster. It adds {size} to the memory above.{dropped}",
+                    name,
+                    size = format::bytes(bytes),
+                    dropped
                 ),
-                (None, Some(_)) => format!(
-                    "{name} could help it write faster, but there is not enough memory for \
-                     both at this context.{dropped}"
+                (None, Some(_)) => tr!(
+                    "{name} could help it write faster, but there is not enough memory for both \
+                     at this context.{dropped}",
+                    name,
+                    dropped
                 ),
-                (None, None) => format!("{name} helps it write faster.{dropped}"),
+                (None, None) => tr!("{name} helps it write faster.{dropped}", name, dropped),
             };
             return line(text);
         }
@@ -134,9 +149,11 @@ impl Shell {
             && self.source_listed(&small.source()).is_none();
         if !offer {
             return line(
-                "No helper: none of your models has the same tokenizer and is at most a \
-                 fifth of its size."
-                    .into(),
+                tr(
+                    "No helper: it takes a much smaller model of the same family, and none of \
+                     yours is one.",
+                )
+                .into(),
             );
         }
         div()
@@ -145,11 +162,11 @@ impl Shell {
             .gap(px(12.))
             .child(div().flex_1().child(secondary(
                 &t,
-                format!(
-                    "{} ({}) can help this model write faster: it guesses the next words \
+                tr!(
+                    "{name} ({size}) can help this model write faster: it guesses the next words \
                      and this model checks them.",
-                    small.name,
-                    format::bytes(small.size)
+                    name = small.name,
+                    size = format::bytes(small.size)
                 ),
             )))
             .child(self.download_action(&Wanted::Pick(HELPER_PICK), id as u64, false, &t, cx))
@@ -178,9 +195,9 @@ impl Shell {
             )
         };
 
-        let app_context = format!(
-            "Same as app ({})",
-            context_label(self.settings.context_tokens)
+        let app_context = tr!(
+            "Same as app ({value})",
+            value = context_label(self.settings.context_tokens)
         );
         let mut contexts = segments(&t).child(pick(
             "ctx",
@@ -197,7 +214,7 @@ impl Shell {
             contexts = contexts.child(pick(
                 "ctx",
                 ix + 1,
-                label,
+                tr(label),
                 own.context_tokens == Some(*tokens),
                 Overrides {
                     context_tokens: Some(*tokens),
@@ -207,7 +224,10 @@ impl Shell {
             ));
         }
 
-        let app_run_on = format!("Same as app ({})", run_on_label(self.settings.run_on));
+        let app_run_on = tr!(
+            "Same as app ({value})",
+            value = run_on_label(self.settings.run_on)
+        );
         let mut run_on = segments(&t).child(pick(
             "run",
             0,
@@ -234,7 +254,7 @@ impl Shell {
         }
 
         let mut helper = segments(&t);
-        for (ix, (label, off)) in [("Automatic", false), ("Off", true)]
+        for (ix, (label, off)) in [(tr("Automatic"), false), (tr("Off"), true)]
             .into_iter()
             .enumerate()
         {
@@ -251,36 +271,58 @@ impl Shell {
             ));
         }
 
-        let mut panel = div()
+        let by_hand = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .pt(px(4.))
-            .child(div().text_size(px(12.)).child("Context"))
+            .child(div().text_size(px(12.)).child(tr("Context")))
             .child(div().flex().flex_wrap().child(contexts))
-            .child(div().text_size(px(12.)).child("Run on"))
+            .child(div().text_size(px(12.)).child(tr("Run on")))
             .child(div().flex().flex_wrap().child(run_on))
-            .child(div().text_size(px(12.)).child("Helper model"))
+            .child(div().text_size(px(12.)).child(tr("Helper model")))
             .child(div().flex().flex_wrap().child(helper))
             .child(self.helper_note(id, own, cx))
             .child(secondary(
                 &t,
-                "Only this model. Changes apply the next time it loads; the memory bar above \
-                 shows the new estimate.",
-            ));
-        panel = panel.child(self.speed_section(id, cx));
-        if !own.is_empty() {
-            panel = panel.child(div().flex().child(text_button(
-                ("tune-reset", id as u64),
-                Some("rotate-ccw"),
-                "Use the app's settings",
-                &t,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_model_overrides(id, Overrides::default(), cx)
+                tr(
+                    "Only this model. Changes apply the next time it loads; the memory bar above \
+                     shows the new estimate.",
+                ),
+            ))
+            .when(!own.is_empty(), |d| {
+                d.child(div().flex().child(text_button(
+                    ("tune-reset", id as u64),
+                    Some("rotate-ccw"),
+                    tr("Use the app's settings"),
+                    &t,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_model_overrides(id, Overrides::default(), cx)
+                    }),
+                )))
+            });
+        let open = self.models.by_hand;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .pt(px(4.))
+            .child(self.speed_section(id, cx))
+            .child(div().flex().child(text_button(
+                ("tune-by-hand", id as u64),
+                Some(if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
                 }),
-            )));
-        }
-        panel.into_any_element()
+                tr("Set by hand"),
+                &t,
+                cx.listener(|this, _, _, cx| {
+                    this.models.by_hand = !this.models.by_hand;
+                    cx.notify();
+                }),
+            )))
+            .when(open, |d| d.child(by_hand))
+            .into_any_element()
     }
 }
 

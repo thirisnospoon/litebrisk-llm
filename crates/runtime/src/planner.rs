@@ -30,7 +30,7 @@ const MAX_OUTPUT: u64 = 64 * 1024;
 /// The verbose log is a line per tensor, about 300 KB for a 36-layer model; this leaves
 /// room for models several times larger.
 const MAX_LOG: u64 = 16 * 1024 * 1024;
-/// Longer log lines are not table rows and are skipped.
+/// Longer log lines are not table rows; only their start is read.
 const MAX_LOG_LINE: usize = 4096;
 const TABLE_ROW: &str = "common_memory_breakdown_print: |   - ";
 const MAX_DEVICES: usize = 16;
@@ -349,7 +349,7 @@ fn run(
     }
     let job = Job::new().map_err(PlanError::Start)?;
     let mut child = job.spawn(&mut command).map_err(PlanError::Start)?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| PlanError::Start(io::Error::other("no output pipe")))?;
@@ -363,10 +363,16 @@ fn run(
             let log = stderr.map(|stderr| {
                 std::thread::Builder::new()
                     .name("planner-log".into())
-                    .spawn(move || read_log(stderr.take(MAX_LOG)))
+                    .spawn(move || {
+                        let mut stderr = stderr;
+                        let log = read_log(stderr.by_ref().take(MAX_LOG));
+                        drain(&mut stderr);
+                        log
+                    })
             });
             let mut out = Vec::new();
-            let read = stdout.take(MAX_OUTPUT).read_to_end(&mut out);
+            let read = stdout.by_ref().take(MAX_OUTPUT).read_to_end(&mut out);
+            drain(&mut stdout);
             let status = child.wait();
             let log = match log {
                 Some(Ok(thread)) => thread.join().unwrap_or_default(),
@@ -393,28 +399,34 @@ fn run(
     }
 }
 
+/// Reads the rest of a pipe and drops it: a program whose pipe is full waits forever.
+fn drain(pipe: &mut impl Read) {
+    let _ = io::copy(pipe, &mut io::sink());
+}
+
+/// Reads the next line of `log` into `line`, without its line break; what passes `max` bytes
+/// is dropped. False at the end.
+pub(crate) fn next_line(log: &mut impl BufRead, line: &mut Vec<u8>, max: usize) -> bool {
+    line.clear();
+    match log.by_ref().take(max as u64).read_until(b'\n', line) {
+        Ok(0) | Err(_) => return false,
+        Ok(_) => {}
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        return true;
+    }
+    // Cut short at `max`, or the last line; a failure shows up at the next call.
+    let _ = log.skip_until(b'\n');
+    true
+}
+
 /// Reads the planner's log line by line, keeping only what [`Log`] holds.
 fn read_log(log: impl Read) -> Log {
     let mut found = Log::default();
-    let mut reader = BufReader::new(log);
+    let mut log = BufReader::new(log);
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        match reader
-            .by_ref()
-            .take(MAX_LOG_LINE as u64 + 1)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.len() > MAX_LOG_LINE {
-            // Skip the rest of an overlong line.
-            if !line.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
-                break;
-            }
-            continue;
-        }
+    while next_line(&mut log, &mut line, MAX_LOG_LINE) {
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
@@ -723,19 +735,19 @@ mod tests {
     fn endless_output_is_not_collected() {
         let args: [&OsStr; 2] = [
             "/c".as_ref(),
-            "for /L %i in (1,1,100000) do @echo 0123456789012345678901234567890123456789".as_ref(),
+            "for /L %i in (1,1,5000) do @echo 0123456789012345678901234567890123456789".as_ref(),
         ];
-        let result = run(
+        // Three times what is kept: the rest is read and dropped, so the program can end.
+        let ran = run(
             &cmd(),
             &std::env::temp_dir(),
             &args,
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             false,
-        );
-        match result {
-            Ok(ran) => assert!(ran.stdout.len() as u64 <= MAX_OUTPUT),
-            Err(e) => assert!(matches!(e, PlanError::TimedOut), "{e:?}"),
-        }
+        )
+        .unwrap();
+        assert!(ran.success);
+        assert_eq!(ran.stdout.len() as u64, MAX_OUTPUT);
     }
 
     #[test]

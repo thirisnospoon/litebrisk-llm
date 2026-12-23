@@ -185,6 +185,9 @@ impl LineWrapper {
         // e.g. `a-b`, `var_name`, `I'm`, '@mention`, `#hashtag`, `100%`, `3.1415`,
         // `2^3`, `a~b`, `a=1`, `Self::new`, etc.
         matches!(c, '-' | '_' | '.' | '\'' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':') ||
+        // patch: the typographic apostrophes inside a word (`don’t`, `пам’ять`), and the marks
+        // that close a word or a phrase, which must not start a line.
+        matches!(c, '’' | 'ʼ' | '!' | '?' | ';' | '…' | ')' | ']' | '»' | '”') ||
         // `⋯` character is special used in Zed, to keep this at the end of the line.
         matches!(c, '⋯')
     }
@@ -657,7 +660,13 @@ mod tests {
         assert_not_word("zed-industries/zed");
         assert_not_word("zed-industries\\zed");
         assert_not_word("a=1&b=2");
-        assert_not_word("foo?b=2");
+
+        // patch: apostrophes and closing marks stay with their word
+        assert_word("don’t");
+        assert_word("пам’ять");
+        assert_word("словʼя");
+        assert_word("so?");
+        assert_word("end…)");
 
         // Latin-1 Supplement
         assert_word("ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏ");

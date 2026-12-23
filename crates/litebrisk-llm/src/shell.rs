@@ -10,7 +10,8 @@ use gpui::{
 use net::{Hosts, Net};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use store::{
-    Appearance, DataFolder, Db, FolderLock, Settings, SettingsError, SettingsWriter, Source,
+    Appearance, DataFolder, Db, FolderLock, Language, Settings, SettingsError, SettingsWriter,
+    Source,
 };
 
 use crate::chat_page::Chats;
@@ -23,10 +24,16 @@ use crate::models_page::ModelList;
 use crate::picks::Fetch;
 use crate::report_page::Report;
 use crate::runtime_page::RuntimeState;
+use crate::text::tr;
 use crate::theme::{Theme, UI_FONT};
 use crate::updates::Updates;
-use crate::widgets::{ButtonKind, button, heading, icon_button, nav_item, segment};
-use crate::{Escape, FindChats, FocusNext, FocusPrevious, NewChat, OpenSettings};
+use crate::widgets::{
+    ButtonKind, button, heading, icon_button, nav_item, segment, segments, tooltip,
+};
+use crate::{
+    Escape, FindChats, FocusNext, FocusPrevious, NewChat, OpenSettings, Rename, ShowChats,
+    ShowDiscover, ShowModels,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -38,14 +45,47 @@ enum Place {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
-    Appearance,
+    General,
     Models,
     Network,
-    LocalApi,
-    Remote,
-    Updates,
     Storage,
     About,
+    LocalApi,
+    Remote,
+}
+
+impl SettingsSection {
+    /// What most people need, in the order of the list.
+    const COMMON: [Self; 5] = [
+        Self::General,
+        Self::Models,
+        Self::Network,
+        Self::Storage,
+        Self::About,
+    ];
+    /// Only for those who connect other programs or servers.
+    const ADVANCED: [Self; 2] = [Self::LocalApi, Self::Remote];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::General => tr("General"),
+            Self::Models => tr("Models"),
+            Self::Network => tr("Network"),
+            Self::Storage => tr("Storage"),
+            Self::About => tr("About"),
+            Self::LocalApi => tr("Local API"),
+            Self::Remote => tr("Remote servers"),
+        }
+    }
+
+    /// The section a message sends the user to, as in "Raise it in Settings > Models."
+    fn named_in(message: &str) -> Option<Self> {
+        let (_, rest) = message.split_once(&format!("{} > ", tr("Settings")))?;
+        Self::COMMON
+            .into_iter()
+            .chain(Self::ADVANCED)
+            .find(|s| rest.starts_with(s.name()))
+    }
 }
 
 /// What the app found and opened before its window.
@@ -95,9 +135,16 @@ pub(crate) struct Shell {
     pub(crate) moving: crate::folder_move::Moving,
     /// The size of the saved readings, measured when Storage opens.
     pub(crate) readings_size: Option<u64>,
+    /// What the parts of the data folder take, measured with it.
+    pub(crate) storage_usage: Option<store::Usage>,
+    /// Clear was pressed once.
+    pub(crate) confirm_clear_readings: bool,
     logo: Arc<Image>,
     focus: FocusHandle,
+    /// Has the keyboard while a menu is open; only one is at a time.
+    pub(crate) menu_focus: FocusHandle,
     _appearance: Subscription,
+    _focus_lost: Subscription,
     _lock: FolderLock,
 }
 
@@ -163,12 +210,16 @@ impl Shell {
             report: Report::default(),
             moving: crate::folder_move::Moving::default(),
             readings_size: None,
+            storage_usage: None,
+            confirm_clear_readings: false,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../../../assets/litebrisk-llm-64.png").to_vec(),
             )),
             focus,
+            menu_focus: cx.focus_handle(),
             _appearance: appearance,
+            _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             _lock: lock,
         };
         shell.apply_theme(window, cx);
@@ -177,6 +228,7 @@ impl Shell {
         shell.load_models(cx);
         shell.load_chats(cx);
         shell.load_projects(cx);
+        shell.load_prompts(cx);
         shell.load_remotes(cx);
         shell.check_runtime(cx);
         shell.updates_at_start(cx);
@@ -207,6 +259,7 @@ impl Shell {
         self.hf
             .field
             .update(cx, |area, cx| area.set_theme(theme, cx));
+        self.chats.set_theme(theme, cx);
         self.api.set_theme(theme, cx);
         self.projects.set_theme(theme, cx);
         self.remotes.set_theme(theme, cx);
@@ -231,9 +284,14 @@ impl Shell {
             cx.notify();
         }
         if place == Place::Settings(SettingsSection::Storage) {
-            self.measure_readings(cx);
+            self.confirm_clear_readings = false;
+            self.measure_storage(cx);
         }
         self.estimate_next(cx);
+    }
+
+    pub(crate) fn window_focus(&self) -> &FocusHandle {
+        &self.focus
     }
 
     pub(crate) fn show_discover(&mut self, cx: &mut Context<Self>) {
@@ -295,6 +353,26 @@ impl Shell {
         self.go(Place::Settings(section), cx);
     }
 
+    /// A button to the settings `message` names, if it names any.
+    pub(crate) fn settings_link(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let section = SettingsSection::named_in(message)?;
+        Some(
+            button(
+                id,
+                tr!("Open {section} settings", section = section.name()),
+                ButtonKind::Secondary,
+                &self.theme,
+                cx.listener(move |this, _, _, cx| this.open_settings(section, cx)),
+            )
+            .into_any_element(),
+        )
+    }
+
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         let (generation, settings, writer) =
@@ -311,9 +389,10 @@ impl Shell {
                 };
                 let _ = this.update(cx, |this, cx| {
                     this.notice = Some(
-                        format!(
+                        tr!(
                             "Settings could not be saved ({reason}). The change applies until \
-                             Litebrisk LLM is closed."
+                             Litebrisk LLM is closed.",
+                            reason
                         )
                         .into(),
                     );
@@ -347,7 +426,7 @@ impl Shell {
             .focus(move |s| s.border_color(ring))
             .on_click(cx.listener(|this, _, window, cx| this.start_new_chat(window, cx)))
             .child(icon("plus", 16., t.text))
-            .child(div().flex_1().child("New chat"))
+            .child(div().flex_1().child(tr("New chat")))
             .child(
                 div()
                     .text_size(px(12.))
@@ -381,7 +460,7 @@ impl Shell {
             .child(nav_item(
                 "nav-models",
                 Some("box"),
-                "My models",
+                tr("My models"),
                 self.place == Place::Models,
                 t,
                 cx.listener(|this, _, _, cx| this.go(Place::Models, cx)),
@@ -389,30 +468,28 @@ impl Shell {
             .child(nav_item(
                 "nav-discover",
                 Some("compass"),
-                "Discover",
+                tr("Discover"),
                 self.place == Place::Discover,
                 t,
                 cx.listener(|this, _, _, cx| this.go(Place::Discover, cx)),
             ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(heading(t, tr("Chats")).px(px(8.)))
+                    .child(div().pt(px(8.)).child(icon_button(
+                        "new-project",
+                        "folder-plus",
+                        tr("New project"),
+                        t,
+                        cx.listener(|this, _, window, cx| this.new_project(window, cx)),
+                    ))),
+            )
             .when(
                 !self.chats_listed().is_empty() || !self.projects_listed().is_empty(),
-                |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(heading(t, "Chats"))
-                            .child(div().pt(px(8.)).child(icon_button(
-                                "new-project",
-                                "folder-plus",
-                                "New project",
-                                t,
-                                cx.listener(|this, _, window, cx| this.new_project(window, cx)),
-                            ))),
-                    )
-                    .child(self.chat_search_field())
-                },
+                |d| d.child(self.chat_search_field()),
             )
             .map(|d| {
                 if self.chat_search.active() {
@@ -424,12 +501,12 @@ impl Shell {
             .child(nav_item(
                 "nav-settings",
                 Some("settings-2"),
-                "Settings",
+                tr("Settings"),
                 settings_open,
                 t,
                 cx.listener(|this, _, _, cx| {
                     if !matches!(this.place, Place::Settings(_)) {
-                        this.go(Place::Settings(SettingsSection::Appearance), cx);
+                        this.go(Place::Settings(SettingsSection::General), cx);
                     }
                 }),
             ))
@@ -454,7 +531,14 @@ impl Shell {
                 .px(px(14.))
                 .text_size(px(12.))
                 .text_color(t.text_muted)
-                .children(runtime.map(|r| div().min_w_0().overflow_hidden().child(r)))
+                .children(runtime.map(|(line, details)| {
+                    div()
+                        .id("runtime-status")
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(line)
+                        .when_some(details, |d, details| d.tooltip(tooltip(details, *t)))
+                }))
                 .child(div().flex_1())
                 .children(download)
                 .children(update)
@@ -473,24 +557,30 @@ impl Shell {
 
     fn settings_page(&self, section: SettingsSection, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
-        let entry =
-            |id: &'static str, label: &'static str, s: SettingsSection, cx: &mut Context<Self>| {
-                nav_item(
-                    id,
-                    None,
-                    label,
-                    section == s,
-                    t,
-                    cx.listener(move |this, _, _, cx| this.go(Place::Settings(s), cx)),
-                )
-            };
+        let entry = |s: SettingsSection, cx: &mut Context<Self>| {
+            nav_item(
+                ("settings", s as u64),
+                None,
+                s.name(),
+                section == s,
+                t,
+                cx.listener(move |this, _, _, cx| this.go(Place::Settings(s), cx)),
+            )
+        };
+        let common = SettingsSection::COMMON.map(|s| entry(s, cx));
+        let advanced = SettingsSection::ADVANCED.map(|s| entry(s, cx));
         let body = match section {
-            SettingsSection::Appearance => self.appearance(cx),
+            SettingsSection::General => div()
+                .flex()
+                .flex_col()
+                .gap(px(24.))
+                .child(self.appearance(cx))
+                .child(self.updates_section(cx))
+                .into_any_element(),
             SettingsSection::Models => self.models_section(cx),
             SettingsSection::Network => self.network_section(cx),
             SettingsSection::LocalApi => self.api_section(cx),
             SettingsSection::Remote => self.remote_section(cx),
-            SettingsSection::Updates => self.updates_section(cx),
             SettingsSection::Storage => self.storage(cx),
             SettingsSection::About => self.about_section(cx),
         };
@@ -508,43 +598,16 @@ impl Shell {
                     .p(px(8.))
                     .border_r_1()
                     .border_color(t.divider)
-                    .child(heading(t, "Settings"))
-                    .child(entry(
-                        "set-appearance",
-                        "Appearance",
-                        SettingsSection::Appearance,
-                        cx,
-                    ))
-                    .child(entry("set-models", "Models", SettingsSection::Models, cx))
-                    .child(entry(
-                        "set-network",
-                        "Network",
-                        SettingsSection::Network,
-                        cx,
-                    ))
-                    .child(entry("set-api", "Local API", SettingsSection::LocalApi, cx))
-                    .child(entry(
-                        "set-remote",
-                        "Remote servers",
-                        SettingsSection::Remote,
-                        cx,
-                    ))
-                    .child(entry(
-                        "set-updates",
-                        "Updates",
-                        SettingsSection::Updates,
-                        cx,
-                    ))
-                    .child(entry(
-                        "set-storage",
-                        "Storage",
-                        SettingsSection::Storage,
-                        cx,
-                    ))
-                    .child(entry("set-about", "About", SettingsSection::About, cx)),
+                    .child(heading(t, tr("Settings")).px(px(8.)))
+                    .children(common)
+                    .child(heading(t, tr("Advanced")).px(px(8.)))
+                    .children(advanced),
             )
             .child(
                 div()
+                    .id(("settings-body", section as u64))
+                    .h_full()
+                    .overflow_y_scroll()
                     .flex_1()
                     .min_w_0()
                     .px(px(32.))
@@ -566,31 +629,50 @@ impl Shell {
                 cx.listener(move |this, _, window, cx| this.set_appearance(value, window, cx)),
             )
         };
+        let language = |id: &'static str, label: &str, value: Language, cx: &mut Context<Self>| {
+            segment(
+                id,
+                label,
+                self.settings.language == value,
+                t,
+                cx.listener(move |this, _, _, cx| {
+                    this.settings.language = value;
+                    crate::text::use_language(value);
+                    this.save_settings(cx);
+                    // The text fields draw their own hints.
+                    cx.refresh_windows();
+                }),
+            )
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Appearance"))
-            .child(div().pt(px(8.)).child("Theme"))
+            .child(title(tr("Appearance")))
+            .child(div().pt(px(8.)).child(tr("Theme")))
             .child(
                 // The outer row keeps the group as wide as its choices.
                 div().flex().child(
-                    div()
-                        .flex()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(t.divider)
-                        .child(choice("theme-system", "System", Appearance::System, cx))
-                        .child(choice("theme-light", "Light", Appearance::Light, cx))
-                        .child(choice("theme-dark", "Dark", Appearance::Dark, cx)),
+                    segments(t)
+                        .child(choice("theme-system", tr("System"), Appearance::System, cx))
+                        .child(choice("theme-light", tr("Light"), Appearance::Light, cx))
+                        .child(choice("theme-dark", tr("Dark"), Appearance::Dark, cx)),
                 ),
             )
             .child(secondary(
                 t,
-                "System follows the Windows setting and changes with it.",
+                tr("System follows the Windows setting and changes with it."),
             ))
+            .child(div().pt(px(8.)).child(tr("Language")))
+            .child(
+                div().flex().child(
+                    segments(t)
+                        .child(language("lang-system", tr("System"), Language::System, cx))
+                        .child(language("lang-en", "English", Language::English, cx))
+                        .child(language("lang-ru", "Русский", Language::Russian, cx))
+                        .child(language("lang-uk", "Українська", Language::Ukrainian, cx)),
+                ),
+            )
             .into_any_element()
     }
 
@@ -598,37 +680,39 @@ impl Shell {
         let t = &self.theme;
         let root = self.folder.root().to_path_buf();
         let why = match self.folder.source() {
-            Source::Default => "Everything Litebrisk LLM keeps is in this folder.",
-            Source::Portable => "Portable: the folder sits next to the program.",
-            Source::Moved => "You moved the folder here.",
-            Source::Override => "Set by the LITEBRISK_LLM_DATA environment variable.",
+            Source::Default => tr("Everything Litebrisk LLM keeps is in this folder."),
+            Source::Portable => tr("Portable: the folder sits next to the program."),
+            Source::Moved => tr("You moved the folder here."),
+            Source::Override => tr("Set by the LITEBRISK_LLM_DATA environment variable."),
         };
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Storage"))
-            .child(div().pt(px(8.)).child("Data folder"))
+            .child(title(tr("Storage")))
+            .child(div().pt(px(8.)).child(tr("Data folder")))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(12.))
                     .child(
                         div()
-                            .min_w_0()
+                            .max_w_full()
                             .overflow_hidden()
                             .child(SharedString::from(root.display().to_string())),
                     )
                     .child(button(
                         "open-folder",
-                        "Open in File Explorer",
+                        tr("Open in File Explorer"),
                         ButtonKind::Secondary,
                         t,
                         move |_, _, cx: &mut App| cx.open_with_system(&root),
                     )),
             )
             .child(secondary(t, why))
+            .children(self.storage_usage.as_ref().map(|u| usage_table(t, u)))
             .child(self.readings_section(cx))
             .child(self.move_section(cx))
             .into_any_element()
@@ -649,7 +733,7 @@ impl Shell {
                 .child(div().flex_1().min_w_0().text_color(t.warning).child(text))
                 .child(button(
                     "notice-dismiss",
-                    "Dismiss",
+                    tr("Dismiss"),
                     ButtonKind::Secondary,
                     t,
                     cx.listener(|this, _, _, cx| {
@@ -672,13 +756,26 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 if !matches!(this.place, Place::Settings(_)) {
-                    this.go(Place::Settings(SettingsSection::Appearance), cx);
+                    this.go(Place::Settings(SettingsSection::General), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.start_new_chat(window, cx)))
             .on_action(
                 cx.listener(|this, _: &FindChats, window, cx| this.focus_chat_search(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.go(Place::Chats, cx)))
+            .on_action(cx.listener(|this, _: &ShowModels, _, cx| this.go(Place::Models, cx)))
+            .on_action(cx.listener(|this, _: &Rename, window, cx| {
+                if !this.showing_chats() {
+                    return;
+                }
+                if this.open_project_id().is_some() {
+                    this.start_project_rename(window, cx);
+                } else {
+                    this.rename_chat(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowDiscover, _, cx| this.go(Place::Discover, cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 let in_search = this
                     .chat_search
@@ -689,7 +786,10 @@ impl Render for Shell {
                 if in_search && this.clear_chat_search(cx) {
                     return;
                 }
-                if !this.cancel_rename(cx) && !this.discover_escape(cx) {
+                if !this.cancel_rename(cx)
+                    && !this.close_project_menu(window, cx)
+                    && !this.discover_escape(cx)
+                {
                     this.chat_escape(cx);
                 }
             }))
@@ -789,7 +889,7 @@ impl Render for StartupError {
             .child(secondary(t, self.failure.hint))
             .child(div().pt(px(16.)).flex().child(button(
                 "quit",
-                "Close",
+                tr("Close"),
                 ButtonKind::Primary,
                 t,
                 cx.listener(|_, _, _, cx| cx.quit()),
@@ -802,6 +902,83 @@ pub(crate) fn title(text: &'static str) -> impl IntoElement {
         .text_size(px(20.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(text)
+}
+
+/// The parts of the data folder that take any room, and how each is made smaller.
+fn usage_table(t: &Theme, usage: &store::Usage) -> gpui::Div {
+    // Next to each other when there is room, with the explanation below when there is not.
+    let amount = |name: &'static str, size: u64| {
+        div()
+            .w(px(282.))
+            .max_w_full()
+            .flex()
+            .gap(px(12.))
+            .child(div().flex_1().min_w_0().child(name))
+            .child(
+                div()
+                    .w(px(80.))
+                    .flex_none()
+                    .text_right()
+                    .child(crate::format::bytes(size)),
+            )
+    };
+    let row = |name: &'static str, size: u64, how: &'static str| {
+        (size > 0).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(12.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(t.divider)
+                .child(amount(name, size))
+                .when(!how.is_empty(), |d| {
+                    d.child(secondary(t, how).flex_1().min_w(px(160.)))
+                })
+        })
+    };
+    let rows = [
+        row(
+            tr("Models"),
+            usage.models,
+            tr("Delete the ones you do not use in My models."),
+        ),
+        row(
+            tr("Unfinished downloads"),
+            usage.downloads,
+            tr("Go when the download finishes or you delete it."),
+        ),
+        row(
+            tr("Runtimes"),
+            usage.runtimes,
+            tr("llama.cpp, which runs the models."),
+        ),
+        row(
+            tr("Images in chats"),
+            usage.images,
+            tr("Go with their messages."),
+        ),
+        row(
+            tr("Saved readings"),
+            usage.readings,
+            tr("Clear them below."),
+        ),
+        row(tr("Catalog cache"), usage.cache, tr("Keeps itself small.")),
+        row(tr("Chats and settings"), usage.rest, ""),
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .pt(px(8.))
+        .text_size(px(13.))
+        .children(rows.into_iter().flatten())
+        .child(
+            div()
+                .py(px(4.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(amount(tr("Total"), usage.total())),
+        )
 }
 
 pub(crate) fn secondary(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {

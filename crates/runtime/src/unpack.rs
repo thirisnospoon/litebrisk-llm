@@ -19,7 +19,7 @@ pub enum UnpackError {
     Unexpected(&'static str),
     #[error("the archive lacks {0}")]
     Missing(&'static str),
-    #[error("cannot write the runtime: {0}")]
+    #[error("cannot write llama.cpp: {0}")]
     Disk(io::Error),
 }
 

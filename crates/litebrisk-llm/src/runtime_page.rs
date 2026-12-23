@@ -9,6 +9,7 @@ use runtime::{CPU, CUDA, InstallError, Package, Stage, VULKAN, for_machine};
 
 use crate::format;
 use crate::shell::{Shell, secondary, title};
+use crate::text::tr;
 use crate::widgets::checkbox;
 
 pub(crate) enum RuntimeState {
@@ -205,7 +206,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = removed {
                     this.runtime_error =
-                        Some(format!("The old llama.cpp could not be deleted: {error}.").into());
+                        Some(tr!("The old llama.cpp could not be deleted: {error}.", error).into());
                 }
                 this.check_runtime(cx);
             });
@@ -226,15 +227,15 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Network"))
-            .child(div().pt(px(8.)).child(
-                "Litebrisk LLM connects to the internet only to download something you \
-                     asked for, such as the runtime from github.com. It sends nothing about \
-                     you or your chats.",
-            ))
+            .child(title(tr("Network")))
+            .child(div().pt(px(8.)).child(tr(
+                "Litebrisk LLM connects to the internet only to download something you asked \
+                 for, such as llama.cpp from github.com. It sends nothing about you or your \
+                 chats.",
+            )))
             .child(div().pt(px(8.)).flex().child(checkbox(
                 "work-offline",
-                "Work offline",
+                tr("Work offline"),
                 self.settings.work_offline,
                 t,
                 cx.listener(|this, _, _, cx| {
@@ -244,8 +245,10 @@ impl Shell {
             )))
             .child(secondary(
                 t,
-                "No connections at all. Models and the runtime already on this computer keep \
-                 working.",
+                tr(
+                    "No connections at all. Models and llama.cpp already on this computer keep \
+                     working.",
+                ),
             ))
             .child(self.hf_section(cx))
             .into_any_element()

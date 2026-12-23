@@ -353,3 +353,20 @@ fn odd_tokenizer_names_are_not_used() {
         Some("gpt2/-/3/-/1/2")
     );
 }
+
+#[test]
+fn the_authors_temperature_is_read_when_it_makes_sense() {
+    let with = |value: f32| {
+        let mut g = Gguf::new(3, 0, 1);
+        g.str("general.sampling.temp")
+            .u32(6)
+            .raw(&value.to_le_bytes());
+        g.read().unwrap().temperature()
+    };
+    assert_eq!(with(0.5), Some(0.5));
+    assert_eq!(with(0.0), Some(0.0));
+    for odd in [-1.0, 50.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(with(odd), None, "{odd}");
+    }
+    assert_eq!(model().read().unwrap().temperature(), None);
+}

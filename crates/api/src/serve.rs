@@ -378,21 +378,8 @@ async fn model_list(shared: &Shared) -> Result<Vec<crate::ModelEntry>, Response<
 /// A complete answer: read in full, its `model` set, then sent.
 async fn whole(shared: &Shared, lease: Lease, post: LocalPost) -> Response<Body> {
     let model = lease.model.clone();
-    let collected = Arc::new(Mutex::new((Vec::new(), false)));
-    let into = collected.clone();
     let cancel = Cancel::new();
-    let read = shared.net.local_stream(
-        post,
-        move |line| {
-            let mut guard = into.lock().unwrap_or_else(|e| e.into_inner());
-            let (buf, too_big) = &mut *guard;
-            buf.extend_from_slice(line);
-            buf.push(b'\n');
-            *too_big = buf.len() > MAX_ANSWER;
-            !*too_big
-        },
-        &cancel,
-    );
+    let read = shared.net.local_answer(post, MAX_ANSWER, &cancel);
     let result = tokio::select! {
         result = read => result,
         () = shared.stop.cancelled() => {
@@ -401,23 +388,16 @@ async fn whole(shared: &Shared, lease: Lease, post: LocalPost) -> Response<Body>
         }
     };
     drop(lease);
-    if let Err(e) = result {
-        return upstream_error(shared, &e);
-    }
-    let (buf, too_big) = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
-    if too_big {
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_error",
-            "the runtime's answer was larger than 16 MiB",
-        );
-    }
-    match chat::rewrite(&buf, &model) {
+    let answer = match result {
+        Ok(answer) => answer,
+        Err(e) => return upstream_error(shared, &e),
+    };
+    match chat::rewrite(&answer, &model) {
         Some(json) => json_response(StatusCode::OK, json),
         None => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "runtime_error",
-            "the runtime's answer was not valid JSON",
+            "llama.cpp's answer was not valid JSON",
         ),
     }
 }
@@ -475,7 +455,7 @@ async fn streamed(
                 Line::Skip => true,
                 Line::Broken => {
                     relay.send(error_event(
-                        "the runtime sent something that is not an answer",
+                        "llama.cpp sent something that is not an answer",
                     ));
                     false
                 }
@@ -782,9 +762,7 @@ async fn compat_whole(
                     false
                 }
                 Step::Broken => {
-                    *end = Some(Err(
-                        "the runtime sent something that is not an answer".into()
-                    ));
+                    *end = Some(Err("llama.cpp sent something that is not an answer".into()));
                     false
                 }
                 Step::Out(_) | Step::Skip => {
@@ -818,7 +796,7 @@ async fn compat_whole(
         return shared.fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "runtime_error",
-            "the runtime's answer was larger than 16 MiB",
+            "llama.cpp's answer was larger than 16 MiB",
         );
     }
     match end {
@@ -873,7 +851,7 @@ async fn compat_streamed(
                 }
                 Step::Broken => {
                     send(compat::error_line(
-                        "the runtime sent something that is not an answer",
+                        "llama.cpp sent something that is not an answer",
                     ));
                     false
                 }

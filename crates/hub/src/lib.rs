@@ -11,7 +11,7 @@ use std::future::Future;
 use net::{Cancel, Fetch, FetchError, Net};
 use serde::Deserialize;
 
-pub use names::{RepoId, file_name, params_in_name, quant};
+pub use names::{Quality, RepoId, file_name, params_in_name, quality, quant};
 
 const API: &str = "https://huggingface.co/api/models";
 /// Results per search at first; "Show more" asks for this many more each time, up to

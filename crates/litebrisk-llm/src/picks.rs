@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use domain::fit::{Memory, Verdict};
 use futures::StreamExt;
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, div,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, relative,
 };
 use net::{Cancel, DownloadError, Progress};
 use runtime::{ModelDownloadError, PICKS, Pick, Source};
@@ -19,8 +19,9 @@ use crate::model_settings::context_choice;
 use crate::models_page::fit_summary;
 use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
+use crate::text::{count, tr};
 use crate::theme::Theme;
-use crate::widgets::{ButtonKind, button, text_button};
+use crate::widgets::{ButtonKind, button, text_button, tooltip, unavailable};
 
 /// One download at a time: a second would only split the same connection.
 #[derive(Default)]
@@ -60,7 +61,7 @@ impl Wanted {
 
     fn name(&self) -> &str {
         match self {
-            Wanted::Pick(ix) => PICKS.get(*ix).map_or("the model", |p| p.name),
+            Wanted::Pick(ix) => PICKS.get(*ix).map_or(tr("the model"), |p| p.name),
             Wanted::File { name, .. } => name,
         }
     }
@@ -72,8 +73,6 @@ struct Active {
     cancel: Cancel,
     /// The file is in place and being added to the list.
     adding: bool,
-    /// Cancel was pressed: what arrived is deleted once the transfer has stopped.
-    discard: bool,
 }
 
 impl Shell {
@@ -166,7 +165,6 @@ impl Shell {
             },
             cancel,
             adding: false,
-            discard: false,
         });
         cx.notify();
 
@@ -201,10 +199,7 @@ impl Shell {
         let path = match result {
             Ok(path) => path,
             Err(error) => {
-                let discard = self.fetch.active.take().is_some_and(|a| a.discard);
-                if discard {
-                    self.discard(wanted.clone(), cx);
-                }
+                self.fetch.active = None;
                 if !matches!(
                     error,
                     ModelDownloadError::Download(DownloadError::Cancelled)
@@ -212,13 +207,16 @@ impl Shell {
                     let message = match &error {
                         ModelDownloadError::Download(e) if e.is_refused() => {
                             if self.net.has_token() {
-                                "Hugging Face refused the download. Accept the model's terms \
-                                 on its page on huggingface.co while signed in, then try again."
-                                    .to_owned()
+                                tr(
+                                    "Hugging Face refused the download. Accept the model's terms \
+                                     on its page on huggingface.co while signed in, then try \
+                                     again.",
+                                )
+                                .to_owned()
                             } else {
-                                "Hugging Face refused the download: this model needs an \
-                                 account. Add a token in Settings > Network."
-                                    .to_owned()
+                                tr("Hugging Face refused the download: this model needs an \
+                                    account. Add a token in Settings > Network.")
+                                .to_owned()
                             }
                         }
                         _ => format!("{}.", format::sentence(&error.to_string())),
@@ -260,9 +258,10 @@ impl Shell {
                     Err(error) => {
                         this.fetch.failed = Some((
                             wanted,
-                            format!(
-                                "The model was downloaded but could not be added to the list: {}.",
-                                format::sentence(&error)
+                            tr!(
+                                "The model was downloaded but could not be added to the list: \
+                                 {error}.",
+                                error = format::sentence(&error)
                             )
                             .into(),
                         ));
@@ -281,14 +280,19 @@ impl Shell {
         let percent = (p.done.saturating_mul(100))
             .checked_div(p.total)
             .unwrap_or(0);
-        Some(format!("Downloading {}: {percent}%", active.wanted.name()).into())
+        Some(
+            tr!(
+                "Downloading {name}: {percent}%",
+                name = active.wanted.name(),
+                percent
+            )
+            .into(),
+        )
     }
 
-    /// Stops the download. Paused, what arrived stays for a later resume; otherwise it is
-    /// deleted once the transfer has stopped.
-    fn stop_download(&mut self, keep: bool, cx: &mut Context<Self>) {
-        if let Some(active) = &mut self.fetch.active {
-            active.discard = !keep;
+    /// Stops the download; what arrived stays, to resume or to delete.
+    fn pause_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = &self.fetch.active {
             active.cancel.cancel();
             cx.notify();
         }
@@ -321,7 +325,7 @@ impl Shell {
                 if let Err(error) = result {
                     this.fetch.failed = Some((
                         wanted,
-                        format!("The partial download could not be deleted: {error}.").into(),
+                        tr!("The partial download could not be deleted: {error}.", error).into(),
                     ));
                 }
                 cx.notify();
@@ -351,14 +355,15 @@ impl Shell {
         let t = self.theme;
         let memory = self.model_memory();
         let machine: SharedString = match memory {
-            Some(m) => format!(
-                "Models may use {} of this computer's {} of memory; {} is free now. Change it in Settings > Models.",
-                format::bytes(m.limit),
-                format::bytes(m.total),
-                format::bytes(m.available)
+            Some(m) => tr!(
+                "Models may use {limit} of this computer's {total} of memory; {free} is free \
+                 now. Change it in Settings > Models.",
+                limit = format::bytes(m.limit),
+                total = format::bytes(m.total),
+                free = format::bytes(m.available)
             )
             .into(),
-            None => "This computer's memory could not be read.".into(),
+            None => tr("This computer's memory could not be read.").into(),
         };
         let choice = context_choice(&self.settings);
         let fits = |pick: &Pick| {
@@ -376,12 +381,12 @@ impl Shell {
                 div()
                     .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Pick a model to start"),
+                    .child(tr("Pick a model to start")),
             )
-            .child(div().text_color(t.text_muted).child(
-                "Models run on this computer, offline. Nothing you type leaves it. \
-                         You can add or remove models later.",
-            ))
+            .child(div().text_color(t.text_muted).child(tr(
+                "Models run on this computer, offline. Nothing you type leaves it. You can add \
+                 or remove models later.",
+            )))
             .child(
                 div()
                     .flex()
@@ -404,14 +409,11 @@ impl Shell {
                     div()
                         .text_size(px(12.))
                         .text_color(t.text_muted)
-                        .child(if too_large == 1 {
-                            "One larger model needs more memory than this computer can give it."
-                                .to_owned()
-                        } else {
-                            format!(
-                                "{too_large} larger models need more memory than this computer can give them."
-                            )
-                        }),
+                        .child(count!(
+                            too_large,
+                            "One larger model needs more memory than this computer can give it.",
+                            "{n} larger models need more memory than this computer can give them."
+                        )),
                 )
             })
             .child(
@@ -422,7 +424,7 @@ impl Shell {
                     .gap(px(8.))
                     .child(button(
                         "picks-import",
-                        "Import a GGUF file",
+                        tr("Add a model file"),
                         ButtonKind::Secondary,
                         &t,
                         cx.listener(|this, _, _, cx| this.pick_models(cx)),
@@ -431,7 +433,7 @@ impl Shell {
                         div()
                             .text_size(px(12.))
                             .text_color(t.text_muted)
-                            .child("Already have a model file? It stays where it is."),
+                            .child(tr("Already have a model file? It stays where it is.")),
                     ),
             )
             .into_any_element()
@@ -453,7 +455,7 @@ impl Shell {
         });
         let action =
             self.download_action(&Wanted::Pick(ix), ix as u64, recommended == Some(ix), t, cx);
-        let failed = self.download_failure(&Wanted::Pick(ix), t);
+        let failed = self.download_failure(&Wanted::Pick(ix), ix as u64, cx);
         div()
             .flex()
             .flex_col()
@@ -478,25 +480,25 @@ impl Shell {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap(px(8.))
+                                    .gap_x(px(8.))
                                     .child(div().font_weight(FontWeight::SEMIBOLD).child(pick.name))
                                     .when(recommended == Some(ix), |d| {
                                         d.child(
                                             div()
                                                 .text_size(px(12.))
                                                 .text_color(t.ok)
-                                                .child("Recommended for this computer"),
+                                                .child(tr("Recommended for this computer")),
                                         )
                                     })
                                     .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t.text_muted)
-                                            .child(format!("{} license", pick.license)),
+                                        div().text_size(px(12.)).text_color(t.text_muted).child(
+                                            tr!("{license} license", license = pick.license),
+                                        ),
                                     ),
                             )
-                            .child(div().text_color(t.text_muted).child(pick.about)),
+                            .child(div().text_color(t.text_muted).child(tr(pick.about))),
                     )
                     .child(action),
             )
@@ -506,17 +508,31 @@ impl Shell {
     }
 
     /// Why the last download of `wanted` failed, until the next attempt.
-    pub(crate) fn download_failure(&self, wanted: &Wanted, t: &Theme) -> Option<gpui::Div> {
+    pub(crate) fn download_failure(
+        &self,
+        wanted: &Wanted,
+        key: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
         let (_, message) = self.fetch.failed.as_ref().filter(|(w, _)| w == wanted)?;
         Some(
             div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
                 .text_size(px(12.))
-                .text_color(t.error)
-                .child(message.clone()),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(self.theme.error)
+                        .child(message.clone()),
+                )
+                .children(self.settings_link(("download-settings", key), message, cx)),
         )
     }
 
-    /// What a model file offers: its download in progress with Pause and Cancel, Start a
+    /// What a model file offers: its download in progress with Pause, Start a
     /// chat once it is listed, or Download. `key` tells the buttons of one file from
     /// another's.
     pub(crate) fn download_action(
@@ -531,7 +547,6 @@ impl Shell {
             return div().into_any_element();
         };
         let active = self.fetch.active.as_ref().filter(|a| a.wanted == *wanted);
-        let busy_elsewhere = self.fetch.active.is_some() && active.is_none();
         if let Some(active) = active {
             let p = active.progress;
             let share = if p.total == 0 {
@@ -540,9 +555,14 @@ impl Shell {
                 p.done as f32 / p.total as f32
             };
             let line: SharedString = if active.adding {
-                "Checking the file\u{2026}".into()
+                tr("Checking the file\u{2026}").into()
             } else {
-                format!("{} of {}", format::bytes(p.done), format::bytes(p.total)).into()
+                tr!(
+                    "{done} of {total}",
+                    done = format::bytes(p.done),
+                    total = format::bytes(p.total)
+                )
+                .into()
             };
             return div()
                 .w(px(200.))
@@ -570,23 +590,17 @@ impl Shell {
                         )
                         .when(!active.adding, |d| {
                             d.child(
-                                div()
-                                    .flex()
-                                    .gap(px(2.))
-                                    .child(text_button(
-                                        ("download-pause", key),
-                                        None,
-                                        "Pause",
-                                        t,
-                                        cx.listener(|this, _, _, cx| this.stop_download(true, cx)),
-                                    ))
-                                    .child(text_button(
-                                        ("download-cancel", key),
-                                        None,
-                                        "Cancel",
-                                        t,
-                                        cx.listener(|this, _, _, cx| this.stop_download(false, cx)),
-                                    )),
+                                text_button(
+                                    ("download-pause", key),
+                                    None,
+                                    tr("Pause"),
+                                    t,
+                                    cx.listener(|this, _, _, cx| this.pause_download(cx)),
+                                )
+                                .tooltip(tooltip(
+                                    tr("Keeps what arrived. It can be resumed or deleted after."),
+                                    *t,
+                                )),
                             )
                         }),
                 )
@@ -595,36 +609,48 @@ impl Shell {
         if let Some(id) = self.source_listed(&source) {
             return button(
                 ("download-use", key),
-                "Start a chat",
+                tr("Start a chat"),
                 ButtonKind::Primary,
                 t,
                 cx.listener(move |this, _, _, cx| this.use_model_for_new_chat(id, cx)),
             )
             .into_any_element();
         }
-        let have = self.layout.model_downloaded(&source);
+        // A model that reads images starts with the file for them.
+        let have = self.layout.model_downloaded(&source)
+            + wanted
+                .projector()
+                .map_or(0, |p| self.layout.model_downloaded(&p));
         let resumes = have > 0;
         let size = source
             .size
             .saturating_add(wanted.projector().map_or(0, |p| p.size));
         let label = if resumes {
-            format!("Resume download ({})", format::bytes(size))
+            tr!("Resume download ({size})", size = format::bytes(size))
         } else {
-            format!("Download {}", format::bytes(size))
+            tr!("Download {size}", size = format::bytes(size))
         };
         let start = wanted.clone();
-        let download = button(
-            ("download-start", key),
-            label,
-            if primary {
-                ButtonKind::Primary
-            } else {
-                ButtonKind::Secondary
-            },
-            t,
-            cx.listener(move |this, _, _, cx| this.start_download(start.clone(), cx)),
-        )
-        .when(busy_elsewhere, |b| b.opacity(0.5));
+        let download = if self.fetch.active.is_some() {
+            unavailable(
+                ("download-start", key),
+                label,
+                tr("Another model is downloading. One at a time."),
+                t,
+            )
+        } else {
+            button(
+                ("download-start", key),
+                label,
+                if primary {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                t,
+                cx.listener(move |this, _, _, cx| this.start_download(start.clone(), cx)),
+            )
+        };
         let discard = wanted.clone();
         div()
             .flex()
@@ -636,7 +662,7 @@ impl Shell {
                 d.child(text_button(
                     ("download-discard", key),
                     Some("trash-2"),
-                    format!("Delete the {} downloaded", format::bytes(have)),
+                    tr!("Delete the {size} downloaded", size = format::bytes(have)),
                     t,
                     cx.listener(move |this, _, _, cx| this.discard(discard.clone(), cx)),
                 ))

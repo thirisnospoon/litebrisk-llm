@@ -6,7 +6,7 @@ use std::ops::Range;
 /// Code longer than this is shown without colors.
 pub const MAX_HIGHLIGHT: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenKind {
     Keyword,
     String,
@@ -14,7 +14,7 @@ pub enum TokenKind {
     Number,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Token {
     pub range: Range<usize>,
     pub kind: TokenKind,

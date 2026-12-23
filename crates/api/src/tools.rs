@@ -245,10 +245,10 @@ impl Calls {
                 json!({})
             } else {
                 serde_json::from_str(&arguments)
-                    .map_err(|_| "the runtime wrote tool arguments that are not JSON".to_owned())?
+                    .map_err(|_| "llama.cpp wrote tool arguments that are not JSON".to_owned())?
             };
             if !arguments.is_object() || !name_ok(&name) {
-                return Err("the runtime wrote a tool call that is not one".into());
+                return Err("llama.cpp wrote a tool call that is not one".into());
             }
             out.push(json!({ "function": { "name": name, "arguments": arguments } }));
         }

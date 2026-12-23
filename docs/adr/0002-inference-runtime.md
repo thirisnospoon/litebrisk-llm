@@ -46,10 +46,16 @@ fit, the oldest turns are dropped until it takes about 60% of the room, starting
 message of the user; the point is kept in the chat (ADR 0006), so the prompt starts the
 same way at every send and the server keeps reusing its cache. One trim makes the server
 read the whole conversation again; dropping a turn per message would make it do so every
-time. Earlier thinking is never sent back: it is shown, not part of the conversation.
+time. The user's own messages from the dropped turns still go along,
+shortened (ADR 0023). Earlier thinking is never sent back: it is shown, not part of the conversation.
 
 Every request asks for `return_progress`, so the chat can show how far the server has read
 a long conversation, and the final `timings` give the context the chat now takes.
+
+The server says nothing about how far a load is. While it starts, the app compares the bytes
+Windows has counted as read by the process with the size of the files it loads and shows the
+percentage. On the processor the file is mapped into memory and nothing is counted, so no
+percentage is shown.
 
 ## Why
 

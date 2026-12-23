@@ -28,8 +28,8 @@ a menu. Writing them is less code than keeping up with a library's API.
 - gpui-component: dozens of dependencies and frequent breaking changes, for widgets this app
   mostly does not use.
 - egui: immediate mode, no platform text shaping, weaker IME and accessibility.
-- Slint: GPL or a royalty-free license with attribution terms; this project is
-  MIT OR Apache-2.0.
+- Slint: GPL or a royalty-free license with attribution terms; this project was
+  MIT OR Apache-2.0 when the choice was made (it is GPL-3.0 since 0.3.0).
 - Win32 or WinUI directly: ties every view to one platform and to a large binding layer.
 
 ## Consequences

@@ -35,6 +35,7 @@ icons![
     "lightbulb",
     "message-square",
     "pencil",
+    "pin",
     "plus",
     "rotate-ccw",
     "scroll-text",

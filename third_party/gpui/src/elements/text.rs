@@ -316,6 +316,8 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    // patch: see `layout`.
+    truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -334,7 +336,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -355,13 +357,17 @@ impl TextLayout {
 
                 let (truncate_width, truncation_suffix) =
                     if let Some(text_overflow) = text_style.text_overflow.clone() {
-                        let width = known_dimensions.width.or(match available_space.width {
-                            crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
-                                Some(max_lines) => Some(x * max_lines),
-                                None => Some(x),
-                            },
-                            _ => None,
-                        });
+                        // patch: a known width holds as many lines as an available one.
+                        let width = known_dimensions
+                            .width
+                            .or(match available_space.width {
+                                crate::AvailableSpace::Definite(x) => Some(x),
+                                _ => None,
+                            })
+                            .map(|x| match text_style.line_clamp {
+                                Some(max_lines) => x * max_lines,
+                                None => x,
+                            });
 
                         match text_overflow {
                             TextOverflow::Truncate(s) => (width, s),
@@ -373,12 +379,26 @@ impl TextLayout {
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && text_layout.size.is_some()
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    // patch: text measured before its width was known was never cut to it.
+                    && truncate_width == text_layout.truncate_width
                 {
                     return text_layout.size.unwrap();
                 }
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-                let text = if let Some(truncate_width) = truncate_width {
+                // patch: cutting shortens the runs, and a second measurement needs them whole.
+                let mut runs = runs.clone();
+                // patch: `truncate_line` adds up the widths of single characters, which is more
+                // than kerned text takes, and would cut text in a box made to fit it.
+                let fits = truncate_width.is_none_or(|width| {
+                    window
+                        .text_system()
+                        .shape_text(text.clone(), font_size, &runs, None, None)
+                        .is_ok_and(|lines| {
+                            lines.iter().all(|l| l.size(line_height).width <= width)
+                        })
+                });
+                let text = if let Some(truncate_width) = truncate_width.filter(|_| !fits) {
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,
@@ -406,6 +426,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +445,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width,
                     size: Some(size),
                     bounds: None,
                 });

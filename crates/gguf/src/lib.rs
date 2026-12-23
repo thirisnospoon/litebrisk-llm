@@ -135,6 +135,16 @@ impl Header {
         FileType::from_raw(u32::try_from(raw).ok()?)
     }
 
+    /// The temperature the model's author recommends, if the file gives one that makes sense.
+    pub fn temperature(&self) -> Option<f64> {
+        let value = match self.get("general.sampling.temp")? {
+            Value::F32(v) => f64::from(*v),
+            Value::F64(v) => *v,
+            _ => return None,
+        };
+        (0.0..=2.0).contains(&value).then_some(value)
+    }
+
     /// The longest context the model was trained for, in tokens.
     pub fn context_length(&self) -> Option<u64> {
         let arch = self.architecture()?;

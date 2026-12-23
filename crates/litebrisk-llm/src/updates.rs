@@ -1,4 +1,4 @@
-//! Updates from inside the app (docs/adr/0011-installer-and-updates.md): Settings > Updates,
+//! Updates from inside the app (docs/adr/0011-installer-and-updates.md): Settings > General,
 //! the check at start when the user turned it on, and the notice in the status bar.
 //!
 //! Nothing is installed without a click. The check is one request for the signed manifest;
@@ -17,7 +17,8 @@ use update::{Feed, Manifest, UpdateError};
 
 use crate::format;
 use crate::shell::{SettingsSection, Shell, secondary, title};
-use crate::widgets::{ButtonKind, button, checkbox, text_button};
+use crate::text::tr;
+use crate::widgets::{ButtonKind, button, checkbox, text_button, unavailable};
 
 /// A check at start runs once a day at most.
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -330,9 +331,10 @@ impl Shell {
             Ok(_) => cx.quit(),
             Err(e) => {
                 self.updates.state = UpdateState::Failed {
-                    message: format!(
+                    message: tr!(
                         "The new version is installed but could not be started ({e}). Close \
-                         Litebrisk LLM and start it again."
+                         Litebrisk LLM and start it again.",
+                        e
                     )
                     .into(),
                     unverified: false,
@@ -349,18 +351,22 @@ impl Shell {
             return None;
         }
         let text: SharedString = match &self.updates.state {
-            UpdateState::Available(m) => format!("Litebrisk LLM {} is available", m.version).into(),
-            UpdateState::Downloading { progress, .. } => format!(
-                "Downloading the update: {}%",
-                progress
+            UpdateState::Available(m) => {
+                tr!("Litebrisk LLM {version} is available", version = m.version).into()
+            }
+            UpdateState::Downloading { progress, .. } => tr!(
+                "Downloading the update: {percent}%",
+                percent = progress
                     .done
                     .saturating_mul(100)
                     .checked_div(progress.total)
                     .unwrap_or(0)
             )
             .into(),
-            UpdateState::Installing(_) => "Installing the update".into(),
-            UpdateState::Ready(m) => format!("Litebrisk LLM {} is installed", m.version).into(),
+            UpdateState::Installing(_) => tr("Installing the update").into(),
+            UpdateState::Ready(m) => {
+                tr!("Litebrisk LLM {version} is installed", version = m.version).into()
+            }
             _ => return None,
         };
         let ready = matches!(self.updates.state, UpdateState::Ready(_));
@@ -373,13 +379,17 @@ impl Shell {
                 .child(text_button(
                     "update-details",
                     None,
-                    if ready { "Restart now" } else { "Details" },
+                    if ready {
+                        tr("Restart now")
+                    } else {
+                        tr("Details")
+                    },
                     t,
                     cx.listener(move |this, _, _, cx| {
                         if ready {
                             this.restart_updated(cx);
                         } else {
-                            this.open_settings(SettingsSection::Updates, cx);
+                            this.open_settings(SettingsSection::General, cx);
                         }
                     }),
                 ))
@@ -389,7 +399,7 @@ impl Shell {
                         d.child(text_button(
                             "update-later",
                             None,
-                            "Later",
+                            tr("Later"),
                             t,
                             cx.listener(|this, _, _, cx| {
                                 this.updates.hidden = true;
@@ -415,131 +425,134 @@ impl Shell {
         let releases = |id: &'static str, kind| {
             button(
                 id,
-                "Open the release page",
+                tr("Open the release page"),
                 kind,
                 t,
                 |_, _, cx: &mut App| cx.open_url(update::RELEASES_PAGE),
             )
         };
-        let state: Option<AnyElement> = match &self.updates.state {
-            UpdateState::Idle => None,
-            UpdateState::Checking => Some(div().child("Checking for updates…").into_any_element()),
-            UpdateState::UpToDate => Some(
-                div()
-                    .text_color(t.ok)
-                    .child("You have the latest version.")
-                    .into_any_element(),
-            ),
-            UpdateState::Available(m) => Some(self.available(m, cx)),
-            UpdateState::Downloading {
-                manifest, progress, ..
-            } => {
-                let share = if progress.total == 0 {
-                    0.
-                } else {
-                    (progress.done as f32 / progress.total as f32).clamp(0., 1.)
-                };
-                Some(
+        let state: Option<AnyElement> =
+            match &self.updates.state {
+                UpdateState::Idle => None,
+                UpdateState::Checking => {
+                    Some(div().child(tr("Checking for updates…")).into_any_element())
+                }
+                UpdateState::UpToDate => Some(
+                    div()
+                        .text_color(t.ok)
+                        .child(tr("You have the latest version."))
+                        .into_any_element(),
+                ),
+                UpdateState::Available(m) => Some(self.available(m, cx)),
+                UpdateState::Downloading {
+                    manifest, progress, ..
+                } => {
+                    let share = if progress.total == 0 {
+                        0.
+                    } else {
+                        (progress.done as f32 / progress.total as f32).clamp(0., 1.)
+                    };
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(tr!(
+                                "Downloading Litebrisk LLM {version}: {done} of {total}",
+                                version = manifest.version,
+                                done = format::bytes(progress.done),
+                                total = format::bytes(manifest.zip_size)
+                            ))
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w_full()
+                                    .rounded(px(3.))
+                                    .overflow_hidden()
+                                    .bg(t.divider)
+                                    .child(div().h_full().w(relative(share)).bg(t.fill)),
+                            )
+                            .child(div().flex().child(button(
+                                "update-cancel",
+                                tr("Cancel"),
+                                ButtonKind::Secondary,
+                                t,
+                                cx.listener(|this, _, _, _| this.cancel_update()),
+                            )))
+                            .into_any_element(),
+                    )
+                }
+                UpdateState::Installing(m) => Some(
+                    div()
+                        .child(tr!(
+                            "Checking and installing Litebrisk LLM {version}…",
+                            version = m.version
+                        ))
+                        .into_any_element(),
+                ),
+                UpdateState::Ready(m) => Some(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(format!(
-                            "Downloading Litebrisk LLM {}: {} of {}",
-                            manifest.version,
-                            format::bytes(progress.done),
-                            format::bytes(manifest.zip_size)
+                        .child(tr!(
+                            "Litebrisk LLM {version} is installed. Restart to use it; chats and \
+                             models stay as they are.",
+                            version = m.version
                         ))
-                        .child(
-                            div()
-                                .h(px(6.))
-                                .w_full()
-                                .rounded(px(3.))
-                                .overflow_hidden()
-                                .bg(t.divider)
-                                .child(div().h_full().w(relative(share)).bg(t.fill)),
-                        )
                         .child(div().flex().child(button(
-                            "update-cancel",
-                            "Cancel",
-                            ButtonKind::Secondary,
+                            "update-restart",
+                            tr("Restart now"),
+                            ButtonKind::Primary,
                             t,
-                            cx.listener(|this, _, _, _| this.cancel_update()),
+                            cx.listener(|this, _, _, cx| this.restart_updated(cx)),
                         )))
                         .into_any_element(),
-                )
-            }
-            UpdateState::Installing(m) => Some(
-                div()
-                    .child(format!(
-                        "Checking and installing Litebrisk LLM {}…",
-                        m.version
-                    ))
-                    .into_any_element(),
-            ),
-            UpdateState::Ready(m) => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(format!(
-                        "Litebrisk LLM {} is installed. Restart to use it; chats and models \
-                         stay as they are.",
-                        m.version
-                    ))
-                    .child(div().flex().child(button(
-                        "update-restart",
-                        "Restart now",
-                        ButtonKind::Primary,
-                        t,
-                        cx.listener(|this, _, _, cx| this.restart_updated(cx)),
-                    )))
-                    .into_any_element(),
-            ),
-            UpdateState::Failed {
-                message,
-                unverified,
-            } => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .rounded(px(6.))
-                            .bg(t.error_bg)
-                            .text_color(t.error)
-                            .child(message.clone()),
-                    )
-                    .when(*unverified, |d| {
-                        d.child(secondary(
+                ),
+                UpdateState::Failed {
+                    message,
+                    unverified,
+                } => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(6.))
+                                .bg(t.error_bg)
+                                .text_color(t.error)
+                                .child(message.clone()),
+                        )
+                        .when(*unverified, |d| {
+                            d.child(secondary(
                             t,
-                            "Nothing was changed. Download the release from GitHub and check \
-                             it against SHA256SUMS.",
+                            tr("Nothing was changed. Download the release from GitHub and check \
+                                it against SHA256SUMS."),
                         ))
                         .child(
                             div()
                                 .flex()
                                 .child(releases("update-releases-failed", ButtonKind::Secondary)),
                         )
-                    })
-                    .into_any_element(),
-            ),
-        };
+                        })
+                        .into_any_element(),
+                ),
+            };
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Updates"))
-            .child(div().pt(px(8.)).child(SharedString::from(format!(
-                "This is Litebrisk LLM {}.",
-                update::CURRENT
+            .child(title(tr("Updates")))
+            .child(div().pt(px(8.)).child(SharedString::from(tr!(
+                "This is Litebrisk LLM {version}.",
+                version = update::CURRENT
             ))))
             .child(div().pt(px(8.)).flex().child(checkbox(
                 "check-updates",
-                "Check for updates",
+                tr("Check for updates"),
                 self.settings.check_updates,
                 t,
                 cx.listener(|this, _, _, cx| {
@@ -549,8 +562,10 @@ impl Shell {
             )))
             .child(secondary(
                 t,
-                "Once a day at most, when Litebrisk LLM starts, it asks github.com for the \
-                 latest version. Nothing is downloaded or installed until you click Update.",
+                tr(
+                    "Once a day at most, when Litebrisk LLM starts, it asks github.com for the \
+                     latest version. Nothing is downloaded or installed until you click Update.",
+                ),
             ))
             .child(
                 div()
@@ -558,18 +573,28 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(
+                    .child(if offline || busy {
+                        unavailable(
+                            "check-now",
+                            tr("Check now"),
+                            if offline {
+                                tr("Work offline is on")
+                            } else {
+                                tr("An update is already being checked or downloaded")
+                            },
+                            t,
+                        )
+                    } else {
                         button(
                             "check-now",
-                            "Check now",
+                            tr("Check now"),
                             ButtonKind::Secondary,
                             t,
                             cx.listener(|this, _, _, cx| this.check_for_update(true, cx)),
                         )
-                        .when(offline || busy, |b| b.opacity(0.5)),
-                    )
+                    })
                     .when(offline, |d| {
-                        d.child(secondary(t, "Work offline is on (Settings > Network)."))
+                        d.child(secondary(t, tr("Work offline is on (Settings > Network).")))
                     }),
             )
             .children(state.map(|s| div().pt(px(8.)).child(s)))
@@ -596,16 +621,15 @@ impl Shell {
             .border_1()
             .border_color(t.divider)
             .bg(t.panel)
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(format!("Litebrisk LLM {} is available", m.version)),
-            )
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr!(
+                "Litebrisk LLM {version} is available",
+                version = m.version
+            )))
             .child(secondary(
                 t,
-                format!(
-                    "Download: {}. Your models, chats and settings stay as they are.",
-                    format::bytes(m.zip_size)
+                tr!(
+                    "Download: {size}. Your models, chats and settings stay as they are.",
+                    size = format::bytes(m.zip_size)
                 ),
             ))
             .when(!notes.is_empty(), |d| {
@@ -622,8 +646,10 @@ impl Shell {
             .when(!can_update, |d| {
                 d.child(secondary(
                     t,
-                    "This copy was not installed by the setup, so it cannot update itself. \
-                     Download the new version from the release page.",
+                    tr(
+                        "This copy was not installed by the setup, so it cannot update itself. \
+                         Download the new version from the release page.",
+                    ),
                 ))
             })
             .child(
@@ -634,7 +660,7 @@ impl Shell {
                     .when(can_update, |d| {
                         d.child(button(
                             "update-now",
-                            "Update",
+                            tr("Update"),
                             ButtonKind::Primary,
                             t,
                             cx.listener(|this, _, _, cx| this.download_update(cx)),
@@ -643,7 +669,7 @@ impl Shell {
                     .when(!can_update, |d| {
                         d.child(button(
                             "update-releases",
-                            "Open the release page",
+                            tr("Open the release page"),
                             ButtonKind::Primary,
                             t,
                             |_, _, cx: &mut App| cx.open_url(update::RELEASES_PAGE),
@@ -651,7 +677,7 @@ impl Shell {
                     })
                     .child(button(
                         "update-skip",
-                        "Skip this version",
+                        tr("Skip this version"),
                         ButtonKind::Secondary,
                         t,
                         cx.listener(|this, _, _, cx| this.skip_update(cx)),
@@ -664,23 +690,23 @@ impl Shell {
 fn failed(e: &UpdateError) -> UpdateState {
     let message = match e {
         UpdateError::Fetch(FetchError::Offline) | UpdateError::Download(DownloadError::Offline) => {
-            "Work offline is on, so updates cannot be checked.".to_owned()
+            tr("Work offline is on, so updates cannot be checked.").to_owned()
         }
         UpdateError::Apply(update::ApplyError::Busy) => {
-            "Another copy of Litebrisk LLM is installing an update. Try again when it is done."
+            tr("Another copy of Litebrisk LLM is installing an update. Try again when it is done.")
                 .to_owned()
         }
-        e if e.unverified() => format!(
-            "The update could not be verified ({}), so it was not installed.",
-            e.to_string().trim_end_matches('.')
+        e if e.unverified() => tr!(
+            "The update could not be verified ({error}), so it was not installed.",
+            error = e.to_string().trim_end_matches('.')
         ),
-        UpdateError::Fetch(e) => format!(
-            "Could not check for updates: {}. Try again later.",
-            e.to_string().trim_end_matches('.')
+        UpdateError::Fetch(e) => tr!(
+            "Could not check for updates: {error}. Try again later.",
+            error = e.to_string().trim_end_matches('.')
         ),
-        e => format!(
-            "The update failed: {}. Nothing was changed; try again later.",
-            e.to_string().trim_end_matches('.')
+        e => tr!(
+            "The update failed: {error}. Nothing was changed; try again later.",
+            error = e.to_string().trim_end_matches('.')
         ),
     };
     UpdateState::Failed {

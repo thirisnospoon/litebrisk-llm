@@ -1,6 +1,9 @@
 //! Chats: the list of chats, the conversation, and the runtime that answers it
 //! (docs/adr/0002-inference-runtime.md).
 
+mod own;
+mod prompts;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -14,14 +17,14 @@ use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared};
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, ExternalPaths, FontWeight,
-    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, list, prelude::FluentBuilder,
-    px, relative, uniform_list,
+    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Pixels,
+    RetainAllImageCache, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, canvas, div, list, prelude::FluentBuilder, px, relative, uniform_list,
 };
 use net::{Cancel, LocalError, Progress};
 use runtime::{
-    ChatError, Delta, Diagnosis, Exited, Gpu, HelperTarget, Launch, Sampling, Server, Stage,
-    StartError, ThinkingArg,
+    ChatError, Delta, Diagnosis, Exited, Gpu, HelperTarget, Launch, LoadProgress, Sampling, Server,
+    Stage, StartError, ThinkingArg,
 };
 use store::{
     Chat, Effort, Fork, ImageFile, Message, MessageUpdate, Model, Role, Status, Style, Thinking,
@@ -29,16 +32,17 @@ use store::{
 
 use crate::format;
 use crate::icons::icon;
-use crate::markdown_view;
+use crate::markdown_view::{self, Heights, ReplyText, Strip};
 use crate::models_page::FALLBACK_CONTEXT;
 use crate::projects_page::{SideRow, combined_instructions};
 use crate::runtime_page::RuntimeState;
 use crate::shell::{SettingsSection, Shell, secondary};
-use crate::text_area::{PastedImage, Submitted, TextArea};
+use crate::text::{count, decimal, tr};
+use crate::text_area::{Down, Edited, PastedImage, Submitted, TextArea, Up};
 use crate::theme::Theme;
 use crate::widgets::{
-    ButtonKind, Opens, button, floating, icon_button, menu, menu_item, nav_item, popover, segment,
-    segments, text_button, tooltip,
+    ButtonKind, Opens, button, floating, menu, menu_item, nav_item, popover, progress_line,
+    segment, segments, text_button, tooltip, unnamed_icon_button,
 };
 
 /// The runtime holds the model in memory; after this long without a message it stops and
@@ -48,6 +52,11 @@ const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
 const SHORT_CONTEXT: u32 = 4096;
 /// While a reply streams, it is saved this often, so a crash loses at most this much.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// The reply on screen is redrawn at most this often while it streams: about 30 times a
+/// second, within the 50 ms the budget allows from token to screen. Each redraw lays out the
+/// reply again, so redrawing on every frame would cost twice the processor for no visible
+/// gain.
+const STREAM_REDRAW: Duration = Duration::from_millis(33);
 const CHAT_ROW: f32 = 30.;
 const TITLE_CHARS: usize = 60;
 const PARSED_CAP: usize = 512;
@@ -77,8 +86,8 @@ pub(crate) struct Chats {
     /// Bumped whenever the server is replaced or stopped on purpose: the exit report of the
     /// old one then no longer applies.
     server_generation: u64,
-    /// Bumped by every reply, so only the last one's idle timer stops the server.
-    idle_generation: u64,
+    /// Stops the server after the idle time; a new one replaces the old.
+    idle_timer: Option<Task<()>>,
     /// When the idle time last started.
     idle_since: Instant,
     picking_model: bool,
@@ -88,9 +97,15 @@ pub(crate) struct Chats {
     thinking_open: HashSet<i64>,
     problem: Option<SharedString>,
     confirm_delete: bool,
+    renaming: Option<own::Renaming>,
     chat_menu_open: bool,
     /// Move focus to the message box at the next render, which has the window.
     focus_composer: bool,
+    prompts: prompts::Prompts,
+    /// The chat whose last message left no room for the user's earlier ones (ADR 0023).
+    asks_left_out: Option<i64>,
+    /// The form of a saved prompt takes the keyboard at the next render.
+    focus_prompt: bool,
     /// The sent message being rewritten in the message box; sending replaces it and the
     /// messages after it.
     editing: Option<i64>,
@@ -105,6 +120,11 @@ pub(crate) struct Chats {
     parsed: RefCell<HashMap<i64, Parsed>>,
     /// The reply being written, parsed as it grows.
     live: RefCell<Option<(i64, markdown::Stream)>>,
+    /// The width of the message list, set as it is laid out, before its rows.
+    list_width: Rc<Cell<Pixels>>,
+    heights: Rc<RefCell<Heights>>,
+    /// The small pictures of the chat on screen.
+    pub(crate) pictures: Entity<RetainAllImageCache>,
     /// How much of the context the chat took when it was last sent: the chat, the tokens it
     /// took and the context's size.
     context_used: Option<(i64, u32, u32)>,
@@ -122,7 +142,7 @@ pub(crate) struct Chats {
     reveal: Option<i64>,
     /// The message Search chats led to, marked until another chat is shown.
     found: Option<i64>,
-    _composer: [Subscription; 4],
+    _composer: [Subscription; 5],
 }
 
 /// What the request says about thinking, in the terms the model's template reads.
@@ -152,15 +172,15 @@ fn thinking_arg(thinking: Option<Thinking>, effort: Effort) -> ThinkingArg {
 /// The answer button's text: the style, and thinking where the model offers a choice.
 fn answer_label(thinking: Option<Thinking>, settings: &store::Settings) -> SharedString {
     let style = match settings.style {
-        Style::Precise => "Precise",
-        Style::Balanced => "Balanced",
-        Style::Creative => "Creative",
+        Style::Precise => tr("Precise"),
+        Style::Balanced => tr("Balanced"),
+        Style::Creative => tr("Creative"),
     };
     let think = match (thinking, settings.effort) {
-        (Some(Thinking::Switch), Effort::Off) => Some("no thinking"),
-        (Some(_), Effort::Off | Effort::Low) => Some("low thinking"),
-        (Some(_), Effort::Normal) => Some("medium thinking"),
-        (Some(_), Effort::Deep) => Some("high thinking"),
+        (Some(Thinking::Switch), Effort::Off) => Some(tr("no thinking")),
+        (Some(_), Effort::Off | Effort::Low) => Some(tr("low thinking")),
+        (Some(_), Effort::Normal) => Some(tr("medium thinking")),
+        (Some(_), Effort::Deep) => Some(tr("high thinking")),
         _ => None,
     };
     match think {
@@ -199,7 +219,7 @@ fn keep_at_end(view: &ListState, scrolled_up: &Cell<bool>) {
 /// A finished reply's Markdown, with a hash of the text it was parsed from.
 struct Parsed {
     hash: u64,
-    doc: Rc<markdown::Document>,
+    strips: Rc<[Strip]>,
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -226,6 +246,8 @@ enum Ask {
     },
     /// The conversation again, without the reply at `from_seq`.
     Again { from_seq: i64 },
+    /// The rest of this reply, which was cut off.
+    Continue { message: Box<Message> },
     /// The message at `from_seq` rewritten: it and the messages after it are replaced.
     Edit {
         from_seq: i64,
@@ -240,7 +262,16 @@ struct Reply {
     model_id: Option<i64>,
     /// The server of the remote model it runs on.
     server_id: Option<i64>,
-    message_id: Option<i64>,
+    /// Whether the model can pick up its own words, so Continue is offered if the context cuts
+    /// the reply short.
+    can_go_on: bool,
+    /// The chat has older messages that can be left out to make room.
+    has_older: bool,
+    /// How long the reply was when it started: not empty when an earlier one goes on.
+    began_len: usize,
+    /// The message as far as it is written. The one on screen follows it, when its chat is the
+    /// one shown.
+    written: Option<Message>,
     cancel: Cancel,
     phase: Phase,
     last_save: Instant,
@@ -250,9 +281,29 @@ struct Reply {
     looped: bool,
 }
 
+impl Reply {
+    /// Whether leaving out older messages makes room for the rest of it.
+    fn makes_room(&self, finished: &runtime::Finished, context: Option<u32>) -> bool {
+        let (Some(message), Some(tokens), Some(context)) =
+            (&self.written, finished.written, context)
+        else {
+            return self.has_older;
+        };
+        let written_len = text_len(message).saturating_sub(self.began_len);
+        self.has_older
+            && runtime::room_to_go_on(context, tokens, written_len, message.content.len())
+    }
+}
+
+/// The bytes of `message`, its thinking included.
+fn text_len(message: &Message) -> usize {
+    message.content.len() + message.reasoning.as_ref().map_or(0, String::len)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Saving,
+    /// The message is being saved, or the loaded model is about to read it.
+    Preparing,
     Loading,
     /// A remote server has the conversation and has not answered yet.
     Waiting,
@@ -276,12 +327,15 @@ enum ServerState {
         /// Resolves when the load ends, however it ends. A reply and the warm-up started
         /// by typing wait on the same load.
         done: Shared<oneshot::Receiver<StartEnd>>,
+        progress: LoadProgress,
     },
     Ready {
         model_id: i64,
         server: Server,
         /// The context it was started with, in tokens.
         context: u32,
+        /// The temperature the model's author recommends, from the file.
+        temperature: Option<f64>,
         /// It was meant for the graphics card, which could not load the model.
         fell_back: bool,
     },
@@ -308,11 +362,13 @@ enum Fix {
 
 impl Chats {
     pub(crate) fn new(theme: Theme, cx: &mut Context<Shell>) -> Self {
-        let composer = cx.new(|cx| TextArea::new("Ask anything".into(), theme, cx));
+        let composer =
+            cx.new(|cx| TextArea::new("Ask anything, or / for saved prompts".into(), theme, cx));
         let submitted = cx.subscribe(&composer, |this, _, _: &Submitted, cx| this.send(cx));
         let pasted = cx.subscribe(&composer, |this, _, image: &PastedImage, cx| {
             this.paste_image(image.0.clone(), cx);
         });
+        let typed = cx.subscribe(&composer, |this, _, _: &Edited, _| this.composer_edited());
         // The Send button follows whether there is text.
         let edited = cx.observe(&composer, |this, _, cx| {
             this.warm_up(cx);
@@ -349,7 +405,7 @@ impl Chats {
             reply: None,
             server: ServerState::Stopped,
             server_generation: 0,
-            idle_generation: 0,
+            idle_timer: None,
             idle_since: Instant::now(),
             picking_model: false,
             answer_menu_open: false,
@@ -357,8 +413,12 @@ impl Chats {
             thinking_open: HashSet::new(),
             problem: None,
             confirm_delete: false,
+            renaming: None,
             chat_menu_open: false,
             focus_composer: false,
+            prompts: prompts::Prompts::default(),
+            asks_left_out: None,
+            focus_prompt: false,
             editing: None,
             instructions,
             instructions_open: false,
@@ -366,6 +426,9 @@ impl Chats {
             show_log: false,
             parsed: RefCell::new(HashMap::new()),
             live: RefCell::new(None),
+            list_width: Rc::new(Cell::new(px(COLUMN))),
+            heights: Rc::default(),
+            pictures: RetainAllImageCache::new(cx),
             context_used: None,
             slot: None,
             saved_readings: HashMap::new(),
@@ -373,8 +436,18 @@ impl Chats {
             saving: None,
             reveal: None,
             found: None,
-            _composer: [submitted, pasted, edited, saved],
+            _composer: [submitted, pasted, typed, edited, saved],
         }
+    }
+}
+
+impl Chats {
+    /// For the fields that exist only while they are open.
+    pub(crate) fn set_theme(&self, theme: Theme, cx: &mut Context<Shell>) {
+        if let Some(renaming) = &self.renaming {
+            renaming.field.update(cx, |f, cx| f.set_theme(theme, cx));
+        }
+        self.prompts.set_theme(theme, cx);
     }
 }
 
@@ -382,7 +455,7 @@ fn title_for(text: &str) -> String {
     let line = text
         .lines()
         .find(|l| !l.trim().is_empty())
-        .unwrap_or("New chat");
+        .unwrap_or(tr("New chat"));
     let line = line.trim();
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
     if title.len() < line.len() {
@@ -432,7 +505,7 @@ impl Shell {
                     Ok(list) => this.chats.list = list,
                     Err(error) => {
                         this.chats.problem =
-                            Some(format!("The chat list could not be read: {error}.").into());
+                            Some(tr!("The chat list could not be read: {error}.", error).into());
                     }
                 }
                 this.chats.loaded = true;
@@ -523,7 +596,7 @@ impl Shell {
                     }
                     Err(error) => {
                         this.chats.problem =
-                            Some(format!("The chat could not be read: {error}.").into());
+                            Some(tr!("The chat could not be read: {error}.", error).into());
                     }
                 }
                 // Without them the chat still shows; only the way back to other branches
@@ -566,7 +639,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = switched {
                     this.chats.problem =
-                        Some(format!("The other answer could not be shown: {error}.").into());
+                        Some(tr!("The other answer could not be shown: {error}.", error).into());
                 }
                 if this.chats.current == Some(chat_id) {
                     // What the last reply took no longer describes the conversation shown.
@@ -623,6 +696,7 @@ impl Shell {
 
     pub(crate) fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
         self.chats.chat_menu_open = false;
+        self.chats.focus_composer = true;
         cx.notify();
     }
 
@@ -677,9 +751,13 @@ impl Shell {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
+            self.attached.take();
         }
         self.chats.instructions_open = false;
         self.chats.found = None;
+        self.chats.renaming = None;
+        // The old chat's pictures leave the memory with their cache.
+        self.chats.pictures = RetainAllImageCache::new(cx);
     }
 
     /// The instructions of the chat on screen, or of the new chat about to be created.
@@ -735,8 +813,9 @@ impl Shell {
                         }
                     }
                     Err(error) => {
-                        this.chats.problem =
-                            Some(format!("The instructions could not be saved: {error}.").into());
+                        this.chats.problem = Some(
+                            tr!("The instructions could not be saved: {error}.", error).into(),
+                        );
                     }
                 }
                 cx.notify();
@@ -789,6 +868,31 @@ impl Shell {
         };
         let from_seq = last.seq;
         self.start_reply(Ask::Again { from_seq }, cx);
+    }
+
+    /// Whether the rest of `message`, the last one, can be written. A local model goes on from
+    /// its own words; a server of someone else's would start over. A model that always thinks
+    /// first cannot pick up an answer in the middle.
+    fn can_continue(&self, message: &Message) -> bool {
+        matches!(
+            message.status,
+            Status::Cancelled | Status::Failed | Status::Interrupted
+        ) && message.role == Role::Assistant
+            && !message.content.trim().is_empty()
+            && self.chat_remote().is_none()
+            && self.chat_model().is_some_and(goes_on)
+    }
+
+    /// Writes the rest of the last reply.
+    fn continue_reply(&mut self, cx: &mut Context<Self>) {
+        if self.chats.reply.is_some() {
+            return;
+        }
+        let Some(message) = self.chats.messages.last().filter(|m| self.can_continue(m)) else {
+            return;
+        };
+        let message = Box::new(message.clone());
+        self.start_reply(Ask::Continue { message }, cx);
     }
 
     /// Takes the messages of chat `chat_id` from `seq` on off the screen, after they were
@@ -859,6 +963,7 @@ impl Shell {
 
     fn pick_remote(&mut self, remote_id: i64, cx: &mut Context<Self>) {
         self.chats.picking_model = false;
+        self.chats.focus_composer = true;
         if self.chats.reply.is_some() {
             return;
         }
@@ -874,7 +979,7 @@ impl Shell {
                     if let Err(error) = saved.await {
                         let _ = this.update(cx, |this, cx| {
                             this.chats.problem =
-                                Some(format!("The model choice was not saved: {error}.").into());
+                                Some(tr!("The model choice was not saved: {error}.", error).into());
                             cx.notify();
                         });
                     }
@@ -887,6 +992,7 @@ impl Shell {
 
     fn pick_model(&mut self, model_id: i64, cx: &mut Context<Self>) {
         self.chats.picking_model = false;
+        self.chats.focus_composer = true;
         if self.chats.reply.is_some() {
             return;
         }
@@ -905,7 +1011,7 @@ impl Shell {
                     if let Err(error) = saved.await {
                         let _ = this.update(cx, |this, cx| {
                             this.chats.problem =
-                                Some(format!("The model choice was not saved: {error}.").into());
+                                Some(tr!("The model choice was not saved: {error}.", error).into());
                             cx.notify();
                         });
                     }
@@ -1020,6 +1126,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Shared<oneshot::Receiver<StartEnd>> {
         self.stop_server(cx);
+        // It was set for the last model. A loaded one gets its own.
+        self.chats.idle_timer = None;
         let cancel = Cancel::new();
         let (sender, done) = oneshot::channel();
         let done = done.shared();
@@ -1027,8 +1135,10 @@ impl Shell {
             model_id,
             cancel: cancel.clone(),
             done: done.clone(),
+            progress: launch.0.progress.clone(),
         };
         let generation = self.chats.server_generation;
+        self.show_load_progress(launch.0.progress.clone(), generation, cx);
         cx.spawn(async move |this, cx| {
             let end = load(&this, cx, model_id, launch, &cancel, generation).await;
             let _ = sender.send(end);
@@ -1036,6 +1146,31 @@ impl Shell {
         .detach();
         cx.notify();
         done
+    }
+
+    /// Redraws as the load of `generation` goes on, until it ends.
+    fn show_load_progress(&self, progress: LoadProgress, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut shown = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let loading = this.update(cx, |this, cx| {
+                    let percent = progress.percent();
+                    if percent != shown {
+                        shown = percent;
+                        cx.notify();
+                    }
+                    this.chats.server_generation == generation
+                        && matches!(this.chats.server, ServerState::Starting { .. })
+                });
+                if !matches!(loading, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Loads the chat's model while a message is being typed, so that it is ready, or
@@ -1097,6 +1232,7 @@ impl Shell {
                 .planned_helper(model.id)
                 .filter(|_| self.chats.helper_dropped != Some(model.id))
                 .map(|helper| PathBuf::from(&helper.new.path)),
+            progress: LoadProgress::default(),
         };
         let target = target.map(|mut target| {
             if self.chats.helper_dropped == Some(model.id) {
@@ -1109,7 +1245,13 @@ impl Shell {
 
     /// Stops the reply being written, or closes the model list. Bound to Esc.
     pub(crate) fn chat_escape(&mut self, cx: &mut Context<Self>) {
-        if self.chats.picking_model
+        if self.close_prompt_list(cx) {
+            return;
+        }
+        if self.chats.renaming.take().is_some() {
+            self.chats.focus_composer = true;
+            cx.notify();
+        } else if self.chats.picking_model
             || self.chats.answer_menu_open
             || self.chats.chat_menu_open
             || self.chats.confirm_delete
@@ -1118,17 +1260,28 @@ impl Shell {
             self.chats.answer_menu_open = false;
             self.chats.chat_menu_open = false;
             self.chats.confirm_delete = false;
+            self.chats.focus_composer = true;
             cx.notify();
         } else if self.chats.instructions_open {
             self.close_instructions(cx);
-        } else if let Some(reply) = &self.chats.reply {
-            reply.cancel.cancel();
+        } else if self.close_prompt_form(cx) {
+        } else if self.chats.reply.is_some() {
+            self.stop_reply();
         } else {
             self.cancel_edit(cx);
         }
     }
 
+    fn stop_reply(&self) {
+        if let Some(reply) = &self.chats.reply {
+            reply.cancel.cancel();
+        }
+    }
+
     fn send(&mut self, cx: &mut Context<Self>) {
+        if self.take_chosen_prompt(cx) {
+            return;
+        }
         if self.chats.reply.is_some() {
             return;
         }
@@ -1138,7 +1291,7 @@ impl Shell {
             return;
         }
         if self.attached.busy() {
-            self.chats.problem = Some("The images are still being read.".into());
+            self.chats.problem = Some(tr("The images are still being read.").into());
             cx.notify();
             return;
         }
@@ -1163,7 +1316,7 @@ impl Shell {
     }
 
     fn start_reply(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        let (engine, model_id, server_id) = if let Some(remote_id) = self.chat_remote() {
+        let (engine, model_id, server_id, can_go_on) = if let Some(remote_id) = self.chat_remote() {
             let Some((model, server)) = self.remotes.model(remote_id) else {
                 return;
             };
@@ -1179,24 +1332,30 @@ impl Shell {
                 key,
                 temperature: self.settings.style.temperature(),
             };
-            (engine, None, Some(server_id))
+            (engine, None, Some(server_id), false)
         } else {
             let Some(model) = self.chat_model().cloned() else {
-                self.chats.problem = Some("Choose a model for this chat first.".into());
+                self.chats.problem = Some(tr("Choose a model for this chat first.").into());
                 cx.notify();
                 return;
             };
             let Some(launch) = self.launch_for(&model) else {
                 return;
             };
+            // The rest of an answer follows its beginning, with no thinking in between.
+            let effort = match ask {
+                Ask::Continue { .. } => Effort::Off,
+                _ => self.settings.effort,
+            };
             let engine = Engine::Local {
                 model_id: model.id,
-                sampling: self.sampling(&model),
+                style: self.settings.style,
+                thinking: thinking_arg(model.new.thinking, effort),
                 launch,
             };
-            (engine, Some(model.id), None)
+            (engine, Some(model.id), None, goes_on(&model))
         };
-        if !matches!(ask, Ask::Again { .. }) {
+        if matches!(ask, Ask::Send { .. } | Ask::Edit { .. }) {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
@@ -1210,16 +1369,26 @@ impl Shell {
             chat_id: self.chats.current,
             model_id,
             server_id,
-            message_id: None,
+            can_go_on,
+            has_older: false,
+            began_len: 0,
+            written: None,
             cancel: cancel.clone(),
-            phase: Phase::Saving,
+            phase: Phase::Preparing,
             last_save: Instant::now(),
             checked: 0,
             looped: false,
         });
+        // Taken now: another chat may be on screen by the time the task runs.
+        let place = ReplyPlace {
+            chat_id: self.chats.current,
+            instructions: self.chats.instructions_new.clone(),
+            project: self.chats.project_for_new,
+        };
+        let db = self.db.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let outcome = run_reply(&this, cx, ask, engine, cancel).await;
+            let outcome = run_reply(&this, cx, &db, place, ask, engine, cancel).await;
             let _ = this.update(cx, |this, cx| this.finish_reply(outcome, cx));
         })
         .detach();
@@ -1230,10 +1399,11 @@ impl Shell {
             return;
         };
         *self.chats.live.borrow_mut() = None;
-        let context = match &self.chats.server {
-            ServerState::Ready { context, .. } => format::tokens(*context),
-            _ => "its".to_owned(),
+        let context_size = match &self.chats.server {
+            ServerState::Ready { context, .. } => Some(*context),
+            _ => None,
         };
+        let context = context_size.map_or_else(|| "its".to_owned(), format::tokens);
         if let (Outcome::Done(finished), Some(chat_id), ServerState::Ready { context, .. }) =
             (&outcome, reply.chat_id, &self.chats.server)
             && let Some(model_id) = reply.model_id
@@ -1246,25 +1416,49 @@ impl Shell {
             Outcome::Cancelled if reply.looped => (
                 Status::Cancelled,
                 None,
-                Some(SharedString::from(
-                    "The model kept writing the same text, so the reply was stopped. \
-                     Regenerate it, or try a larger model.",
-                )),
+                Some(SharedString::from(tr(
+                    "The model kept writing the same text, so the reply was stopped. Regenerate \
+                     it, or try a larger model.",
+                ))),
             ),
+            Outcome::Done(finished)
+                if finished.cut_short
+                    && reply.can_go_on
+                    && reply
+                        .written
+                        .as_ref()
+                        .is_some_and(|m| !m.content.trim().is_empty()) =>
+            {
+                let problem = if reply.makes_room(&finished, context_size) {
+                    tr!(
+                        "The reply stopped at the model's context limit of {context} tokens. \
+                         Continue makes room by leaving out the oldest messages. A longer \
+                         context is in Settings > Models.",
+                        context
+                    )
+                } else {
+                    tr!(
+                        "The model's context of {context} tokens has no room for the rest of \
+                         this reply. Choose a longer context in Settings > Models.",
+                        context
+                    )
+                };
+                (Status::Cancelled, None, Some(problem.into()))
+            }
             Outcome::Done(finished) => (
                 Status::Done,
                 finished.tokens_per_second,
                 finished.cut_short.then(|| {
-                    if reply.model_id.is_none() {
-                        return SharedString::from(
-                            "The server stopped the reply at its length limit. Start a new \
-                             chat, or ask for a shorter answer.",
-                        );
+                    if reply.model_id.is_some() {
+                        return SharedString::from(tr!(
+                            "The reply stopped at the model's context limit of {context} tokens. \
+                             Start a new chat, or choose a longer context in Settings > Models.",
+                            context
+                        ));
                     }
-                    SharedString::from(format!(
-                        "The reply stopped because the chat reached the model's context limit \
-                         of {context} tokens. Start a new chat, or choose a longer context in \
-                         Settings > Models.",
+                    SharedString::from(tr(
+                        "The server stopped the reply at its length limit. Start a new chat, or \
+                         ask for a shorter answer.",
                     ))
                 }),
             ),
@@ -1272,36 +1466,38 @@ impl Shell {
             Outcome::Failed(message) => (Status::Failed, None, message),
         };
         self.chats.problem = problem.or(self.chats.problem.take());
-        if let Some(id) = reply.message_id {
-            let (content, reasoning) = match self.chats.messages.iter_mut().find(|m| m.id == id) {
-                Some(message) => {
-                    message.status = status;
-                    message.tokens_per_second = tokens_per_second;
-                    (message.content.clone(), message.reasoning.clone())
-                }
-                None => (String::new(), None),
-            };
-            if let Some(ix) = self.chats.messages.iter().position(|m| m.id == id) {
+        if let Some(written) = reply.written {
+            let shown = self.chats.messages.iter().position(|m| m.id == written.id);
+            if let Some(ix) = shown {
+                let message = &mut self.chats.messages[ix];
+                show_written(message, &written);
+                message.status = status;
+                message.tokens_per_second = tokens_per_second;
                 self.chats.view.splice(ix..ix + 1, 1);
                 self.keep_at_end();
             }
             let saved = self.db.update_message(
-                id,
+                written.id,
                 MessageUpdate {
-                    content,
-                    reasoning,
+                    content: written.content,
+                    reasoning: written.reasoning,
                     status,
                     tokens_per_second,
                     model_id: reply.model_id,
                 },
             );
+            // The chat was opened a moment ago and its messages are still being read, as they
+            // were before this save: read them once more after it.
+            if shown.is_none() && self.chats.current == Some(written.chat_id) {
+                self.load_chat(written.chat_id, cx);
+            }
             cx.spawn(async move |this, cx| {
                 let result = saved.await;
                 let _ = this.update(cx, |this, cx| match result {
                     Ok(_) => this.load_speeds(cx),
                     Err(error) => {
                         this.chats.problem =
-                            Some(format!("The reply could not be saved: {error}.").into());
+                            Some(tr!("The reply could not be saved: {error}.", error).into());
                         cx.notify();
                     }
                 });
@@ -1314,22 +1510,16 @@ impl Shell {
 
     fn stop_when_idle(&mut self, cx: &mut Context<Self>) {
         self.chats.idle_since = Instant::now();
-        self.chats.idle_generation += 1;
-        let generation = self.chats.idle_generation;
         let timer = cx.background_executor().timer(IDLE_STOP);
-        cx.spawn(async move |this, cx| {
+        self.chats.idle_timer = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |this, cx| {
-                if this.chats.idle_generation == generation
-                    && this.chats.reply.is_none()
-                    && this.api.leases == 0
-                    && this.measuring().is_none()
+                if this.chats.reply.is_none() && this.api.leases == 0 && this.measuring().is_none()
                 {
                     this.stop_server(cx);
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Appends a piece of the reply to the message on screen, and saves it now and then.
@@ -1337,59 +1527,36 @@ impl Shell {
         let Some(reply) = &mut self.chats.reply else {
             return;
         };
-        let Some(id) = reply.message_id else {
+        let Some(written) = reply.written.as_mut() else {
             return;
         };
-        let Some(ix) = self.chats.messages.iter().rposition(|m| m.id == id) else {
-            return;
-        };
-        let message = &mut self.chats.messages[ix];
         for delta in deltas {
-            match delta {
-                Delta::Reading {
-                    done,
-                    total,
-                    cached,
-                } => {
-                    let new = total - cached;
-                    if new >= READING_SHOWN
-                        && matches!(reply.phase, Phase::Loading | Phase::Reading(_))
-                    {
-                        let percent = u64::from(done.saturating_sub(cached)) * 100 / u64::from(new);
-                        reply.phase = Phase::Reading(u8::try_from(percent).unwrap_or(100));
-                    }
-                }
-                Delta::Reasoning(text) => {
-                    message.reasoning.get_or_insert_default().push_str(&text);
-                    reply.phase = Phase::Thinking;
-                }
-                Delta::Content(text) => {
-                    message.content.push_str(&text);
-                    reply.phase = Phase::Writing;
-                }
-            }
+            reply.phase = add_delta(written, delta, reply.phase);
         }
-        let written = message.content.len() + message.reasoning.as_ref().map_or(0, String::len);
-        if written >= reply.checked + LOOP_CHECK_EVERY {
-            reply.checked = written;
+        let length = text_len(written);
+        if length >= reply.checked + LOOP_CHECK_EVERY {
+            reply.checked = length;
             let tail = match reply.phase {
-                Phase::Thinking => message.reasoning.as_deref().unwrap_or_default(),
-                _ => &message.content,
+                Phase::Thinking => written.reasoning.as_deref().unwrap_or_default(),
+                _ => &written.content,
             };
             if !reply.looped && runtime::repeating(tail) {
                 reply.looped = true;
                 reply.cancel.cancel();
             }
         }
-        self.chats.view.splice(ix..ix + 1, 1);
-        keep_at_end(&self.chats.view, &self.chats.scrolled_up);
+        if let Some(ix) = self.chats.messages.iter().rposition(|m| m.id == written.id) {
+            show_written(&mut self.chats.messages[ix], written);
+            self.chats.view.splice(ix..ix + 1, 1);
+            keep_at_end(&self.chats.view, &self.chats.scrolled_up);
+        }
         if reply.last_save.elapsed() >= SAVE_EVERY {
             reply.last_save = Instant::now();
             let saved = self.db.update_message(
-                id,
+                written.id,
                 MessageUpdate {
-                    content: message.content.clone(),
-                    reasoning: message.reasoning.clone(),
+                    content: written.content.clone(),
+                    reasoning: written.reasoning.clone(),
                     status: Status::Streaming,
                     tokens_per_second: None,
                     model_id: None,
@@ -1435,7 +1602,7 @@ impl Shell {
                     }
                     Err(error) => {
                         this.chats.problem =
-                            Some(format!("The chat could not be deleted: {error}.").into());
+                            Some(tr!("The chat could not be deleted: {error}.", error).into());
                     }
                 }
                 cx.notify();
@@ -1484,10 +1651,18 @@ impl Shell {
         chats.model_for_new = Some(id);
         chats.remote_for_new = None;
         chats.focus_composer = true;
+        self.leave_chat(cx);
         self.show_chats(cx);
     }
 
-    /// Focuses the message box if something asked for it since the last render.
+    /// What had the keyboard is gone from the window, such as a menu after a choice: it goes to
+    /// the message box, or to the window where there is none, so that shortcuts still work.
+    pub(crate) fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(self.window_focus());
+        self.chats.focus_composer = true;
+        cx.notify();
+    }
+
     /// Focuses the message box if something asked for it since the last render. Returns
     /// whether the message box is focused but not shown, which leaves the keyboard nowhere.
     pub(crate) fn focus_composer_if_asked(
@@ -1495,6 +1670,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.focus_prompt_if_asked(window, cx);
         let shown = self.showing_chats() && !self.showing_picks();
         if std::mem::take(&mut self.chats.focus_composer) && shown {
             window.focus(self.chats.composer.read(cx).focus_handle());
@@ -1509,7 +1685,7 @@ impl Shell {
     }
 
     /// The three models to download take the place of the conversation.
-    fn showing_picks(&self) -> bool {
+    pub(super) fn showing_picks(&self) -> bool {
         !self.has_models() && (self.models_loaded() || self.downloading())
     }
 
@@ -1582,7 +1758,7 @@ impl Shell {
                             Some(
                                 nav_item(
                                     ("chat", id as u64),
-                                    None,
+                                    chat.pinned.then_some("pin"),
                                     div()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -1613,25 +1789,63 @@ impl Shell {
         let title: SharedString = chats
             .current
             .and_then(|id| chats.list.iter().find(|c| c.id == id))
-            .map_or("New chat".into(), |c| c.title.clone().into());
+            .map_or(tr("New chat").into(), |c| c.title.clone().into());
         let has_instructions = self.shown_instructions().is_some();
         let instructions_item = menu_item(
             "chat-instructions",
             Some("scroll-text"),
             if has_instructions {
-                "Edit instructions"
+                tr("Edit instructions")
             } else {
-                "Add instructions"
+                tr("Add instructions")
             },
             &t,
             cx.listener(|this, _, window, cx| this.open_instructions(window, cx)),
         )
         .into_any_element();
+        let rename_item = chats.current.map(|_| {
+            menu_item(
+                "chat-rename",
+                Some("pencil"),
+                tr("Rename chat"),
+                &t,
+                cx.listener(|this, _, window, cx| this.rename_chat(window, cx)),
+            )
+            .into_any_element()
+        });
+        let pinned = chats
+            .current
+            .and_then(|id| chats.list.iter().find(|c| c.id == id))
+            .is_some_and(|c| c.pinned);
+        let pin_item = chats.current.map(|_| {
+            menu_item(
+                "chat-pin",
+                Some("pin"),
+                if pinned {
+                    tr("Unpin chat")
+                } else {
+                    tr("Pin chat")
+                },
+                &t,
+                cx.listener(move |this, _, _, cx| this.pin_chat(!pinned, cx)),
+            )
+            .into_any_element()
+        });
+        let save_item = chats.current.map(|_| {
+            menu_item(
+                "chat-save",
+                Some("download"),
+                tr("Save as Markdown\u{2026}"),
+                &t,
+                cx.listener(|this, _, _, cx| this.save_chat_as_file(cx)),
+            )
+            .into_any_element()
+        });
         let delete_item = chats.current.map(|_| {
             menu_item(
                 "chat-delete",
                 Some("trash-2"),
-                "Delete chat",
+                tr("Delete chat"),
                 &t,
                 cx.listener(|this, _, _, cx| {
                     this.chats.chat_menu_open = false;
@@ -1646,7 +1860,11 @@ impl Shell {
             .and_then(|id| chats.list.iter().find(|c| c.id == id))
             .map(|chat| self.move_items(chat, cx))
             .unwrap_or_default();
-        let items: Vec<AnyElement> = std::iter::once(instructions_item)
+        let items: Vec<AnyElement> = rename_item
+            .into_iter()
+            .chain(pin_item)
+            .chain([instructions_item])
+            .chain(save_item)
             .chain(move_items)
             .chain(delete_item)
             .collect();
@@ -1654,7 +1872,7 @@ impl Shell {
             text_button(
                 "instructions-badge",
                 Some("scroll-text"),
-                "Instructions",
+                tr("Instructions"),
                 &t,
                 cx.listener(|this, _, window, cx| this.open_instructions(window, cx)),
             )
@@ -1666,24 +1884,29 @@ impl Shell {
                 .items_center()
                 .gap(px(4.))
                 .children(badge)
-                .child(icon_button(
-                    "chat-menu",
-                    "ellipsis",
-                    "Chat options",
-                    &t,
-                    cx.listener(|this, e, _, cx| {
-                        if !this.closed_by(Popup::Chat, e) {
-                            this.chats.chat_menu_open = !this.chats.chat_menu_open;
-                            cx.notify();
-                        }
-                    }),
-                ))
+                .child({
+                    let open = chats.chat_menu_open;
+                    unnamed_icon_button(
+                        "chat-menu",
+                        "ellipsis",
+                        &t,
+                        cx.listener(|this, e, window, cx| {
+                            if !this.closed_by(Popup::Chat, e) {
+                                this.chats.chat_menu_open = !this.chats.chat_menu_open;
+                                window.focus(&this.menu_focus);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .when(!open, |b| b.tooltip(tooltip(tr("Chat options"), t)))
+                })
                 .when(chats.chat_menu_open, |d| {
                     d.child(popover(
                         Opens::DownLeftward,
-                        menu(&t, 200., items),
-                        cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                            this.close_popups(e, cx)
+                        &self.menu_focus,
+                        menu(&t, 232., items),
+                        cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                            this.close_popups(e, window, cx)
                         }),
                     ))
                 })
@@ -1693,17 +1916,17 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(secondary(&t, "Delete this chat and its messages?"))
+                .child(secondary(&t, tr("Delete this chat and its messages?")))
                 .child(button(
                     "delete-confirm",
-                    "Delete",
+                    tr("Delete"),
                     ButtonKind::Danger,
                     &t,
                     cx.listener(move |this, _, window, cx| this.delete_chat(id, window, cx)),
                 ))
                 .child(button(
                     "delete-cancel",
-                    "Keep",
+                    tr("Keep"),
                     ButtonKind::Secondary,
                     &t,
                     cx.listener(|this, _, _, cx| {
@@ -1713,8 +1936,10 @@ impl Shell {
                 ))
                 .into_any_element(),
         };
-        div()
-            .h(px(44.))
+        let bar = div()
+            // Taller while a long name is being written.
+            .min_h(px(44.))
+            .py(px(3.))
             .flex_none()
             .flex()
             .items_center()
@@ -1722,18 +1947,53 @@ impl Shell {
             .pl(px(20.))
             .pr(px(8.))
             .border_b_1()
-            .border_color(t.divider)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(right)
+            .border_color(t.divider);
+        if let Some(renaming) = &chats.renaming {
+            return bar
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(t.focus_ring)
+                        .bg(t.bg)
+                        .child(renaming.field.clone()),
+                )
+                .child(button(
+                    "chat-rename-save",
+                    tr("Save"),
+                    ButtonKind::Primary,
+                    &t,
+                    cx.listener(|this, _, _, cx| this.save_title(cx)),
+                ))
+                .child(button(
+                    "chat-rename-cancel",
+                    tr("Cancel"),
+                    ButtonKind::Secondary,
+                    &t,
+                    cx.listener(|this, _, _, cx| {
+                        this.chats.renaming = None;
+                        this.chats.focus_composer = true;
+                        cx.notify();
+                    }),
+                ));
+        }
+        bar.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(right)
     }
 
     fn model_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1775,7 +2035,9 @@ impl Shell {
                                     d.child(div().text_color(color).child(label))
                                 })
                                 .when(images, |d| {
-                                    d.child(div().text_color(t.text_muted).child("Reads images"))
+                                    d.child(
+                                        div().text_color(t.text_muted).child(tr("Reads images")),
+                                    )
                                 })
                                 .when_some(own, |d, own| {
                                     d.child(
@@ -1817,10 +2079,10 @@ impl Shell {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(format!(
-                        "{} \u{b7} sent to {}",
-                        server.name,
-                        crate::remote_page::host_of(server)
+                    .child(tr!(
+                        "{name} \u{b7} sent to {host}",
+                        name = server.name,
+                        host = crate::remote_page::host_of(server)
                     ))
                     .into_any_element(),
             );
@@ -1851,31 +2113,27 @@ impl Shell {
             menu_item(
                 "model-more",
                 Some("plus"),
-                "Get more models",
+                tr("Get more models"),
                 &t,
                 cx.listener(|this, _, _, cx| {
                     this.chats.picking_model = false;
-                    this.show_models(cx);
+                    this.show_discover(cx);
                 }),
             )
             .into_any_element(),
         );
         popover(
             Opens::Up,
+            &self.menu_focus,
             menu(&t, 300., items),
-            cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| this.close_popups(e, cx)),
+            cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                this.close_popups(e, window, cx)
+            }),
         )
     }
 
     /// How the next reply is asked for: the style, and thinking in the terms the model's
     /// template reads.
-    fn sampling(&self, model: &Model) -> Sampling {
-        Sampling {
-            temperature: self.settings.style.temperature(),
-            thinking: thinking_arg(model.new.thinking, self.settings.effort),
-        }
-    }
-
     fn set_answer(&mut self, effort: Option<Effort>, style: Option<Style>, cx: &mut Context<Self>) {
         if let Some(effort) = effort {
             self.settings.effort = effort;
@@ -1884,6 +2142,7 @@ impl Shell {
             self.settings.style = style;
         }
         self.chats.answer_menu_open = false;
+        self.chats.focus_composer = true;
         self.save_settings(cx);
         cx.notify();
     }
@@ -1936,72 +2195,79 @@ impl Shell {
                 if can_stop {
                     choices = choices.child(pick(
                         "think-off",
-                        "Off",
+                        tr("Off"),
                         effort == Effort::Off,
                         (Some(Effort::Off), None),
                         cx,
                     ));
                 }
                 panel = panel.child(section(
-                    "Thinking",
+                    tr("Thinking"),
                     choices
-                        .child(pick("think-low", "Low", low, (Some(Effort::Low), None), cx))
+                        .child(pick(
+                            "think-low",
+                            tr("Low"),
+                            low,
+                            (Some(Effort::Low), None),
+                            cx,
+                        ))
                         .child(pick(
                             "think-medium",
-                            "Medium",
+                            tr("Medium"),
                             effort == Effort::Normal,
                             (Some(Effort::Normal), None),
                             cx,
                         ))
                         .child(pick(
                             "think-high",
-                            "High",
+                            tr("High"),
                             effort == Effort::Deep,
                             (Some(Effort::Deep), None),
                             cx,
                         )),
                     match effort {
-                        Effort::Off if can_stop => "Answers at once.",
-                        Effort::Off | Effort::Low => "A short look first: fast.",
-                        Effort::Normal => "For most questions.",
-                        Effort::Deep => "For hard problems: can think for minutes.",
+                        Effort::Off if can_stop => tr("Answers at once."),
+                        Effort::Off | Effort::Low => tr("A short look first: fast."),
+                        Effort::Normal => tr("For most questions."),
+                        Effort::Deep => tr("For hard problems: can think for minutes."),
                     },
                 ));
             }
             Some(Thinking::None) | None => {}
         }
         panel = panel.child(section(
-            "Style",
+            tr("Style"),
             segments(&t)
                 .child(pick(
                     "style-precise",
-                    "Precise",
+                    tr("Precise"),
                     style == Style::Precise,
                     (None, Some(Style::Precise)),
                     cx,
                 ))
                 .child(pick(
                     "style-balanced",
-                    "Balanced",
+                    tr("Balanced"),
                     style == Style::Balanced,
                     (None, Some(Style::Balanced)),
                     cx,
                 ))
                 .child(pick(
                     "style-creative",
-                    "Creative",
+                    tr("Creative"),
                     style == Style::Creative,
                     (None, Some(Style::Creative)),
                     cx,
                 )),
             match style {
-                Style::Precise => "Facts and code: keeps to the likeliest answer.",
-                Style::Balanced => "For most chats.",
-                Style::Creative => "Ideas and stories: more varied.",
+                Style::Precise => tr("Facts and code: keeps to the likeliest answer."),
+                Style::Balanced => tr("For most chats."),
+                Style::Creative => tr("Ideas and stories: more varied."),
             },
         ));
         popover(
             Opens::Up,
+            &self.menu_focus,
             floating(
                 div()
                     .w(px(340.))
@@ -2011,7 +2277,9 @@ impl Shell {
                     .child(panel),
                 &t,
             ),
-            cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| this.close_popups(e, cx)),
+            cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                this.close_popups(e, window, cx)
+            }),
         )
         .into_any_element()
     }
@@ -2025,7 +2293,12 @@ impl Shell {
 
     /// A press outside an open popover closes it. The press is kept so that the control
     /// that opened the popover does not open it again with the same press.
-    fn close_popups(&mut self, press: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
+    fn close_popups(
+        &mut self,
+        press: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chats = &mut self.chats;
         let open = if chats.picking_model {
             Popup::Model
@@ -2040,6 +2313,8 @@ impl Shell {
         chats.answer_menu_open = false;
         chats.chat_menu_open = false;
         chats.dismissed_by = Some((open, press.position));
+        // What was pressed takes the keyboard after this, if it wants it.
+        window.focus(chats.composer.read(cx).focus_handle());
         cx.notify();
     }
 
@@ -2057,10 +2332,11 @@ impl Shell {
         if let Some(problem) = &self.chats.problem {
             banners.push(
                 banner(&t, t.warning, t.warning_bg, problem.clone())
+                    .children(self.settings_link("problem-settings", problem, cx))
                     .child(text_button(
                         "problem-dismiss",
                         Some("x"),
-                        "Dismiss",
+                        tr("Dismiss"),
                         &t,
                         cx.listener(|this, _, _, cx| {
                             this.chats.problem = None;
@@ -2113,7 +2389,7 @@ impl Shell {
                                 } else {
                                     "chevron-right"
                                 }),
-                                "Details",
+                                tr("Details"),
                                 &t,
                                 cx.listener(|this, _, _, cx| {
                                     this.chats.show_log = !this.chats.show_log;
@@ -2123,7 +2399,7 @@ impl Shell {
                             .child(text_button(
                                 "crash-report",
                                 None,
-                                "Report",
+                                tr("Report"),
                                 &t,
                                 cx.listener(|this, _, _, cx| {
                                     this.open_report(
@@ -2168,8 +2444,9 @@ impl Shell {
                 .pt(px(16.))
                 .child(
                     div()
-                        .w_full()
-                        .max_w(px(COLUMN))
+                        // As in the message box: the height is measured without a limit.
+                        .w(px(COLUMN))
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
@@ -2181,16 +2458,20 @@ impl Shell {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Instructions for this chat"),
+                                .child(tr("Instructions for this chat")),
                         )
                         .child(secondary(
                             &t,
-                            "The model reads these before every message: a role, a language, \
-                             how long to answer. They take part of the context. Leave empty \
-                             for none.",
+                            tr(
+                                "The model reads these before every message: a role, a language, \
+                                 how long to answer. They take part of the context. Leave empty \
+                                 for none.",
+                            ),
                         ))
                         .child(
                             div()
+                                .flex()
+                                .flex_col()
                                 .px(px(8.))
                                 .py(px(6.))
                                 .rounded(px(6.))
@@ -2208,23 +2489,23 @@ impl Shell {
                                 .gap(px(8.))
                                 .child(button(
                                     "instructions-save",
-                                    "Save",
+                                    tr("Save"),
                                     ButtonKind::Primary,
                                     &t,
                                     cx.listener(|this, _, _, cx| this.save_instructions(cx)),
                                 ))
                                 .child(button(
                                     "instructions-cancel",
-                                    "Cancel",
+                                    tr("Cancel"),
                                     ButtonKind::Secondary,
                                     &t,
                                     cx.listener(|this, _, _, cx| this.close_instructions(cx)),
                                 ))
-                                .child(secondary(
+                                .child(div().flex_1().min_w_0().child(secondary(
                                     &t,
-                                    "Enter saves, Shift+Enter adds a line. Applies from the next \
-                                     message.",
-                                )),
+                                    tr("Enter saves, Shift+Enter adds a line. Applies from the \
+                                        next message."),
+                                ))),
                         ),
                 )
                 .into_any_element(),
@@ -2239,24 +2520,43 @@ impl Shell {
                 _ if remote.is_some() => {
                     let (model, server, host) = remote.unwrap_or_default();
                     (
-                        "What can I help with?".into(),
-                        format!("{model} runs on {server}. What you type here is sent to {host}.")
-                            .into(),
+                        tr("What can I help with?").into(),
+                        tr!(
+                            "{model} runs on {server}. What you type here is sent to {host}.",
+                            model,
+                            server,
+                            host
+                        )
+                        .into(),
                     )
                 }
                 Some(m) => (
-                    "What can I help with?".into(),
-                    format!(
-                        "{} runs on this computer. Nothing you type here leaves it.",
-                        m.display_name()
+                    tr("What can I help with?").into(),
+                    tr!(
+                        "{model} runs on this computer. Nothing you type here leaves it.",
+                        model = m.display_name()
                     )
                     .into(),
                 ),
                 None => (
-                    "Choose a model".into(),
-                    "Pick one below the message box to start.".into(),
+                    tr("Which model should answer?").into(),
+                    tr("The larger ones answer better, the smaller ones faster.").into(),
                 ),
             };
+            let choose =
+                (self.chat_model().is_none() && self.chat_remote_label().is_none()).then(|| {
+                    div().pt(px(8.)).child(button(
+                        "choose-model",
+                        tr("Choose a model"),
+                        ButtonKind::Primary,
+                        &t,
+                        cx.listener(|this, _, window, cx| {
+                            this.chats.picking_model = true;
+                            window.focus(&this.menu_focus);
+                            cx.notify();
+                        }),
+                    ))
+                });
             return div()
                 .flex_1()
                 .flex()
@@ -2272,15 +2572,33 @@ impl Shell {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(head),
                 )
-                .child(div().text_color(t.text_muted).child(line))
+                .child(div().text_center().text_color(t.text_muted).child(line))
+                .children(choose)
                 .into_any_element();
         }
-        list(
-            self.chats.view.clone(),
-            cx.processor(|this: &mut Shell, ix: usize, _, cx| this.message_view(ix, cx)),
-        )
-        .flex_1()
-        .into_any_element()
+        let width = self.chats.list_width.clone();
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(
+                canvas(
+                    move |bounds, _, _| width.set(bounds.size.width),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                list(
+                    self.chats.view.clone(),
+                    cx.processor(|this: &mut Shell, ix: usize, _, cx| this.message_view(ix, cx)),
+                )
+                .flex_1(),
+            )
+            .into_any_element()
     }
 
     fn message_view(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2293,7 +2611,7 @@ impl Shell {
             .chats
             .reply
             .as_ref()
-            .filter(|r| r.message_id == Some(id))
+            .filter(|r| r.written.as_ref().is_some_and(|m| m.id == id))
             .map(|r| r.phase);
         let user = message.role == Role::User;
         let mut body = div().flex().flex_col().gap(px(8.)).line_height(px(22.));
@@ -2305,8 +2623,12 @@ impl Shell {
             let open = self.chats.thinking_open.contains(&id);
             let words = reasoning.split_whitespace().count();
             let label = match live {
-                Some(Phase::Thinking) => format!("Thinking\u{2026} {words} words"),
-                _ => format!("Thought for {words} words"),
+                Some(Phase::Thinking) => count!(
+                    words,
+                    "Thinking\u{2026} 1 word",
+                    "Thinking\u{2026} {n} words"
+                ),
+                _ => count!(words, "Thought for 1 word", "Thought for {n} words"),
             };
             body = body.child(
                 div().flex().child(
@@ -2345,32 +2667,47 @@ impl Shell {
             }
         }
         if !message.content.is_empty() {
-            body = body.child(if user {
-                div().child(SharedString::from(message.content.clone()))
+            body = if user {
+                body.child(SharedString::from(message.content.clone()))
             } else {
-                self.reply_markdown(id, &message.content, live.is_some(), &t)
-            });
-        } else if matches!(live, Some(Phase::Loading)) {
-            body = body.child(secondary(&t, "Loading the model\u{2026}"));
+                body.child(self.reply_markdown(id, &message.content, live.is_some()))
+            };
+        }
+        if matches!(live, Some(Phase::Loading)) {
+            let percent = match &self.chats.server {
+                ServerState::Starting { progress, .. } => progress.percent(),
+                _ => None,
+            };
+            body = match percent {
+                Some(percent) => body
+                    .child(secondary(
+                        &t,
+                        tr!("Loading the model\u{2026} {percent}%", percent),
+                    ))
+                    .child(progress_line(&t, percent)),
+                None => body.child(secondary(&t, tr("Loading the model\u{2026}"))),
+            };
         } else if let Some(Phase::Reading(percent)) = live {
-            body = body.child(secondary(
-                &t,
-                format!("Reading the conversation\u{2026} {percent}%"),
-            ));
+            body = body
+                .child(secondary(
+                    &t,
+                    tr!("Reading the conversation\u{2026} {percent}%", percent),
+                ))
+                .child(progress_line(&t, percent));
         } else if matches!(live, Some(Phase::Waiting)) {
-            body = body.child(secondary(&t, "Waiting for the server\u{2026}"));
-        } else if matches!(live, Some(Phase::Saving)) {
-            body = body.child(secondary(&t, "Reading your message\u{2026}"));
+            body = body.child(secondary(&t, tr("Waiting for the server\u{2026}")));
+        } else if matches!(live, Some(Phase::Preparing)) {
+            body = body.child(secondary(&t, tr("Reading your message\u{2026}")));
         }
         let note: Option<(SharedString, gpui::Hsla)> = match (message.role, message.status, live) {
             (Role::Assistant, _, Some(_)) => None,
             (Role::Assistant, Status::Done, None) => message
                 .tokens_per_second
-                .map(|tps| (format!("{tps:.0} tok/s").into(), t.text_muted)),
-            (_, Status::Cancelled, _) => Some(("Stopped".into(), t.warning)),
-            (_, Status::Failed, _) => Some(("Failed".into(), t.error)),
+                .map(|tps| (format::pace(tps).into(), t.text_muted)),
+            (_, Status::Cancelled, _) => Some((tr("Stopped").into(), t.warning)),
+            (_, Status::Failed, _) => Some((tr("Failed").into(), t.error)),
             (_, Status::Interrupted, _) => Some((
-                "Cut off: the app closed before the reply finished".into(),
+                tr("Cut off: the app closed before the reply finished").into(),
                 t.warning,
             )),
             _ => None,
@@ -2380,7 +2717,7 @@ impl Shell {
             text_button(
                 ("copy", id as u64),
                 Some("copy"),
-                "Copy",
+                tr("Copy"),
                 &t,
                 move |_, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
@@ -2394,9 +2731,18 @@ impl Shell {
             text_button(
                 ("again", id as u64),
                 Some("rotate-ccw"),
-                "Regenerate",
+                tr("Regenerate"),
                 &t,
                 cx.listener(|this, _, _, cx| this.regenerate(cx)),
+            )
+        });
+        let rest = (last && idle && self.can_continue(message)).then(|| {
+            text_button(
+                ("continue", id as u64),
+                Some("chevron-right"),
+                tr("Continue"),
+                &t,
+                cx.listener(|this, _, _, cx| this.continue_reply(cx)),
             )
         });
         let editing = self.chats.editing == Some(id);
@@ -2404,35 +2750,50 @@ impl Shell {
             text_button(
                 ("edit", id as u64),
                 Some("pencil"),
-                "Edit",
+                tr("Edit"),
                 &t,
                 cx.listener(move |this, _, window, cx| this.edit_message(id, window, cx)),
             )
             .mr(px(-6.))
         });
         let ways = self.fork_control(message.seq, idle && !editing, cx);
-        let footer =
-            (note.is_some()
-                || copy.is_some()
-                || again.is_some()
-                || edit.is_some()
-                || ways.is_some())
-            .then(|| {
-                let ways = ways.map(|w| if user { w.mr(px(-2.)) } else { w.ml(px(-6.)) });
-                let (before, after) = if user { (None, ways) } else { (ways, None) };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(before)
-                    .children(copy)
-                    .children(again)
-                    .children(note.map(|(text, color)| {
-                        div().text_size(px(12.)).text_color(color).child(text)
-                    }))
-                    .children(after)
-                    .children(edit)
-            });
+        let footer = (note.is_some()
+            || copy.is_some()
+            || again.is_some()
+            || rest.is_some()
+            || edit.is_some()
+            || ways.is_some())
+        .then(|| {
+            let ways = ways.map(|w| if user { w.mr(px(-2.)) } else { w.ml(px(-6.)) });
+            let (before, after) = if user { (None, ways) } else { (ways, None) };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .children(before)
+                .children(copy)
+                .children(rest)
+                .children(again)
+                .children(note.map(|(text, color)| {
+                    let speed = message.tokens_per_second.filter(|_| live.is_none());
+                    div()
+                        .id(("note", id as u64))
+                        .text_size(px(12.))
+                        .text_color(color)
+                        .child(text)
+                        .when_some(speed, |d, tps| {
+                            d.tooltip(tooltip(
+                                tr!(
+                                    "Written at {tps} tokens (word parts) a second",
+                                    tps = decimal(tps, 1)
+                                ),
+                                t,
+                            ))
+                        })
+                }))
+                .children(after)
+                .children(edit)
+        });
         // A width the layout knows before it measures the text: "full, at most 720" is
         // resolved after a first pass that measures the text at the wider width.
         let column = div().w(px(COLUMN)).max_w_full().flex().flex_col();
@@ -2466,7 +2827,7 @@ impl Shell {
             .flex()
             .flex_col()
             .items_center()
-            .px(px(24.))
+            .px(px(SIDE))
             .py(px(10.))
             .when(found, |d| d.bg(t.hover))
             .children(self.context_start(ix))
@@ -2483,7 +2844,7 @@ impl Shell {
                         .text_color(t.text_muted)
                         .when(user, |d| d.justify_end())
                         .child(icon("search", 12., t.text_muted))
-                        .child("Found by search"),
+                        .child(tr("Found by search")),
                 )
             })
             .child(column.children(footer))
@@ -2533,23 +2894,28 @@ impl Shell {
                 .child(step(
                     "fork-back",
                     "chevron-left",
-                    "Previous version",
+                    tr("Previous version"),
                     before,
                 ))
                 .child(format!("{} / {}", shown + 1, fork.ways.len()))
-                .child(step("fork-next", "chevron-right", "Next version", after)),
+                .child(step(
+                    "fork-next",
+                    "chevron-right",
+                    tr("Next version"),
+                    after,
+                )),
         )
     }
 
     /// Above the first message the model is still sent, once older ones no longer fit.
     fn context_start(&self, ix: usize) -> Option<AnyElement> {
         let t = self.theme;
-        let from = self
+        let chat = self
             .chats
             .list
             .iter()
-            .find(|c| Some(c.id) == self.chats.current)?
-            .context_from?;
+            .find(|c| Some(c.id) == self.chats.current)?;
+        let from = chat.context_from?;
         let message = self.chats.messages.get(ix)?;
         let first = self.chats.messages.first()?;
         if message.seq != from || first.seq >= from {
@@ -2567,7 +2933,14 @@ impl Shell {
                 .child(rule())
                 .child(secondary(
                     &t,
-                    "The model no longer sees the messages above: they do not fit its context.",
+                    if self.chats.asks_left_out == self.chats.current {
+                        tr("The model no longer sees the messages above: they do not fit its context.")
+                    } else {
+                        tr(
+                            "The chat no longer fits the model's context. Above this line it \
+                             sees only your messages, shortened.",
+                        )
+                    },
                 ))
                 .child(rule())
                 .into_any_element(),
@@ -2576,37 +2949,50 @@ impl Shell {
 
     /// A reply drawn as Markdown: a finished one parsed once, the one being written parsed
     /// as it grows, only its unfinished tail each time.
-    fn reply_markdown(&self, id: i64, text: &str, live: bool, t: &Theme) -> gpui::Div {
-        let key = id as u64;
+    fn reply_markdown(&self, id: i64, text: &str, live: bool) -> ReplyText {
+        ReplyText {
+            id: id as u64,
+            strips: self.reply_strips(id, text, live),
+            width: (self.chats.list_width.get() - px(2. * SIDE)).clamp(px(0.), px(COLUMN)),
+            heights: self.chats.heights.clone(),
+            theme: self.theme,
+        }
+    }
+
+    fn reply_strips(&self, id: i64, text: &str, live: bool) -> Rc<[Strip]> {
         if live {
             let mut slot = self.chats.live.borrow_mut();
-            if slot.as_ref().is_none_or(|(live_id, _)| *live_id != id) {
-                *slot = Some((id, markdown::Stream::default()));
-            }
-            if let Some((_, stream)) = slot.as_mut() {
-                stream.update(text);
-                return markdown_view::blocks(key, stream.blocks(), t);
-            }
-        }
-        let mut parsed = self.chats.parsed.borrow_mut();
-        if parsed.len() >= PARSED_CAP && !parsed.contains_key(&id) {
-            parsed.clear();
+            let stream = match &mut *slot {
+                Some((live_id, stream)) if *live_id == id => stream,
+                slot => &mut slot.insert((id, markdown::Stream::default())).1,
+            };
+            stream.update(text);
+            return markdown_view::strips(stream.blocks());
         }
         // Ids come back after deletes (SQLite reuses the highest one), so the text decides
         // whether the parse still applies.
         let hash = text_hash(text);
-        let entry = parsed.entry(id).or_insert_with(|| Parsed {
-            hash,
-            doc: Rc::new(markdown::parse(text)),
-        });
-        if entry.hash != hash {
-            *entry = Parsed {
-                hash,
-                doc: Rc::new(markdown::parse(text)),
-            };
+        let mut parsed = self.chats.parsed.borrow_mut();
+        if let Some(kept) = parsed.get(&id).filter(|p| p.hash == hash) {
+            return kept.strips.clone();
         }
-        let doc = entry.doc.clone();
-        markdown_view::blocks(key, doc.blocks.iter(), t)
+        if parsed.len() >= PARSED_CAP {
+            parsed.clear();
+        }
+        let blocks: Vec<_> = markdown::parse(text)
+            .blocks
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let strips = markdown_view::strips(blocks.iter());
+        parsed.insert(
+            id,
+            Parsed {
+                hash,
+                strips: strips.clone(),
+            },
+        );
+        strips
     }
 
     fn composer_box(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2623,25 +3009,28 @@ impl Shell {
             && !self.attached.busy()
             && (self.chat_model().is_some() || remote.is_some());
         let action = if busy {
-            round_button("stop", "stop-solid", "Stop (Esc)", t.text, t.bg, &t)
-                .on_click(cx.listener(|this, _, _, cx| this.chat_escape(cx)))
+            round_button("stop", "stop-solid", tr("Stop (Esc)"), t.text, t.bg, &t)
+                .on_click(cx.listener(|this, _, _, _| this.stop_reply()))
         } else {
             let (fg, bg) = if ready {
                 (t.on_fill, t.fill)
             } else {
                 (t.text_muted, t.press)
             };
-            round_button("send", "arrow-up", "Send (Enter)", fg, bg, &t)
+            round_button("send", "arrow-up", tr("Send (Enter)"), fg, bg, &t)
                 .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
         };
         let model_name: SharedString = match (&remote, self.chat_model()) {
-            (Some((model, _, host)), _) => format!("{model} on {host}").into(),
+            (Some((model, _, host)), _) => tr!("{model} on {host}", model, host).into(),
             (None, Some(m)) => m.display_name().to_owned().into(),
-            (None, None) => "Choose a model".into(),
+            (None, None) => tr("Choose a model").into(),
         };
         let hint = match &remote {
-            Some((_, server, host)) => Some(format!(
-                "Runs on {server}. Messages in this chat are sent to {host}."
+            _ if busy => Some(tr("Stop the reply or wait for it to change the model").to_owned()),
+            Some((_, server, host)) => Some(tr!(
+                "Runs on {server}. Messages in this chat are sent to {host}.",
+                server,
+                host
             )),
             None => self.chat_model().map(model_hint),
         };
@@ -2662,8 +3051,9 @@ impl Shell {
                         .child(model_name)
                         .child(icon("chevron-down", 12., t.text_muted)),
                     &t,
-                    cx.listener(|this, e, _, cx| {
+                    cx.listener(|this, e, window, cx| {
                         if this.chats.reply.is_none() && !this.closed_by(Popup::Model, e) {
+                            window.focus(&this.menu_focus);
                             this.chats.picking_model = !this.chats.picking_model;
                             this.chats.answer_menu_open = false;
                             cx.notify();
@@ -2691,8 +3081,9 @@ impl Shell {
                         .child(answer_label(thinking, &self.settings))
                         .child(icon("chevron-down", 12., t.text_muted)),
                     &t,
-                    cx.listener(|this, e, _, cx| {
+                    cx.listener(|this, e, window, cx| {
                         if !this.closed_by(Popup::Answer, e) {
+                            window.focus(&this.menu_focus);
                             this.chats.answer_menu_open = !this.chats.answer_menu_open;
                             this.chats.picking_model = false;
                             cx.notify();
@@ -2705,28 +3096,38 @@ impl Shell {
                 d.child(self.answer_menu(thinking, cx))
             });
         div()
-            .w_full()
             .flex()
             .justify_center()
             .px(px(24.))
             .pb(px(16.))
             .pt(px(4.))
             .child(
+                // A width that may shrink, not all of it up to a limit: the height is measured
+                // without the limit, and the box would be a line or more too low.
                 div()
-                    .w_full()
-                    .max_w(px(COLUMN))
+                    .w(px(COLUMN))
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .pt(px(10.))
-                    .pb(px(8.))
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(t.divider)
-                    .bg(t.bg)
-                    .when(self.chats.editing.is_some(), |d| {
-                        d.child(
+                    .gap(px(8.))
+                    .children(self.prompt_form(cx))
+                    .child(
+                        div()
+                            .relative()
+                            .children(self.prompt_list(cx))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .pt(px(10.))
+                            .pb(px(8.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(t.divider)
+                            .bg(t.bg)
+                            .when(self.chats.editing.is_some(), |d| {
+                                d.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -2735,44 +3136,57 @@ impl Shell {
                                 .text_size(px(12.))
                                 .text_color(t.text_muted)
                                 .child(icon("pencil", 14., t.text_muted))
-                                .child(div().flex_1().min_w_0().child(
+                                .child(div().flex_1().min_w_0().child(tr(
                                     "Editing your message. Sending replaces it and everything \
                                      after it.",
-                                ))
+                                )))
                                 .child(text_button(
                                     "edit-cancel",
                                     None,
-                                    "Cancel",
+                                    tr("Cancel"),
                                     &t,
                                     cx.listener(|this, _, _, cx| this.cancel_edit(cx)),
                                 )),
                         )
-                    })
-                    .children(self.attached_strip(cx))
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .line_height(px(22.))
-                            .child(self.chats.composer.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(self.attach_button(cx))
-                            .child(picker)
-                            .child(answer)
-                            .child(div().flex_1())
-                            .children(self.context_meter())
-                            .child(action),
+                            })
+                            .children(self.attached_strip(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .px(px(4.))
+                                    .line_height(px(22.))
+                                    .capture_action(cx.listener(|this, _: &Up, _, cx| {
+                                        if this.move_prompt_choice(false, cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &Down, _, cx| {
+                                        if this.move_prompt_choice(true, cx) {
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .child(self.chats.composer.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(self.attach_button(cx))
+                                    .child(picker)
+                                    .child(answer)
+                                    .child(div().flex_1())
+                                    .children(self.context_meter())
+                                    .child(action),
+                            ),
                     ),
             )
             .into_any_element()
     }
 
-    /// "3.2K of 32K tokens": how much of the model's context the chat on screen took when
-    /// it was last sent.
+    /// How full the model's context was when the chat on screen was last sent, once that is
+    /// something to think about.
     fn context_meter(&self) -> Option<AnyElement> {
         let t = self.theme;
         let (chat_id, used, context) = self.chats.context_used?;
@@ -2780,6 +3194,9 @@ impl Shell {
             return None;
         }
         let share = f64::from(used) / f64::from(context.max(1));
+        if share < 0.5 {
+            return None;
+        }
         let color = if share >= 0.9 {
             t.warning
         } else {
@@ -2790,14 +3207,17 @@ impl Shell {
                 .id("context-meter")
                 .text_size(px(12.))
                 .text_color(color)
-                .child(format!(
-                    "{} of {} tokens",
-                    format::thousands(used),
-                    format::tokens(context)
+                .child(tr!(
+                    "Chat memory {percent}% full",
+                    percent = (share * 100.).min(100.).round()
                 ))
                 .tooltip(tooltip(
-                    "How much of the model's context this chat takes. When it is full, the \
-                     oldest messages are no longer sent to the model.",
+                    tr!(
+                        "{used} of {total} tokens. When it is full, the model no longer sees the \
+                         oldest messages.",
+                        used = format::thousands(used),
+                        total = format::tokens(context)
+                    ),
                     t,
                 ))
                 .into_any_element(),
@@ -2817,15 +3237,15 @@ impl Shell {
                 ..
             } => centered_note(
                 &t,
-                format!(
-                    "Downloading llama.cpp, which runs models: {} of {}",
-                    format::bytes(*done),
-                    format::bytes(*total)
+                tr!(
+                    "Downloading llama.cpp, which runs models: {done} of {total}",
+                    done = format::bytes(*done),
+                    total = format::bytes(*total)
                 ),
                 Some(
                     button(
                         "runtime-cancel",
-                        "Cancel",
+                        tr("Cancel"),
                         ButtonKind::Secondary,
                         &t,
                         cx.listener(|this, _, _, cx| {
@@ -2837,15 +3257,18 @@ impl Shell {
                 ),
             ),
             RuntimeState::Installing { .. } => {
-                centered_note(&t, "Unpacking llama.cpp\u{2026}", None)
+                centered_note(&t, tr("Unpacking llama.cpp\u{2026}"), None)
             }
             RuntimeState::Missing { .. } if self.settings.work_offline => centered_note(
                 &t,
-                "Chats need llama.cpp, the program that runs models. Work offline is on, so it                  cannot be downloaded.",
+                tr(
+                    "Chats need llama.cpp, the program that runs models. Work offline is on, so \
+                     it cannot be downloaded.",
+                ),
                 Some(
                     button(
                         "runtime-network",
-                        "Network settings",
+                        tr("Network settings"),
                         ButtonKind::Secondary,
                         &t,
                         cx.listener(|this, _, _, cx| {
@@ -2857,17 +3280,17 @@ impl Shell {
             ),
             RuntimeState::Missing { downloaded } => {
                 let text = match &self.runtime_error {
-                    Some(error) => format!("{error} Try again, or check the network."),
-                    None => format!(
-                        "Chats need llama.cpp, the program that runs models: {} from GitHub, \
+                    Some(error) => tr!("{error} Try again, or check the network.", error),
+                    None => tr!(
+                        "Chats need llama.cpp, the program that runs models: {size} from GitHub, \
                          downloaded once.",
-                        format::bytes(package.size())
+                        size = format::bytes(package.size())
                     ),
                 };
                 let label = if *downloaded > 0 {
-                    "Resume download"
+                    tr("Resume download")
                 } else {
-                    "Download"
+                    tr("Download")
                 };
                 centered_note(
                     &t,
@@ -2929,73 +3352,83 @@ impl Shell {
         model_id: i64,
         context: u32,
     ) -> (String, Option<(&'static str, Fix)>) {
-        let name = self
-            .listed_model(model_id)
-            .map_or_else(|| "The model".to_owned(), |m| m.display_name().to_owned());
+        let name = self.listed_model(model_id).map_or_else(
+            || tr("The model").to_owned(),
+            |m| m.display_name().to_owned(),
+        );
         let cuda = self.runtime_package().backend == runtime::Backend::Cuda;
         match runtime::diagnose(exited) {
             Diagnosis::OutOfMemory if context > SHORT_CONTEXT => (
-                format!(
-                    "{name} ran out of memory with a {} context. A shorter context needs less; \
-                     closing other programs frees more.",
-                    format::tokens(context)
+                tr!(
+                    "{name} ran out of memory with a {context} context. A shorter context needs \
+                     less; closing other programs frees more.",
+                    name,
+                    context = format::tokens(context)
                 ),
-                Some(("Use a 4K context", Fix::ShorterContext)),
+                Some((tr("Use a 4K context"), Fix::ShorterContext)),
             ),
             Diagnosis::OutOfMemory => (
-                format!(
+                tr!(
                     "{name} does not fit in the memory that is free now. Close other programs, \
-                     or pick a smaller file of this model in Discover."
+                     or pick a smaller file of this model in Discover.",
+                    name
                 ),
                 None,
             ),
             Diagnosis::DamagedFile => (
-                format!(
-                    "{name}'s file is damaged or incomplete, so llama.cpp cannot read it. \
-                     Delete it and download it again, or import a whole copy."
+                tr!(
+                    "{name}'s file is damaged or incomplete, so llama.cpp cannot read it. Delete \
+                     it and download it again, or import a whole copy.",
+                    name
                 ),
-                Some(("Open My models", Fix::OpenModels)),
+                Some((tr("Open My models"), Fix::OpenModels)),
             ),
             Diagnosis::UnknownArchitecture(arch) => (
-                format!(
-                    "This version of llama.cpp cannot run {} models yet. A later version of \
+                tr!(
+                    "This version of llama.cpp cannot run {kind} models yet. A later version of \
                      Litebrisk LLM may.",
-                    arch.as_deref().unwrap_or("this kind of")
+                    kind = arch.as_deref().unwrap_or(tr("this kind of"))
                 ),
                 None,
             ),
             Diagnosis::MissingLibrary if cuda => (
-                format!(
-                    "CUDA could not start. It needs NVIDIA driver {} or newer and a GeForce 16, \
-                     RTX 20 or newer card. Update the driver from nvidia.com, or turn CUDA off.",
-                    runtime::CUDA_MIN_DRIVER
+                tr!(
+                    "CUDA could not start. It needs NVIDIA driver {driver} or newer and a \
+                     GeForce 16, RTX 20 or newer card. Update the driver from nvidia.com, or \
+                     turn CUDA off.",
+                    driver = runtime::CUDA_MIN_DRIVER
                 ),
-                Some(("Turn CUDA off", Fix::TurnCudaOff)),
+                Some((tr("Turn CUDA off"), Fix::TurnCudaOff)),
             ),
             Diagnosis::MissingLibrary => (
-                "A file llama.cpp needs could not be loaded. Installing llama.cpp again usually \
-                 fixes this."
-                    .to_owned(),
-                Some(("Install llama.cpp again", Fix::ReinstallRuntime)),
+                tr(
+                    "A file llama.cpp needs could not be loaded. Installing llama.cpp again \
+                     usually fixes this.",
+                )
+                .to_owned(),
+                Some((tr("Install llama.cpp again"), Fix::ReinstallRuntime)),
             ),
             Diagnosis::PortTaken => (
-                "Another program took the port llama.cpp was given. Send your message again."
+                tr("Another program took the port llama.cpp was given. Send your message again.")
                     .to_owned(),
                 None,
             ),
             Diagnosis::Unknown => {
                 let code = exited
                     .code
-                    .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+                    .map_or_else(|| tr("unknown").to_owned(), |c| c.to_string());
                 let text = if loading {
-                    format!(
+                    tr!(
                         "{name} could not be loaded (exit code {code}). The file may be damaged, \
-                         or the model may need more memory than is free."
+                         or the model may need more memory than is free.",
+                        name,
+                        code
                     )
                 } else {
-                    format!(
-                        "The runtime stopped unexpectedly (exit code {code}). Your next message \
-                         starts it again."
+                    tr!(
+                        "llama.cpp stopped unexpectedly (exit code {code}). Your next message \
+                         starts it again.",
+                        code
                     )
                 };
                 (text, None)
@@ -3093,7 +3526,7 @@ impl Shell {
         }
         let Some(launch) = self.launch_for(model) else {
             let _ = reply.send(Err(api::Refusal::Unavailable(
-                "the runtime is not installed yet; open My models in the app to install it".into(),
+                "llama.cpp is not installed yet; open a chat in the app to install it".into(),
             )));
             return;
         };
@@ -3121,7 +3554,7 @@ impl Shell {
                         Err(api::Refusal::Failed(reason.to_string()))
                     }
                     Err(Outcome::Failed(None)) => Err(api::Refusal::Failed(
-                        "the runtime stopped while loading the model; the app shows its last \
+                        "llama.cpp stopped while loading the model; the app shows its last \
                          log lines in a chat"
                             .into(),
                     )),
@@ -3160,42 +3593,60 @@ impl Shell {
         lease
     }
 
-    pub(crate) fn runtime_status(&self) -> Option<SharedString> {
+    /// What the model is doing, and the details for a tooltip.
+    pub(crate) fn runtime_status(&self) -> Option<(SharedString, Option<SharedString>)> {
         let name = |id: i64| {
-            self.usable_models()
-                .find(|m| m.id == id)
-                .map_or_else(|| "The model".to_owned(), |m| m.display_name().to_owned())
+            self.usable_models().find(|m| m.id == id).map_or_else(
+                || tr("The model").to_owned(),
+                |m| m.display_name().to_owned(),
+            )
         };
         match &self.chats.server {
-            ServerState::Starting { model_id, .. } => {
-                Some(format!("Loading {}\u{2026}", name(*model_id)).into())
+            ServerState::Starting {
+                model_id, progress, ..
+            } => {
+                let name = name(*model_id);
+                let text = match progress.percent() {
+                    Some(percent) => tr!("Loading {name}\u{2026} {percent}%", name, percent),
+                    None => tr!("Loading {name}\u{2026}", name),
+                };
+                Some((text.into(), None))
             }
             ServerState::Ready {
                 model_id,
                 server,
                 context,
                 fell_back,
+                ..
             } => {
-                let mut line = format!(
-                    "{} loaded, {}-token context",
-                    name(*model_id),
-                    format::tokens(*context)
+                let name = name(*model_id);
+                let idle = self.chats.reply.is_none();
+                let mut line = if self.measuring().is_some() {
+                    tr!("Measuring the speed of {name}", name)
+                } else if self.api.leases > 0 {
+                    tr!("{name} is answering the local API", name)
+                } else if idle {
+                    tr!("{name} ready", name)
+                } else {
+                    tr!("{name} is answering", name)
+                };
+                if *fell_back {
+                    line.push_str(tr(
+                        ". Runs on the processor: the graphics card could not load it",
+                    ));
+                }
+                let mut details = tr!(
+                    "{context}-token context",
+                    context = format::tokens(*context)
                 );
                 if let Some(memory) = memory_text(&server.measured(), &self.gpus) {
-                    line.push_str(", ");
-                    line.push_str(&memory);
+                    details.push_str(", ");
+                    details.push_str(&memory);
                 }
-                if *fell_back {
-                    line.push_str(". Runs on the processor: the graphics card could not load it");
+                if idle && self.measuring().is_none() && self.api.leases == 0 {
+                    details.push_str(tr(". Unloads after 30 min without a message"));
                 }
-                if self.measuring().is_some() {
-                    line.push_str(". Measuring its speed");
-                } else if self.api.leases > 0 {
-                    line.push_str(". Answering the local API");
-                } else if self.chats.reply.is_none() {
-                    line.push_str(". Unloads after 30 min without a message");
-                }
-                Some(line.into())
+                Some((line.into(), Some(details.into())))
             }
             ServerState::Stopped | ServerState::Crashed { .. } => None,
         }
@@ -3204,6 +3655,8 @@ impl Shell {
 
 /// The width of the conversation column: lines short enough to read.
 const COLUMN: f32 = 720.;
+/// The space kept on each side of the column.
+const SIDE: f32 = 24.;
 
 fn banner(t: &Theme, color: gpui::Hsla, bg: gpui::Hsla, text: SharedString) -> gpui::Div {
     div()
@@ -3306,7 +3759,8 @@ type Weak = gpui::WeakEntity<Shell>;
 enum Engine {
     Local {
         model_id: i64,
-        sampling: Sampling,
+        style: Style,
+        thinking: ThinkingArg,
         launch: (Launch, Option<HelperTarget>),
     },
     Remote {
@@ -3319,10 +3773,25 @@ enum Engine {
     },
 }
 
+/// Whether `model` can go on from the middle of its answer. One that always thinks first
+/// cannot.
+fn goes_on(model: &Model) -> bool {
+    matches!(model.new.thinking, Some(Thinking::None | Thinking::Switch))
+}
+
+/// The chat a reply goes to, or what a new one starts with.
+struct ReplyPlace {
+    chat_id: Option<i64>,
+    instructions: Option<String>,
+    project: Option<i64>,
+}
+
 /// Saves the message, starts the runtime if needed and streams the reply into the chat.
 async fn run_reply(
     this: &Weak,
     cx: &mut gpui::AsyncApp,
+    db: &store::Db,
+    place: ReplyPlace,
     ask: Ask,
     engine: Engine,
     cancel: Cancel,
@@ -3336,35 +3805,29 @@ async fn run_reply(
     let failed = |what: &str, error: &dyn std::fmt::Display| {
         Outcome::Failed(Some(format!("{what}: {error}.").into()))
     };
-    let Ok((db, chat_id, instructions, project)) = this.update(cx, |this, _| {
-        (
-            this.db.clone(),
-            this.chats.current,
-            this.chats.instructions_new.clone(),
-            this.chats.project_for_new,
-        )
-    }) else {
-        return Outcome::Cancelled;
-    };
-
+    let mut unfinished = None;
     let (from_seq, text, images) = match ask {
         Ask::Send { text, images } => (None, Some(text), images),
         Ask::Again { from_seq } => (Some(from_seq), None, Vec::new()),
+        Ask::Continue { message } => {
+            unfinished = Some(*message);
+            (None, None, Vec::new())
+        }
         Ask::Edit {
             from_seq,
             text,
             images,
         } => (Some(from_seq), Some(text), images),
     };
-    let chat_id = match chat_id {
+    let chat_id = match place.chat_id {
         Some(id) => id,
         None => match db
             .create_chat_in(
                 title_for(text.as_deref().unwrap_or_default()),
                 model_id,
                 remote_model_id,
-                instructions.as_deref(),
-                project,
+                place.instructions.as_deref(),
+                place.project,
             )
             .await
         {
@@ -3385,12 +3848,12 @@ async fn run_reply(
                 });
                 id
             }
-            Err(error) => return failed("The chat could not be saved", &error),
+            Err(error) => return failed(tr("The chat could not be saved"), &error),
         },
     };
     if let Some(seq) = from_seq {
         if let Err(error) = db.branch_from(chat_id, seq).await {
-            return failed("The chat could not be saved", &error);
+            return failed(tr("The chat could not be saved"), &error);
         }
         let _ = this.update(cx, |this, cx| {
             this.drop_messages_from(chat_id, seq, cx);
@@ -3405,28 +3868,34 @@ async fn run_reply(
             .await
         {
             Ok(m) => m,
-            Err(error) => return failed("The message could not be saved", &error),
+            Err(error) => return failed(tr("The message could not be saved"), &error),
         };
         let _ = this.update(cx, |this, cx| this.show_message(question, cx));
     }
-    let answer = match db
-        .add_message(chat_id, Role::Assistant, String::new(), Status::Streaming)
-        .await
-    {
-        Ok(m) => m,
-        Err(error) => return failed("The reply could not be saved", &error),
+    let new = unfinished.is_none();
+    let answer = match unfinished {
+        Some(message) => message,
+        None => match db
+            .add_message(chat_id, Role::Assistant, String::new(), Status::Streaming)
+            .await
+        {
+            Ok(m) => m,
+            Err(error) => return failed(tr("The reply could not be saved"), &error),
+        },
     };
-    let answer_id = answer.id;
     let _ = this.update(cx, |this, cx| {
         if let Some(reply) = &mut this.chats.reply {
-            reply.message_id = Some(answer_id);
+            reply.began_len = text_len(&answer);
+            reply.written = Some(answer.clone());
             reply.phase = if model_id.is_some() {
                 Phase::Loading
             } else {
                 Phase::Waiting
             };
         }
-        this.show_message(answer, cx);
+        if new {
+            this.show_message(answer, cx);
+        }
         // The new way is in place now, beside the ones set aside.
         if from_seq.is_some() {
             this.load_forks(chat_id, cx);
@@ -3450,15 +3919,22 @@ async fn run_reply(
         .unwrap_or_default();
     let messages = match db.messages(chat_id).await {
         Ok(messages) => messages,
-        Err(error) => return failed("The chat could not be read", &error),
+        Err(error) => return failed(tr("The chat could not be read"), &error),
     };
+    let _ = this.update(cx, |this, _| {
+        if let Some(reply) = &mut this.chats.reply {
+            // More than the question and its answer.
+            reply.has_older = messages.len() > 2;
+        }
+    });
 
-    let (model_id, sampling, launch) = match engine {
+    let (model_id, style, thinking, launch) = match engine {
         Engine::Local {
             model_id,
-            sampling,
+            style,
+            thinking,
             launch,
-        } => (model_id, sampling, launch),
+        } => (model_id, style, thinking, launch),
         Engine::Remote {
             base,
             model,
@@ -3470,11 +3946,11 @@ async fn run_reply(
                 Ok(key) => key,
                 Err(problem) => return Outcome::Failed(Some(problem)),
             };
-            let start = messages
-                .iter()
-                .position(|m| context_from.is_none_or(|seq| m.seq >= seq))
-                .unwrap_or(messages.len());
-            let history = history(instructions.as_deref(), &messages[start..], &Images::new());
+            let (earlier, sent) = messages.split_at(position_of(&messages, context_from));
+            let room = runtime::asks_room(LEAST_REMOTE_CONTEXT);
+            let asks = runtime::earlier_asks(&asks_in(earlier), room);
+            let system = combined_instructions(instructions.as_deref(), asks.as_deref());
+            let history = history(system.as_deref(), sent, &Images::new());
             let remote = runtime::RemoteModel { base, key, model };
             let (sender, deltas) = futures::channel::mpsc::unbounded();
             let Ok(done) = this.update(cx, |this, _| {
@@ -3500,6 +3976,7 @@ async fn run_reply(
     if cancel.is_cancelled() {
         return Outcome::Cancelled;
     }
+    set_phase(this, cx, Phase::Preparing);
     let images = match read_images(this, cx, &messages, context_from).await {
         Ok(images) => images,
         Err(outcome) => return outcome,
@@ -3509,18 +3986,9 @@ async fn run_reply(
         instructions: instructions.as_deref(),
         messages: &messages,
         images: &images,
-    };
-    let history = match fit_context(
-        this,
-        cx,
-        &db,
-        sent,
         context_from,
-        sampling.thinking,
-        &cancel,
-    )
-    .await
-    {
+    };
+    let history = match fit_context(this, cx, db, sent, thinking, &cancel).await {
         Ok(history) => history,
         Err(outcome) => return outcome,
     };
@@ -3532,11 +4000,18 @@ async fn run_reply(
 
     let (sender, deltas) = futures::channel::mpsc::unbounded();
     let Ok(Some(done)) = this.update(cx, |this, _| match &this.chats.server {
-        ServerState::Ready { server, .. } => Some(runtime::reply(
+        ServerState::Ready {
+            server,
+            temperature,
+            ..
+        } => Some(runtime::reply(
             &this.net,
             server,
             &history,
-            sampling,
+            Sampling {
+                temperature: temperature_for(style, *temperature),
+                thinking,
+            },
             move |delta| {
                 let _ = sender.unbounded_send(delta);
             },
@@ -3544,9 +4019,17 @@ async fn run_reply(
         )),
         _ => None,
     }) else {
-        return Outcome::Failed(Some("The runtime stopped before it could answer.".into()));
+        return Outcome::Failed(Some(tr("llama.cpp stopped before it could answer.").into()));
     };
     stream_reply(this, cx, done, deltas).await
+}
+
+/// Balanced is the model as its author meant it, when the file says so.
+fn temperature_for(style: Style, authors: Option<f64>) -> f64 {
+    match (style, authors) {
+        (Style::Balanced, Some(authors)) => authors,
+        _ => style.temperature(),
+    }
 }
 
 /// Shows the reply as it streams in, and what its end means.
@@ -3557,11 +4040,17 @@ async fn stream_reply(
     mut deltas: futures::channel::mpsc::UnboundedReceiver<Delta>,
 ) -> Outcome {
     let drain = async {
+        let mut last = Instant::now() - STREAM_REDRAW;
         while let Some(first) = deltas.next().await {
+            // What arrives in the meantime goes into the same redraw.
+            if let Some(wait) = STREAM_REDRAW.checked_sub(last.elapsed()) {
+                cx.background_executor().timer(wait).await;
+            }
             let mut batch = vec![first];
             while let Ok(more) = deltas.try_recv() {
                 batch.push(more);
             }
+            last = Instant::now();
             let _ = this.update(cx, |this, cx| this.apply_deltas(batch, cx));
         }
     };
@@ -3573,27 +4062,68 @@ async fn stream_reply(
             | ChatError::Remote(net::RemoteError::Cancelled),
         ) => Outcome::Cancelled,
         Err(ChatError::Remote(error)) if error.is_unauthorized() => Outcome::Failed(Some(
-            "The server refused the key. Remove the server in Settings > Remote servers and \
-             add it again with a working key."
+            tr("The server refused the key. Enter a working one in Settings > Remote servers.")
                 .into(),
         )),
         Err(ChatError::Remote(net::RemoteError::Offline)) => Outcome::Failed(Some(
-            "Work offline is on, so nothing is sent to the server. Turn it off in Settings > \
-             Network to use remote models."
-                .into(),
+            tr(
+                "Work offline is on, so nothing is sent to the server. Turn it off in Settings > \
+                 Network to use remote models.",
+            )
+            .into(),
         )),
         Err(ChatError::Local(LocalError::Status { body, .. }))
             if body.contains("exceed_context_size_error") =>
         {
             Outcome::Failed(Some(
-                "The chat no longer fits the model's context. Start a new chat, or choose a \
-                 longer context in Settings > Models."
-                    .into(),
+                tr(
+                    "The chat no longer fits the model's context. Start a new chat, or choose a \
+                     longer context in Settings > Models.",
+                )
+                .into(),
             ))
         }
         Err(error) => Outcome::Failed(Some(
             format!("{}.", format::sentence(&error.to_string())).into(),
         )),
+    }
+}
+
+/// Adds a piece to `written`, and says what the model is doing now.
+fn add_delta(written: &mut Message, delta: Delta, phase: Phase) -> Phase {
+    match delta {
+        Delta::Reading {
+            done,
+            total,
+            cached,
+        } => {
+            let new = total - cached;
+            if new < READING_SHOWN || !matches!(phase, Phase::Preparing | Phase::Reading(_)) {
+                return phase;
+            }
+            let percent = u64::from(done.saturating_sub(cached)) * 100 / u64::from(new);
+            Phase::Reading(u8::try_from(percent).unwrap_or(100))
+        }
+        Delta::Reasoning(text) => {
+            written.reasoning.get_or_insert_default().push_str(&text);
+            Phase::Thinking
+        }
+        Delta::Content(text) => {
+            written.content.push_str(&text);
+            Phase::Writing
+        }
+    }
+}
+
+/// Brings `shown`, which holds the beginning of `written` or all of it, up to it.
+fn show_written(shown: &mut Message, written: &Message) {
+    let catch_up = |shown: &mut String, written: &str| match written.get(shown.len()..) {
+        Some(rest) => shown.push_str(rest),
+        None => written.clone_into(shown),
+    };
+    catch_up(&mut shown.content, &written.content);
+    if let Some(reasoning) = &written.reasoning {
+        catch_up(shown.reasoning.get_or_insert_default(), reasoning);
     }
 }
 
@@ -3606,9 +4136,14 @@ struct Sent<'a> {
     messages: &'a [Message],
     /// The images to send, by file; empty when the model does not read images.
     images: &'a Images,
+    /// Where it started when it was last sent.
+    context_from: Option<i64>,
 }
 
 type Images = HashMap<String, Arc<[u8]>>;
+
+/// A remote server does not say how long its model's context is; any in use has this much.
+const LEAST_REMOTE_CONTEXT: u32 = 4096;
 
 /// The images of the messages that may be sent, read off the UI thread. None when the
 /// loaded model does not read images; an image of the newest message that cannot be read
@@ -3645,9 +4180,11 @@ async fn read_images(
     if !reads {
         if wanted.iter().any(|(_, newest)| *newest) {
             return Err(Outcome::Failed(Some(
-                "The runtime could not load this model's image support, so it reads text \
-                 only. Edit the message and remove the images, or choose another model."
-                    .into(),
+                tr(
+                    "llama.cpp could not load this model's image support, so it reads text only. \
+                     Edit the message and remove the images, or choose another model.",
+                )
+                .into(),
             )));
         }
         return Ok(Images::new());
@@ -3666,9 +4203,11 @@ async fn read_images(
                     }
                     None if newest => {
                         return Err(Outcome::Failed(Some(
-                            "An image of this message is missing from the data folder. Edit \
-                             the message and attach it again."
-                                .into(),
+                            tr(
+                                "An image of this message is missing from the data folder. Edit \
+                                 the message and attach it again.",
+                            )
+                            .into(),
                         )));
                     }
                     None => {}
@@ -3688,7 +4227,6 @@ async fn fit_context(
     cx: &mut gpui::AsyncApp,
     db: &store::Db,
     sent: Sent<'_>,
-    saved_from: Option<i64>,
     thinking: ThinkingArg,
     cancel: &Cancel,
 ) -> Result<Vec<runtime::Message>, Outcome> {
@@ -3697,32 +4235,30 @@ async fn fit_context(
         instructions,
         messages,
         images,
+        context_from: saved_from,
     } = sent;
     let mut from = saved_from;
+    let Ok(Some(context)) = this.update(cx, |this, _| match &this.chats.server {
+        ServerState::Ready { context, .. } => Some(*context),
+        _ => None,
+    }) else {
+        return Err(Outcome::Failed(Some(
+            tr("llama.cpp stopped before it could answer.").into(),
+        )));
+    };
+    let mut with_asks = true;
     // A few rounds: the first trim is an estimate from the count, the next one checks it.
-    for _ in 0..4 {
-        let start = messages
-            .iter()
-            .position(|m| from.is_none_or(|seq| m.seq >= seq))
-            .unwrap_or(messages.len());
-        let history = history(instructions, &messages[start..], images);
-        let Ok(Some((count, context))) = this.update(cx, |this, _| match &this.chats.server {
-            ServerState::Ready {
-                server, context, ..
-            } => Some((
-                runtime::count_tokens(&this.net, server, &history, cancel),
-                *context,
-            )),
-            _ => None,
-        }) else {
-            return Ok(history);
+    for _ in 0..6 {
+        let start = position_of(messages, from);
+        let asks = if with_asks {
+            asks_that_fit(this, cx, &messages[..start], context, cancel).await?
+        } else {
+            None
         };
-        let tokens = match count.await {
-            Ok(tokens) => tokens,
-            Err(ChatError::Local(LocalError::Cancelled)) => return Err(Outcome::Cancelled),
-            // Counting helps but is not needed: the runtime refuses a conversation that does
-            // not fit, and the reply says so.
-            Err(_) => return Ok(history),
+        let system = combined_instructions(instructions, asks.as_deref());
+        let history = history(system.as_deref(), &messages[start..], images);
+        let Some(tokens) = count(this, cx, &history, cancel).await? else {
+            return Ok(history);
         };
         let room = context.saturating_sub(runtime::reply_room(context, thinking));
         if tokens <= room {
@@ -3740,8 +4276,11 @@ async fn fit_context(
                     this.forget_readings(move |chat, _| chat == chat_id, cx);
                 }
                 this.chats.context_used = Some((chat_id, tokens, context));
-                // The divider moves above the first message still sent.
-                if from != saved_from
+                let left_out = (start > 0 && asks.is_none()).then_some(chat_id);
+                let line_changed = from != saved_from || this.chats.asks_left_out != left_out;
+                this.chats.asks_left_out = left_out;
+                // The line moves above the first message still sent, or says something else.
+                if line_changed
                     && this.chats.current == Some(chat_id)
                     && let Some(ix) = this.chats.messages.iter().position(|m| Some(m.seq) == from)
                 {
@@ -3763,25 +4302,106 @@ async fn fit_context(
             })
             .collect();
         let turns: Vec<runtime::Turn> = kept.iter().map(|(_, turn)| *turn).collect();
-        let fixed = instructions.map_or(0, str::len);
+        let fixed = system.as_deref().map_or(0, str::len);
         match runtime::trim_point(&turns, fixed, tokens, room) {
             Some(ix) if ix > 0 => from = Some(kept[ix].0),
+            // The newest message may fit without the earlier ones quoted before it.
+            _ if with_asks && start > 0 => with_asks = false,
             _ => break,
         }
     }
-    let context = this
-        .update(cx, |this, _| match &this.chats.server {
-            ServerState::Ready { context, .. } => format::tokens(*context),
-            _ => "its".to_owned(),
-        })
-        .unwrap_or_else(|_| "its".to_owned());
+    let context = format::tokens(context);
+    if messages.last().is_some_and(|m| m.role == Role::Assistant) {
+        return Err(Outcome::Failed(Some(
+            tr!(
+                "The model's context of {context} tokens has no room for the rest of this reply. \
+                 Choose a longer context in Settings > Models.",
+                context
+            )
+            .into(),
+        )));
+    }
     Err(Outcome::Failed(Some(
-        format!(
+        tr!(
             "This message is too long for the model's context of {context} tokens, with room \
-             left for the reply. Shorten it, or choose a longer context in Settings > Models."
+             left for the reply. Shorten it, or choose a longer context in Settings > Models.",
+            context
         )
         .into(),
     )))
+}
+
+/// The index of the first message that is sent.
+fn position_of(messages: &[Message], from: Option<i64>) -> usize {
+    messages
+        .iter()
+        .position(|m| from.is_none_or(|seq| m.seq >= seq))
+        .unwrap_or(messages.len())
+}
+
+/// The tokens `history` takes. `None` when it cannot be counted: counting helps but is not
+/// needed, as the runtime refuses a conversation that does not fit, and the reply says so.
+async fn count(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    history: &[runtime::Message],
+    cancel: &Cancel,
+) -> Result<Option<u32>, Outcome> {
+    let Ok(Some(counted)) = this.update(cx, |this, _| match &this.chats.server {
+        ServerState::Ready { server, .. } => {
+            Some(runtime::count_tokens(&this.net, server, history, cancel))
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    match counted.await {
+        Ok(tokens) => Ok(Some(tokens)),
+        Err(ChatError::Local(LocalError::Cancelled)) => Err(Outcome::Cancelled),
+        Err(_) => Ok(None),
+    }
+}
+
+/// What the user wrote in `earlier`, the messages that are not sent, in at most a tenth of
+/// the context (ADR 0023). The same messages always give the same text.
+async fn asks_that_fit(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    earlier: &[Message],
+    context: u32,
+    cancel: &Cancel,
+) -> Result<Option<String>, Outcome> {
+    let asks = asks_in(earlier);
+    let Some(text) = runtime::earlier_asks(&asks, runtime::asks_room(context)) else {
+        return Ok(None);
+    };
+    let message = runtime::Message::text(runtime::Role::User, text.clone());
+    let limit = context / 10;
+    match count(this, cx, &[message], cancel).await? {
+        // Digits or a rare script take more tokens than their length says.
+        Some(tokens) if tokens > limit => {
+            let room = text.len() as u64 * u64::from(limit) / u64::from(tokens);
+            Ok(runtime::earlier_asks(&asks, room as usize))
+        }
+        _ => Ok(Some(text)),
+    }
+}
+
+fn asks_in(messages: &[Message]) -> Vec<&str> {
+    messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.content.as_str())
+        .collect()
+}
+
+fn set_phase(this: &Weak, cx: &mut gpui::AsyncApp, phase: Phase) {
+    let _ = this.update(cx, |this, cx| {
+        if let Some(reply) = &mut this.chats.reply {
+            reply.phase = phase;
+        }
+        cx.notify();
+    });
 }
 
 fn runtime_role(role: Role) -> runtime::Role {
@@ -3812,12 +4432,15 @@ fn memory_text(devices: &[DeviceUsage], gpus: &[Gpu]) -> Option<String> {
     }
     match (card, system) {
         (0, 0) => None,
-        (0, system) => Some(format!("{} of memory", format::bytes(system))),
-        (card, 0) => Some(format!("{} on the graphics card", format::bytes(card))),
-        (card, system) => Some(format!(
-            "{} on the graphics card and {} of memory",
-            format::bytes(card),
-            format::bytes(system)
+        (0, system) => Some(tr!("{memory} of memory", memory = format::bytes(system))),
+        (card, 0) => Some(tr!(
+            "{card} on the graphics card",
+            card = format::bytes(card)
+        )),
+        (card, system) => Some(tr!(
+            "{card} on the graphics card and {memory} of memory",
+            card = format::bytes(card),
+            memory = format::bytes(system)
         )),
     }
 }
@@ -3843,22 +4466,25 @@ async fn ensure_server(
             } if *loading == model_id => Ok(Some(done.clone())),
             // The runtime is measuring a model's speed (ADR 0015).
             _ if this.measuring().is_some() => Err(Outcome::Failed(Some(
-                "My models is measuring a model's speed. Send again when it is done, or stop \
-                 it there."
-                    .into(),
+                tr(
+                    "My models is measuring a model's speed. Send again when it is done, or stop \
+                     it there.",
+                )
+                .into(),
             ))),
             // A reply to the local API runs on another model; it is not cut off (ADR 0012).
             ServerState::Ready {
                 model_id: running, ..
             } if this.api.leases > 0 => {
                 let name = this.usable_models().find(|m| m.id == *running).map_or_else(
-                    || "another model".to_owned(),
+                    || tr("another model").to_owned(),
                     |m| m.display_name().to_owned(),
                 );
                 Err(Outcome::Failed(Some(
-                    format!(
-                        "The local API is answering with {name}. Send again when it is done, \
-                         or switch this chat to {name}."
+                    tr!(
+                        "The local API is answering with {name}. Send again when it is done, or \
+                         switch this chat to {name}.",
+                        name
                     )
                     .into(),
                 )))
@@ -3936,6 +4562,13 @@ async fn load(
         }
     }
     let (context, cpu_only) = (launch.context, launch.cpu_only);
+    let model = launch.model.clone();
+    let temperature = cx.background_executor().spawn(async move {
+        let file = std::fs::File::open(model).ok()?;
+        gguf::Header::read(std::io::BufReader::new(file))
+            .ok()?
+            .temperature()
+    });
     let wants_helper = launch.helper.is_some();
     let Ok(start) = this.update(cx, |this, _| {
         (this.chats.server_generation == generation && !cancel.is_cancelled())
@@ -3947,6 +4580,7 @@ async fn load(
         return StartEnd::Cancelled;
     };
     let result = start.await;
+    let temperature = temperature.await;
     let mut exited_watch = None;
     let end = this.update(cx, |this, cx| {
         let current = this.chats.server_generation == generation;
@@ -3960,6 +4594,7 @@ async fn load(
                     fell_back: server.on_processor() && !cpu_only,
                     server,
                     context,
+                    temperature,
                 };
                 // A load nobody sends to unloads like a model nobody talks to.
                 this.stop_when_idle(cx);
@@ -4011,6 +4646,40 @@ async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_keeps_growing_while_its_chat_is_off_the_screen() {
+        let mut written = Message {
+            id: 1,
+            chat_id: 1,
+            seq: 1,
+            role: Role::Assistant,
+            content: "Saved text".into(),
+            reasoning: None,
+            status: Status::Cancelled,
+            tokens_per_second: None,
+            created_at: 0,
+            images: Vec::new(),
+        };
+        // The chat was opened again and shows what was saved so far.
+        let mut shown = written.clone();
+        let phase = add_delta(&mut written, Delta::Reasoning("Да".into()), Phase::Loading);
+        assert_eq!(phase, Phase::Thinking);
+        let phase = add_delta(&mut written, Delta::Content(", ещё".into()), phase);
+        assert_eq!(phase, Phase::Writing);
+        show_written(&mut shown, &written);
+        assert_eq!(shown.content, "Saved text, ещё");
+        assert_eq!(shown.reasoning.as_deref(), Some("Да"));
+        show_written(&mut shown, &written);
+        assert_eq!(shown, written);
+    }
+
+    #[test]
+    fn only_balanced_follows_the_models_author() {
+        assert_eq!(temperature_for(Style::Balanced, Some(0.3)), 0.3);
+        assert_eq!(temperature_for(Style::Balanced, None), 0.7);
+        assert_eq!(temperature_for(Style::Precise, Some(1.0)), 0.2);
+    }
 
     #[test]
     fn memory_is_one_pool_unless_the_card_has_its_own() {

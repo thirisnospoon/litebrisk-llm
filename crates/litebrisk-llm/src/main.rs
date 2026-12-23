@@ -21,6 +21,7 @@ mod remote_page;
 mod report_page;
 mod runtime_page;
 mod shell;
+mod text;
 mod text_area;
 mod theme;
 mod updates;
@@ -30,55 +31,61 @@ use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
     actions, px, size,
 };
-use store::{DataFolder, Db, Environment, FolderLock, LockError, Settings};
+use store::{DataFolder, Db, Environment, FolderLock, Language, LockError, Settings};
 
 use crate::shell::{Failure, Shell, Started, StartupError};
+use crate::text::tr;
 
 actions!(
     shell,
     [
         OpenSettings,
         NewChat,
+        Rename,
         FindChats,
+        ShowChats,
+        ShowModels,
+        ShowDiscover,
         FocusNext,
         FocusPrevious,
         Escape
     ]
 );
 
-const FOLDER_PROBLEM: &str = "Litebrisk LLM cannot open its data folder";
-const FOLDER_HINT: &str = "Nothing was changed. Fix the problem above, for example by connecting \
-     the drive that holds the folder, and start Litebrisk LLM again.";
-
 /// Finds the data folder, takes it for this copy of the app, reads the settings and opens
 /// the database. All of it is local and quick, and the window cannot be drawn in the right
 /// theme without the settings, so this runs before the window opens.
 fn start() -> Result<Started, Failure> {
+    text::use_language(Language::System);
     let folder_failure = |message: String| Failure {
-        title: FOLDER_PROBLEM,
+        title: tr("Litebrisk LLM cannot open its data folder"),
         message: format!("{}.", format::sentence(&message)).into(),
-        hint: FOLDER_HINT,
+        hint: tr(
+            "Nothing was changed. Fix the problem above, for example by connecting the drive \
+             that holds the folder, and start Litebrisk LLM again.",
+        ),
     };
     let folder =
         DataFolder::resolve(&Environment::current()).map_err(|e| folder_failure(e.to_string()))?;
     let lock = acquire_lock(&folder).map_err(|e| match e {
         LockError::InUse => Failure {
-            title: "Litebrisk LLM is already running",
-            message: format!(
-                "Another window of Litebrisk LLM is using the data folder {}.",
-                folder.root().display()
+            title: tr("Litebrisk LLM is already running"),
+            message: tr!(
+                "Another window of Litebrisk LLM is using the data folder {folder}.",
+                folder = folder.root().display()
             )
             .into(),
-            hint: "Switch to that window, or close it and start Litebrisk LLM again.",
+            hint: tr("Switch to that window, or close it and start Litebrisk LLM again."),
         },
         LockError::Io(_) => folder_failure(e.to_string()),
     })?;
     let loaded =
         Settings::load(&folder.settings_file()).map_err(|e| folder_failure(e.to_string()))?;
+    text::use_language(loaded.settings.language);
     let db = Db::open(&folder.database_file()).map_err(|e| Failure {
-        title: "Litebrisk LLM cannot open its database",
+        title: tr("Litebrisk LLM cannot open its database"),
         message: format!("{}.", format::sentence(&e.to_string())).into(),
-        hint: "Nothing was changed. The database is app.sqlite3 in the data folder.",
+        hint: tr("Nothing was changed. The database is app.sqlite3 in the data folder."),
     })?;
     Ok(Started {
         notice: loaded.problem.map(|p| p.to_string().into()),
@@ -123,7 +130,11 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new("ctrl-,", OpenSettings, None),
                 KeyBinding::new("ctrl-n", NewChat, None),
+                KeyBinding::new("f2", Rename, None),
                 KeyBinding::new("ctrl-k", FindChats, None),
+                KeyBinding::new("ctrl-1", ShowChats, None),
+                KeyBinding::new("ctrl-2", ShowModels, None),
+                KeyBinding::new("ctrl-3", ShowDiscover, None),
                 KeyBinding::new("tab", FocusNext, None),
                 KeyBinding::new("shift-tab", FocusPrevious, None),
                 KeyBinding::new("escape", Escape, None),
@@ -132,6 +143,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(480.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Litebrisk LLM".into()),
                     ..Default::default()

@@ -11,6 +11,7 @@ use gpui::{
 use store::{Chat, Project};
 
 use crate::shell::{Shell, secondary};
+use crate::text::{count, tr};
 use crate::text_area::{Submitted, TextArea};
 use crate::theme::Theme;
 use crate::widgets::{
@@ -79,17 +80,23 @@ pub(crate) enum SideRow {
     Chat(i64, bool),
 }
 
-/// The side panel's rows: each project with its chats when it is open, then the chats in
-/// no project. A chat whose project is gone is listed with the others.
+/// The side panel's rows: the pinned chats, each project with its chats when it is open, then
+/// the chats in no project. A chat whose project is gone is listed with the others.
 fn side_rows(projects: &[Project], expanded: &HashSet<i64>, chats: &[Chat]) -> Vec<SideRow> {
     let mut rows = Vec::with_capacity(projects.len() + chats.len());
+    rows.extend(
+        chats
+            .iter()
+            .filter(|c| c.pinned)
+            .map(|c| SideRow::Chat(c.id, false)),
+    );
     for project in projects {
         rows.push(SideRow::Project(project.id));
         if expanded.contains(&project.id) {
             rows.extend(
                 chats
                     .iter()
-                    .filter(|c| c.project_id == Some(project.id))
+                    .filter(|c| !c.pinned && c.project_id == Some(project.id))
                     .map(|c| SideRow::Chat(c.id, true)),
             );
         }
@@ -98,7 +105,7 @@ fn side_rows(projects: &[Project], expanded: &HashSet<i64>, chats: &[Chat]) -> V
     rows.extend(
         chats
             .iter()
-            .filter(|c| c.project_id.is_none_or(|p| !known.contains(&p)))
+            .filter(|c| !c.pinned && c.project_id.is_none_or(|p| !known.contains(&p)))
             .map(|c| SideRow::Chat(c.id, false)),
     );
     rows
@@ -124,7 +131,7 @@ impl Shell {
                     Ok(list) => this.projects.list = list,
                     Err(error) => {
                         this.projects.problem =
-                            Some(format!("The projects could not be read: {error}.").into());
+                            Some(tr!("The projects could not be read: {error}.", error).into());
                     }
                 }
                 cx.notify();
@@ -197,7 +204,7 @@ impl Shell {
     }
 
     pub(crate) fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let created = self.db.create_project("New project", None);
+        let created = self.db.create_project(tr("New project"), None);
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let result = created.await;
@@ -212,7 +219,7 @@ impl Shell {
                     }
                     Err(error) => {
                         this.projects.problem =
-                            Some(format!("The project could not be created: {error}.").into());
+                            Some(tr!("The project could not be created: {error}.", error).into());
                         cx.notify();
                     }
                 });
@@ -221,7 +228,7 @@ impl Shell {
         .detach();
     }
 
-    fn start_project_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_project_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.open.and_then(|id| self.project(id)) else {
             return;
         };
@@ -259,7 +266,7 @@ impl Shell {
                     }
                     Err(error) => {
                         this.projects.problem =
-                            Some(format!("The project could not be renamed: {error}.").into());
+                            Some(tr!("The project could not be renamed: {error}.", error).into());
                     }
                 }
                 cx.notify();
@@ -286,14 +293,29 @@ impl Shell {
                         this.projects.problem = None;
                     }
                     Err(error) => {
-                        this.projects.problem =
-                            Some(format!("The instructions could not be saved: {error}.").into());
+                        this.projects.problem = Some(
+                            tr!("The instructions could not be saved: {error}.", error).into(),
+                        );
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Returns whether the menu was open.
+    pub(crate) fn close_project_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !std::mem::take(&mut self.projects.model_menu) {
+            return false;
+        }
+        window.focus(self.projects.instructions.read(cx).focus_handle());
+        cx.notify();
+        true
     }
 
     fn set_project_model(&mut self, id: i64, model: Option<i64>, cx: &mut Context<Self>) {
@@ -306,7 +328,7 @@ impl Shell {
             if let Err(error) = saved.await {
                 let _ = this.update(cx, |this, cx| {
                     this.projects.problem =
-                        Some(format!("The model could not be saved: {error}.").into());
+                        Some(tr!("The model could not be saved: {error}.", error).into());
                     cx.notify();
                 });
             }
@@ -331,7 +353,7 @@ impl Shell {
                     }
                     Err(error) => {
                         this.projects.problem =
-                            Some(format!("The project could not be deleted: {error}.").into());
+                            Some(tr!("The project could not be deleted: {error}.", error).into());
                     }
                 }
                 cx.notify();
@@ -351,7 +373,7 @@ impl Shell {
             if let Err(error) = saved.await {
                 let _ = this.update(cx, |this, cx| {
                     this.projects.problem =
-                        Some(format!("The chat could not be moved: {error}.").into());
+                        Some(tr!("The chat could not be moved: {error}.", error).into());
                     // The list on screen goes back to what the database holds.
                     this.load_chats(cx);
                     cx.notify();
@@ -374,7 +396,7 @@ impl Shell {
             .iter()
             .find(|c| c.id == chat_id)
             .and_then(|c| c.model_id);
-        let created = self.db.create_project("New project", model);
+        let created = self.db.create_project(tr("New project"), model);
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let result = created.await;
@@ -390,7 +412,7 @@ impl Shell {
                     }
                     Err(error) => {
                         this.projects.problem =
-                            Some(format!("The project could not be created: {error}.").into());
+                            Some(tr!("The project could not be created: {error}.", error).into());
                         cx.notify();
                     }
                 });
@@ -414,7 +436,7 @@ impl Shell {
                 menu_item(
                     ("chat-move", to as u64),
                     Some("folder"),
-                    format!("Move to {}", p.name),
+                    tr!("Move to {name}", name = p.name),
                     &t,
                     cx.listener(move |this, _, _, cx| {
                         this.close_chat_menu(cx);
@@ -428,7 +450,7 @@ impl Shell {
             menu_item(
                 "chat-move-new",
                 Some("plus"),
-                "Move to a new project",
+                tr("Move to a new project"),
                 &t,
                 cx.listener(move |this, _, window, cx| {
                     this.close_chat_menu(cx);
@@ -442,7 +464,7 @@ impl Shell {
                 menu_item(
                     "chat-move-out",
                     Some("x"),
-                    format!("Remove from {}", project.name),
+                    tr!("Remove from {name}", name = project.name),
                     &t,
                     cx.listener(move |this, _, _, cx| {
                         this.close_chat_menu(cx);
@@ -504,6 +526,8 @@ impl Shell {
 
         let title: AnyElement = match &self.projects.renaming {
             Some((field, _)) => div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .px(px(8.))
                 .py(px(4.))
@@ -530,7 +554,7 @@ impl Shell {
                 .child(icon_button(
                     "project-rename",
                     "pencil",
-                    "Rename project",
+                    tr("Rename project"),
                     &t,
                     cx.listener(|this, _, window, cx| this.start_project_rename(window, cx)),
                 ))
@@ -541,7 +565,7 @@ impl Shell {
             .model_id
             .and_then(|m| self.usable_models().find(|x| x.id == m))
             .map_or_else(
-                || "The one the last chat used".to_owned(),
+                || tr("The one the last chat used").to_owned(),
                 |m| m.display_name().to_owned(),
             );
         let mut model_items: Vec<AnyElement> = vec![
@@ -552,7 +576,7 @@ impl Shell {
                 } else {
                     "box"
                 }),
-                "The one the last chat used",
+                tr("The one the last chat used"),
                 &t,
                 cx.listener(move |this, _, _, cx| this.set_project_model(id, None, cx)),
             )
@@ -585,14 +609,16 @@ impl Shell {
                 Some("chevron-down"),
                 model_name,
                 &t,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.projects.model_menu = !this.projects.model_menu;
+                    window.focus(&this.menu_focus);
                     cx.notify();
                 }),
             ))
             .when(self.projects.model_menu, |d| {
                 d.child(popover(
                     Opens::Up,
+                    &self.menu_focus,
                     menu(&t, 280., model_items),
                     cx.listener(|this, _, _, cx| {
                         this.projects.model_menu = false;
@@ -627,23 +653,24 @@ impl Shell {
                 .child(secondary(
                     &t,
                     match chats.len() {
-                        0 => "Delete this project?".to_owned(),
-                        1 => "Delete this project? Its chat stays, outside any project.".to_owned(),
-                        n => {
-                            format!("Delete this project? Its {n} chats stay, outside any project.")
-                        }
+                        0 => tr("Delete this project?").to_owned(),
+                        n => count!(
+                            n,
+                            "Delete this project? Its chat stays, outside any project.",
+                            "Delete this project? Its {n} chats stay, outside any project."
+                        ),
                     },
                 ))
                 .child(button(
                     "project-delete-confirm",
-                    "Delete",
+                    tr("Delete"),
                     ButtonKind::Danger,
                     &t,
                     cx.listener(move |this, _, _, cx| this.delete_project(id, cx)),
                 ))
                 .child(button(
                     "project-delete-keep",
-                    "Keep",
+                    tr("Keep"),
                     ButtonKind::Secondary,
                     &t,
                     cx.listener(|this, _, _, cx| {
@@ -658,7 +685,7 @@ impl Shell {
                 .child(text_button(
                     "project-delete",
                     Some("trash-2"),
-                    "Delete project",
+                    tr("Delete project"),
                     &t,
                     cx.listener(|this, _, _, cx| {
                         this.projects.confirm_delete = true;
@@ -690,7 +717,7 @@ impl Shell {
                     .child(div().flex_1().min_w_0().child(title))
                     .child(button(
                         "project-new-chat",
-                        "New chat",
+                        tr("New chat"),
                         ButtonKind::Primary,
                         &t,
                         cx.listener(move |this, _, window, cx| {
@@ -704,14 +731,18 @@ impl Shell {
                     .clone()
                     .map(|p| div().text_size(px(12.)).text_color(t.error).child(p)),
             )
-            .child(section("Instructions for every chat in this project"))
+            .child(section(tr("Instructions for every chat in this project")))
             .child(secondary(
                 &t,
-                "Sent before each chat's own instructions. Use them for what the chats share: \
-                 a role, a language, background the model should know.",
+                tr(
+                    "Sent before each chat's own instructions. Use them for what the chats \
+                     share: a role, a language, background the model should know.",
+                ),
             ))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(6.))
@@ -724,20 +755,22 @@ impl Shell {
             )
             .child(div().flex().child(button(
                 "project-instructions-save",
-                "Save instructions",
+                tr("Save instructions"),
                 ButtonKind::Secondary,
                 &t,
                 cx.listener(|this, _, _, cx| this.save_project_instructions(cx)),
             )))
-            .child(section("Model for new chats"))
+            .child(section(tr("Model for new chats")))
             .child(model_picker)
-            .child(section("Chats"))
+            .child(section(tr("Chats")))
             .map(|d| {
                 if chats.is_empty() {
                     d.child(secondary(
                         &t,
-                        "None yet. New chat starts one here, and Move to in a chat's menu \
-                         brings one in.",
+                        tr(
+                            "None yet. New chat starts one here, and Move to in a chat's menu \
+                             brings one in.",
+                        ),
                     ))
                 } else {
                     d.children(chat_rows)
@@ -781,6 +814,7 @@ mod tests {
             context_from: None,
             project_id,
             remote_model_id: None,
+            pinned: false,
             created_at: 0,
             updated_at: 0,
         }
@@ -814,6 +848,22 @@ mod tests {
                 SideRow::Project(2),
                 SideRow::Chat(10, false),
                 SideRow::Chat(13, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pinned_chat_is_listed_once_above_everything() {
+        let mut chats = [chat(10, None), chat(11, Some(1)), chat(12, Some(1))];
+        chats[1].pinned = true;
+        let open: HashSet<i64> = [1].into();
+        assert_eq!(
+            side_rows(&[project(1)], &open, &chats),
+            [
+                SideRow::Chat(11, false),
+                SideRow::Project(1),
+                SideRow::Chat(12, true),
+                SideRow::Chat(10, false),
             ]
         );
     }

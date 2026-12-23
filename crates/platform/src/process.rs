@@ -18,8 +18,9 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+    GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    WaitForSingleObject,
 };
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -62,6 +63,17 @@ pub fn memory(pid: u32) -> io::Result<ProcessMemory> {
         private_working_set: counters.PrivateWorkingSetSize as u64,
         private_commit: counters.PrivateUsage as u64,
     })
+}
+
+/// Bytes process `pid` has read from files, pipes and devices since it started. Files mapped
+/// into memory do not count.
+pub fn bytes_read(pid: u32) -> io::Result<u64> {
+    let process = open(pid)?;
+    let mut counters = IO_COUNTERS::default();
+    // SAFETY: `process` is an open handle with query access, and `counters` is a writable
+    // IO_COUNTERS.
+    unsafe { GetProcessIoCounters(process.raw(), &mut counters) }?;
+    Ok(counters.ReadTransferCount)
 }
 
 /// When the system created `child`.
@@ -220,6 +232,14 @@ mod tests {
         let m = memory(std::process::id()).unwrap();
         assert!(m.private_working_set > 0);
         assert!(m.private_working_set <= m.working_set);
+    }
+
+    #[test]
+    fn reading_a_file_is_counted() {
+        let exe = std::env::current_exe().unwrap();
+        let before = bytes_read(std::process::id()).unwrap();
+        let size = std::fs::read(exe).unwrap().len() as u64;
+        assert!(bytes_read(std::process::id()).unwrap() >= before + size);
     }
 
     #[test]

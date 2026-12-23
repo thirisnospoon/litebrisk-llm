@@ -3,7 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::prelude::FluentBuilder;
 use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
 use net::Cancel;
 use runtime::Speed;
@@ -13,7 +12,8 @@ use super::FALLBACK_CONTEXT;
 use crate::chat_page::load_as_given;
 use crate::format;
 use crate::shell::{Shell, secondary};
-use crate::widgets::text_button;
+use crate::text::{decimal, tr};
+use crate::widgets::{ButtonKind, button, text_button, unavailable};
 
 /// The fastest way has to write this much faster than the model's settings before the
 /// panel offers it: less is within what a second run would show.
@@ -42,28 +42,28 @@ impl Way {
 
     fn label(self) -> &'static str {
         match (self.processor, self.helper) {
-            (false, false) => "Graphics card",
-            (true, false) => "Processor only",
-            (false, true) => "Graphics card with helper",
-            (true, true) => "Processor only with helper",
+            (false, false) => tr("Graphics card"),
+            (true, false) => tr("Processor only"),
+            (false, true) => tr("Graphics card with helper"),
+            (true, true) => tr("Processor only with helper"),
         }
     }
 
     fn short(self) -> &'static str {
         match (self.processor, self.helper) {
-            (false, false) => "card",
-            (true, false) => "processor",
-            (false, true) => "card with helper",
-            (true, true) => "processor with helper",
+            (false, false) => tr("card"),
+            (true, false) => tr("processor"),
+            (false, true) => tr("card with helper"),
+            (true, true) => tr("processor with helper"),
         }
     }
 
     fn loading(self) -> &'static str {
         match (self.processor, self.helper) {
-            (false, false) => "Loading it on the graphics card",
-            (true, false) => "Loading it on the processor",
-            (false, true) => "Loading it on the graphics card with its helper",
-            (true, true) => "Loading it on the processor with its helper",
+            (false, false) => tr("Loading it on the graphics card"),
+            (true, false) => tr("Loading it on the processor"),
+            (false, true) => tr("Loading it on the graphics card with its helper"),
+            (true, true) => tr("Loading it on the processor with its helper"),
         }
     }
 }
@@ -144,24 +144,24 @@ fn next_way(
 }
 
 fn trial_text(trial: &SpeedTrial, fastest: bool) -> String {
-    let mut text = format!(
-        "{}: writes {:.1} tok/s, reads {:.0} tok/s, first word after {:.1} s",
-        Way::of(trial).label(),
-        trial.write,
-        trial.read,
-        f64::from(trial.first_word_ms) / 1000.0
+    let mut text = tr!(
+        "{way}: writes {write} tok/s, reads {read} tok/s, first word after {seconds} s",
+        way = Way::of(trial).label(),
+        write = decimal(trial.write, 1),
+        read = decimal(trial.read, 0),
+        seconds = decimal(f64::from(trial.first_word_ms) / 1000.0, 1)
     );
     if let Some(memory) = trial.memory {
         text.push_str(&format!(", {}", format::bytes(memory)));
     }
     if let Some((guessed, kept)) = trial.guesses.filter(|g| g.0 > 0) {
-        text.push_str(&format!(
-            ", {}% of the helper's guesses kept",
-            u64::from(kept) * 100 / u64::from(guessed)
+        text.push_str(&tr!(
+            ", {share}% of the helper's guesses kept",
+            share = u64::from(kept) * 100 / u64::from(guessed)
         ));
     }
     if fastest {
-        text.push_str(" (fastest)");
+        text.push_str(tr(" (fastest)"));
     }
     text
 }
@@ -170,13 +170,13 @@ fn earlier_text(run: &SpeedRun, now: i64) -> String {
     let speeds: Vec<String> = run
         .trials
         .iter()
-        .map(|t| format!("{} {:.1}", Way::of(t).short(), t.write))
+        .map(|t| format!("{} {}", Way::of(t).short(), decimal(t.write, 1)))
         .collect();
-    format!(
-        "{}, {}: {} tok/s",
-        format::ago(now, run.ran_at),
-        run.runtime,
-        speeds.join(", ")
+    tr!(
+        "{when}, {version}: {speeds} tok/s",
+        when = format::ago(now, run.ran_at),
+        version = run.runtime,
+        speeds = speeds.join(", ")
     )
 }
 
@@ -260,7 +260,7 @@ impl Shell {
         }
         if self.replying() {
             self.models.messages.push(
-                "A reply is being written. Find the fastest settings when it is done.".into(),
+                tr("A reply is being written. Find the fastest settings when it is done.").into(),
             );
             cx.notify();
             return;
@@ -271,7 +271,7 @@ impl Shell {
         let Some((mut launch, _)) = self.launch_for(&model) else {
             self.models
                 .messages
-                .push("The runtime is not installed yet.".into());
+                .push(tr("llama.cpp is not installed yet.").into());
             cx.notify();
             return;
         };
@@ -291,7 +291,7 @@ impl Shell {
         self.models.bench = Some(Bench {
             model_id: id,
             cancel: cancel.clone(),
-            step: "Stopping the loaded model".into(),
+            step: tr("Stopping the loaded model").into(),
             done: Vec::new(),
             failed: Vec::new(),
         });
@@ -319,12 +319,13 @@ impl Shell {
                     break;
                 }
                 let result: Result<SpeedTrial, SharedString> = match loaded {
-                    Err(reason) => Err(reason
-                        .unwrap_or_else(|| "the runtime stopped while loading the model.".into())),
+                    Err(reason) => Err(reason.unwrap_or_else(|| {
+                        tr("llama.cpp stopped while loading the model.").into()
+                    })),
                     Ok(()) => {
                         let measuring = this.update(cx, |this, cx| {
                             if let Some(bench) = &mut this.models.bench {
-                                bench.step = "Writing three short replies".into();
+                                bench.step = tr("Writing three short replies").into();
                             }
                             cx.notify();
                             this.chats.slot = None;
@@ -343,18 +344,18 @@ impl Shell {
                             })
                         });
                         match measuring {
-                            Ok(Some((_, true, _, _))) if !way.processor => Err(
-                                "the graphics card could not load it, so it ran on the processor."
-                                    .into(),
-                            ),
+                            Ok(Some((_, true, _, _))) if !way.processor => Err(tr(
+                                "the graphics card could not load it, so it ran on the processor.",
+                            )
+                            .into()),
                             Ok(Some((_, _, false, _))) if way.helper => {
-                                Err("the helper could not be loaded with it.".into())
+                                Err(tr("the helper could not be loaded with it.").into())
                             }
                             Ok(Some((measure, _, _, memory))) => measure
                                 .await
                                 .map(|speed| trial_of(way, speed, memory))
-                                .map_err(|e| format!("the measurement failed: {e}.").into()),
-                            _ => Err("the model was unloaded.".into()),
+                                .map_err(|e| tr!("the measurement failed: {e}.", e).into()),
+                            _ => Err(tr("the model was unloaded.").into()),
                         }
                     }
                 };
@@ -424,7 +425,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(div().text_size(px(12.)).child("Speed"));
+            .child(div().text_size(px(12.)).child(tr("Speed")));
         if let Some(bench) = self.models.bench.as_ref().filter(|b| b.model_id == id) {
             for trial in &bench.done {
                 section = section.child(div().text_size(px(12.)).child(trial_text(trial, false)));
@@ -437,7 +438,7 @@ impl Shell {
                 .child(div().flex().child(text_button(
                     ("speed-stop", id as u64),
                     Some("x"),
-                    "Stop",
+                    tr("Stop"),
                     &t,
                     cx.listener(|this, _, _, cx| {
                         this.stop_measuring();
@@ -466,19 +467,21 @@ impl Shell {
         if let Some(run) = last {
             let when = format::ago(now(), run.ran_at);
             let mut note = if run.runtime.is_empty() {
-                format!(
-                    "Measured {when} at a context of {} tokens.",
-                    format::tokens(run.context)
+                tr!(
+                    "Measured {when} at a context of {context} tokens.",
+                    when,
+                    context = format::tokens(run.context)
                 )
             } else {
-                format!(
-                    "Measured {when} with {} at a context of {} tokens.",
-                    run.runtime,
-                    format::tokens(run.context)
+                tr!(
+                    "Measured {when} with {helper} at a context of {context} tokens.",
+                    when,
+                    helper = run.runtime,
+                    context = format::tokens(run.context)
                 )
             };
             if measured.is_some_and(|m| m.not_kept) {
-                note.push_str(" It could not be saved.");
+                note.push_str(tr(" It could not be saved."));
             }
             section = section.child(secondary(&t, note));
         }
@@ -486,7 +489,7 @@ impl Shell {
             .map(|m| m.runs.iter().skip(1).take(EARLIER_SHOWN).collect())
             .unwrap_or_default();
         if !earlier.is_empty() {
-            section = section.child(secondary(&t, "Earlier runs:"));
+            section = section.child(secondary(&t, tr("Earlier runs:")));
             for run in earlier {
                 section = section.child(secondary(&t, earlier_text(run, now())));
             }
@@ -499,7 +502,7 @@ impl Shell {
             actions = actions.child(text_button(
                 ("speed-use", id as u64),
                 Some("check"),
-                format!("Use {}: it writes faster here", way.short()),
+                tr!("Use {way}: it writes faster here", way = way.short()),
                 &t,
                 cx.listener(move |this, _, _, cx| {
                     this.set_model_overrides(
@@ -522,41 +525,46 @@ impl Shell {
                 }),
             ));
         }
-        let busy = self.models.bench.is_some();
-        actions = actions.child(
-            text_button(
+        let label = if last.is_some() {
+            tr("Run again")
+        } else {
+            tr("Find the fastest settings")
+        };
+        actions = actions.child(if self.models.bench.is_some() {
+            unavailable(
                 ("speed-start", id as u64),
-                Some("gauge"),
-                if last.is_some() {
-                    "Run again"
-                } else {
-                    "Find the fastest settings"
-                },
+                label,
+                tr("Another model is being measured. One at a time."),
+                &t,
+            )
+        } else {
+            button(
+                ("speed-start", id as u64),
+                label,
+                ButtonKind::Secondary,
                 &t,
                 cx.listener(move |this, _, _, cx| this.measure_speed(id, cx)),
             )
-            .when(busy, |b| b.opacity(0.5)),
-        );
+        });
         if last.is_none() {
             let has_card = self.has_gpu || !self.gpus.is_empty();
             let helper = self.helper_pick(model).is_some();
             section = section.child(secondary(
                 &t,
                 match (has_card, helper) {
-                    (true, true) => {
-                        "Loads the model on the graphics card, on the processor, and with its \
-                         helper, and times three short replies each way. Takes a few minutes."
-                    }
-                    (true, false) => {
+                    (true, true) => tr("Loads the model on the graphics card, on the processor, \
+                                        and with its helper, and times three short replies each \
+                                        way. Takes a few minutes."),
+                    (true, false) => tr(
                         "Loads the model on the graphics card and on the processor, and times \
-                         three short replies each way. Takes a few minutes."
-                    }
-                    (false, true) => {
+                         three short replies each way. Takes a few minutes.",
+                    ),
+                    (false, true) => tr(
                         "Loads the model alone and with its helper, and times three short \
-                         replies each way. Takes a few minutes."
-                    }
+                         replies each way. Takes a few minutes.",
+                    ),
                     (false, false) => {
-                        "Loads the model and times three short replies. Takes a minute or two."
+                        tr("Loads the model and times three short replies. Takes a minute or two.")
                     }
                 },
             ));

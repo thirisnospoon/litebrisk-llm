@@ -14,6 +14,7 @@ use store::Model;
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
+use crate::text::{decimal, tr};
 use crate::theme::Theme;
 use crate::widgets::tooltip;
 
@@ -190,15 +191,18 @@ impl Shell {
         let (label, color, reason) = match (&row.fit, &self.runtime) {
             (_, RuntimeState::Checking) => return None,
             (Fit::Pending, RuntimeState::Missing { .. } | RuntimeState::Installing { .. }) => (
-                "? Unknown",
+                tr("? Unknown"),
                 t.text_muted,
-                "Known once llama.cpp, which runs models, is installed: open a chat to install it."
-                    .into(),
+                tr(
+                    "Known once llama.cpp, which runs models, is installed: open a chat to \
+                     install it.",
+                )
+                .into(),
             ),
             (Fit::Pending | Fit::Checking, _) => {
-                return Some(small(t.text_muted, "Checking whether it fits..."));
+                return Some(small(t.text_muted, tr("Checking whether it fits...")));
             }
-            (Fit::Failed(message), _) => ("? Unknown", t.text_muted, message.clone()),
+            (Fit::Failed(message), _) => (tr("? Unknown"), t.text_muted, message.clone()),
             (
                 Fit::Known {
                     estimate,
@@ -262,7 +266,10 @@ pub(crate) fn fit_summary(
                 }),
         )
         .when_some(speed, |d, speed| {
-            d.child(small(t.text_muted, format!("{speed:.0} tok/s measured")))
+            d.child(small(
+                t.text_muted,
+                tr!("{speed} tok/s measured", speed = decimal(speed, 0)),
+            ))
         });
     div()
         .flex()
@@ -276,10 +283,10 @@ pub(crate) fn fit_summary(
 
 pub(crate) fn verdict(v: Verdict, t: &Theme) -> (&'static str, Hsla) {
     match v {
-        Verdict::RunsWell => ("\u{2713} Runs well", t.ok),
-        Verdict::Reduced => ("! Runs with reduced settings", t.warning),
-        Verdict::WillNotFit => ("\u{00d7} Will not fit", t.error),
-        Verdict::Unknown => ("? Unknown", t.text_muted),
+        Verdict::RunsWell => (tr("\u{2713} Runs well"), t.ok),
+        Verdict::Reduced => (tr("! Runs with reduced settings"), t.warning),
+        Verdict::WillNotFit => (tr("\u{00d7} Will not fit"), t.error),
+        Verdict::Unknown => (tr("? Unknown"), t.text_muted),
     }
 }
 
@@ -297,24 +304,25 @@ fn advice(a: &Assessment) -> Option<String> {
     let b = format::bytes;
     match a.reason {
         Reason::Fits { .. } | Reason::OnGpu { .. } => None,
-        Reason::TightNow { available, .. } => Some(format!(
-            "Only {} free now: close other programs before you load it.",
-            b(available)
+        Reason::TightNow { available, .. } => Some(tr!(
+            "Only {free} free now: close other programs before you load it.",
+            free = b(available)
         )),
-        Reason::Split => Some("Part of it runs on the processor, which is slower.".to_owned()),
-        Reason::ShortContext { context } => Some(format!(
-            "Fits with a {}-token context, so it keeps less of the chat in mind.",
-            format::tokens(context)
+        Reason::Split => Some(tr("Part of it runs on the processor, which is slower.").to_owned()),
+        Reason::ShortContext { context } => Some(tr!(
+            "Fits with a {context}-token context, so it keeps less of the chat in mind.",
+            context = format::tokens(context)
         )),
-        Reason::OverLimit { limit, .. } => Some(format!(
-            "More than the {} for models. Raise it in Settings > Models.",
-            b(limit)
+        Reason::OverLimit { limit, .. } => Some(tr!(
+            "More than the {limit} for models. Raise it in Settings > Models.",
+            limit = b(limit)
         )),
-        Reason::TooLarge { total, .. } => {
-            Some(format!("More than the {} this computer has.", b(total)))
-        }
+        Reason::TooLarge { total, .. } => Some(tr!(
+            "More than the {total} this computer has.",
+            total = b(total)
+        )),
         Reason::TooLargeEvenSplit => {
-            Some("Too large even with part of it on the processor.".to_owned())
+            Some(tr("Too large even with part of it on the processor.").to_owned())
         }
     }
 }
@@ -332,9 +340,9 @@ fn pools(e: &Estimate, memory: Memory) -> Vec<(&'static str, Usage, u64)> {
     };
     let Some(gpu_memory) = memory.discrete_gpu else {
         let label = if e.uses_gpu() {
-            "Shared memory"
+            tr("Shared memory")
         } else {
-            "Memory"
+            tr("Memory")
         };
         return vec![(
             label,
@@ -353,8 +361,8 @@ fn pools(e: &Estimate, memory: Memory) -> Vec<(&'static str, Usage, u64)> {
         .filter(|d| d.device == Device::Host)
         .map(|d| d.usage));
     [
-        ("Graphics card", gpu, gpu_memory),
-        ("Memory", host, memory.limit),
+        (tr("Graphics card"), gpu, gpu_memory),
+        (tr("Memory"), host, memory.limit),
     ]
     .into_iter()
     .filter(|(_, u, _)| u.total() > 0)
@@ -372,18 +380,20 @@ fn amount(used: u64, room: u64) -> String {
 
 fn breakdown(pool: &str, u: Usage, e: &Estimate) -> String {
     let parts = [
-        ("Weights", u.weights),
-        ("Context", u.context),
-        ("Overhead", u.compute),
+        (tr("Weights"), u.weights),
+        (tr("Context"), u.context),
+        (tr("Overhead"), u.compute),
     ]
     .into_iter()
     .filter(|(_, bytes)| *bytes > 0)
     .map(|(what, bytes)| format!("{what} {}", format::bytes(bytes)))
     .collect::<Vec<_>>()
     .join(", ");
-    format!(
-        "{pool}, estimated: {parts}.\nFor a {}-token context.",
-        format::tokens(e.context)
+    tr!(
+        "{pool}, estimated: {parts}.\nFor a {context}-token context.",
+        pool,
+        parts,
+        context = format::tokens(e.context)
     )
 }
 

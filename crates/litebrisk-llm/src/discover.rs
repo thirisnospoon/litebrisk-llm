@@ -12,7 +12,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use hub::{Hit, HubError, Kind, MAX_RESULTS, PAGE, Query, RemoteFile, Repo, RepoId, Sort};
-use net::{Cancel, FetchError};
+use net::{Cancel, FetchError, Net};
 use runtime::{HeaderCache, PICKS, Source};
 
 use crate::format::{self, ago};
@@ -22,9 +22,12 @@ use crate::models_page::fit_summary;
 use crate::picks::Wanted;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{Shell, secondary};
+use crate::text::{count, tr};
 use crate::text_area::{Edited, Submitted, TextArea};
 use crate::theme::Theme;
-use crate::widgets::{ButtonKind, button, checkbox, heading, segment, segments, text_button};
+use crate::widgets::{
+    ButtonKind, button, checkbox, heading, segment, segments, text_button, tooltip, unavailable,
+};
 
 /// Parameter counts at the edges of the size filter. Models are named after rounded
 /// counts: a "4B" has up to 4.4 billion, an "8B" 8.0 to 8.3, a "20B" up to 21.
@@ -100,11 +103,11 @@ impl Size {
 
     fn label(self) -> &'static str {
         match self {
-            Size::Any => "Any size",
-            Size::Tiny => "Up to 4B",
-            Size::Small => "4B to 8B",
-            Size::Medium => "9B to 20B",
-            Size::Large => "Over 20B",
+            Size::Any => tr("Any size"),
+            Size::Tiny => tr("Up to 4B"),
+            Size::Small => tr("4B to 8B"),
+            Size::Medium => tr("9B to 20B"),
+            Size::Large => tr("Over 20B"),
         }
     }
 
@@ -178,6 +181,31 @@ impl Discover {
             _edited: edited,
         }
     }
+}
+
+/// The start of `file` and its parsed header: kept from before, or fetched and kept.
+async fn header_of(
+    net: &Net,
+    cache: &HeaderCache,
+    repo: &RepoId,
+    sha: &str,
+    file: &RemoteFile,
+    cancel: &Cancel,
+) -> Result<(Vec<u8>, gguf::Header), hub::HeaderError> {
+    let kept = cache.get(&file.sha256).and_then(|bytes| {
+        let header = gguf::Header::read(bytes.as_slice()).ok()?;
+        header.check_len(file.size).ok()?;
+        Some((bytes, header))
+    });
+    if let Some(kept) = kept {
+        return Ok(kept);
+    }
+    let (mut bytes, header) = hub::header(net, repo, sha, file, cancel).await?;
+    // The planner reads nothing past the header.
+    bytes.truncate(usize::try_from(header.data_offset).unwrap_or(usize::MAX));
+    // Only a header that read as one is kept; one that is not is fetched again.
+    let _ = cache.put(&file.sha256, &bytes);
+    Ok((bytes, header))
 }
 
 impl Shell {
@@ -266,7 +294,10 @@ impl Shell {
 
     fn fetch_results(&mut self, cx: &mut Context<Self>) {
         let (cancel, generation) = self.restart();
-        let work = hub::search(&self.net, &self.discover.query, &cancel);
+        // Off the UI thread: the answer is parsed there too.
+        let work =
+            cx.background_executor()
+                .spawn(hub::search(&self.net, &self.discover.query, &cancel));
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -363,7 +394,9 @@ impl Shell {
             repo: None,
             fits: HashMap::new(),
         });
-        let work = hub::repo(&self.net, id, &cancel);
+        let work = cx
+            .background_executor()
+            .spawn(hub::repo(&self.net, id, &cancel));
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -425,33 +458,11 @@ impl Shell {
         let choice = context_choice(&self.settings);
         let cpu_only = self.cpu_only();
         cx.spawn(async move |this, cx| {
-            let kept = {
-                let (cache, sha256, size) = (cache.clone(), file.sha256, file.size);
-                cx.background_executor()
-                    .spawn(async move {
-                        let bytes = cache.get(&sha256)?;
-                        let header = gguf::Header::read(bytes.as_slice()).ok()?;
-                        header.check_len(size).ok()?;
-                        Some((bytes, header))
-                    })
-                    .await
-            };
-            let fetched = match kept {
-                Some(kept) => Ok(kept),
-                None => {
-                    hub::header(&net, &id, &sha, &file, &cancel)
-                        .await
-                        .map(|(mut bytes, header)| {
-                            // The planner reads nothing past the header.
-                            bytes.truncate(
-                                usize::try_from(header.data_offset).unwrap_or(usize::MAX),
-                            );
-                            // Only a header that read as one is kept.
-                            let _ = cache.put(&file.sha256, &bytes);
-                            (bytes, header)
-                        })
-                }
-            };
+            let size = file.size;
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { header_of(&net, &cache, &id, &sha, &file, &cancel).await })
+                .await;
             let planned = match fetched {
                 Ok((bytes, header)) => {
                     let model_max = header.context_length().and_then(|n| u32::try_from(n).ok());
@@ -461,7 +472,6 @@ impl Shell {
                         cpu_only,
                         projector,
                     };
-                    let size = file.size;
                     cx.background_executor()
                         .spawn(async move {
                             runtime::plan_header(&runtime_dir, &scratch, &bytes, size, target)
@@ -470,14 +480,14 @@ impl Shell {
                         .map_err(|e| format!("{}.", format::sentence(&e.to_string())))
                 }
                 Err(hub::HeaderError::Hub(HubError::Fetch(FetchError::Cancelled))) => return,
-                Err(hub::HeaderError::Hub(HubError::Refused)) => Err(
+                Err(hub::HeaderError::Hub(HubError::Refused)) => Err(tr(
                     "Hugging Face shares this file only with an account that accepted the \
-                     model's terms, so whether it fits cannot be read yet."
-                        .to_owned(),
-                ),
-                Err(error) => Err(format!(
-                    "Its start could not be read: {}.",
-                    format::sentence(&error.to_string())
+                     model's terms, so whether it fits cannot be read yet.",
+                )
+                .to_owned()),
+                Err(error) => Err(tr!(
+                    "Its start could not be read: {error}.",
+                    error = format::sentence(&error.to_string())
                 )),
             };
             let _ = this.update(cx, |this, cx| {
@@ -573,11 +583,18 @@ impl Shell {
                     .bg(t.bg)
                     .line_height(px(20.))
                     .child(icon("search", 16., t.text_muted))
-                    .child(div().flex_1().min_w_0().child(d.search.clone())),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(d.search.clone()),
+                    ),
             )
             .child(button(
                 "discover-search",
-                "Search",
+                tr("Search"),
                 ButtonKind::Primary,
                 &t,
                 cx.listener(|this, _, _, cx| this.run_search(cx)),
@@ -591,13 +608,13 @@ impl Shell {
                 segments(&t)
                     .child(sort(
                         "sort-downloads",
-                        "Most downloaded",
+                        tr("Most downloaded"),
                         Sort::Downloads,
                         cx,
                     ))
-                    .child(sort("sort-trending", "Trending", Sort::Trending, cx))
-                    .child(sort("sort-likes", "Most liked", Sort::Likes, cx))
-                    .child(sort("sort-newest", "Newest", Sort::Newest, cx)),
+                    .child(sort("sort-trending", tr("Trending"), Sort::Trending, cx))
+                    .child(sort("sort-likes", tr("Most liked"), Sort::Likes, cx))
+                    .child(sort("sort-newest", tr("Newest"), Sort::Newest, cx)),
             )
             .child(segments(&t).children(Size::ALL.map(|s| size(s, cx))));
         let filtered = !query.kinds.is_empty() || d.size != Size::Any;
@@ -611,7 +628,7 @@ impl Shell {
                 row.child(text_button(
                     "discover-clear",
                     Some("x"),
-                    "Clear filters",
+                    tr("Clear filters"),
                     &t,
                     cx.listener(|this, _, _, cx| this.clear_filters(cx)),
                 ))
@@ -627,13 +644,15 @@ impl Shell {
                 div()
                     .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Discover"),
+                    .child(tr("Discover")),
             )
             .child(secondary(
                 &t,
-                "GGUF models on Hugging Face, the format llama.cpp runs. Each file shows \
-                 whether it fits before you download it. Searching sends your words to \
-                 huggingface.co.",
+                tr(
+                    "GGUF models on Hugging Face, the format llama.cpp runs. Each file shows \
+                     whether it fits before you download it. Searching sends your words to \
+                     huggingface.co.",
+                ),
             ))
             .child(search_box)
             .child(filters)
@@ -677,13 +696,13 @@ impl Shell {
             .flex_col()
             .gap(px(8.))
             .pt(px(6.))
-            .child(heading(&t, "Picked for this computer"))
+            .child(heading(&t, tr("Picked for this computer")))
             .children(cards)
             .when(hidden > 0, |d| {
                 d.child(div().flex().child(text_button(
                     "picks-all",
                     Some("chevron-down"),
-                    format!("Show {hidden} more"),
+                    tr!("Show {hidden} more", hidden),
                     &t,
                     cx.listener(|this, _, _, cx| {
                         this.discover.all_picks = true;
@@ -691,7 +710,7 @@ impl Shell {
                     }),
                 )))
             })
-            .child(div().pt(px(6.)).child(heading(&t, "On Hugging Face")))
+            .child(div().pt(px(6.)).child(heading(&t, tr("On Hugging Face"))))
             .into_any_element()
     }
 
@@ -701,7 +720,7 @@ impl Shell {
         let note = |text: SharedString| div().py(px(16.)).child(secondary(&t, text));
         match &d.results {
             Results::Idle | Results::Loading => {
-                note("Searching Hugging Face\u{2026}".into()).into_any_element()
+                note(tr("Searching Hugging Face\u{2026}").into()).into_any_element()
             }
             Results::Failed(problem) => div()
                 .flex()
@@ -712,11 +731,12 @@ impl Shell {
                 .child(div().text_color(t.error).child(problem.clone()))
                 .child(button(
                     "discover-retry",
-                    "Try again",
+                    tr("Try again"),
                     ButtonKind::Secondary,
                     &t,
                     cx.listener(|this, _, _, cx| this.run_search(cx)),
                 ))
+                .children(self.settings_link("discover-settings", problem, cx))
                 .into_any_element(),
             Results::Loaded(hits) => {
                 let shown: Vec<&Hit> = hits.iter().filter(|h| d.size.holds(h.params)).collect();
@@ -725,41 +745,45 @@ impl Shell {
                 let more = hits.len() >= d.query.limit && d.query.limit < MAX_RESULTS;
                 let hidden_note = (hidden > 0).then(|| {
                     let text = if shown.is_empty() {
-                        format!(
-                            "None of the first {} results is {}. Show more to look further.",
-                            hits.len(),
-                            size_phrase(d.size)
+                        tr!(
+                            "None of the first {count} results is {size}. Show more to look \
+                             further.",
+                            count = hits.len(),
+                            size = size_phrase(d.size)
                         )
                     } else {
-                        format!(
-                            "{hidden} {} of another size {} hidden.",
-                            if hidden == 1 { "result" } else { "results" },
-                            if hidden == 1 { "is" } else { "are" }
+                        count!(
+                            hidden,
+                            "1 result of another size is hidden.",
+                            "{n} results of another size are hidden."
                         )
                     };
                     secondary(&t, text)
                 });
                 if hits.is_empty() {
                     return note(
-                        "Nothing on Hugging Face matches. Try other words or fewer filters.".into(),
+                        tr("Nothing on Hugging Face matches. Try other words or fewer filters.")
+                            .into(),
                     )
                     .into_any_element();
                 }
                 let more_button = more.then(|| {
-                    div().flex().pt(px(6.)).child(
+                    div().flex().pt(px(6.)).child(if d.loading_more {
+                        unavailable(
+                            "discover-more",
+                            tr("Loading\u{2026}"),
+                            tr("Asking Hugging Face for more"),
+                            &t,
+                        )
+                    } else {
                         button(
                             "discover-more",
-                            if d.loading_more {
-                                "Loading\u{2026}"
-                            } else {
-                                "Show more"
-                            },
+                            tr("Show more"),
                             ButtonKind::Secondary,
                             &t,
                             cx.listener(|this, _, _, cx| this.show_more(cx)),
                         )
-                        .when(d.loading_more, |b| b.opacity(0.6)),
-                    )
+                    })
                 });
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -788,13 +812,13 @@ impl Shell {
         if let Some(params) = hit.params {
             facts.push(params_label(params));
         }
-        facts.push(format!("{} downloads", count_label(hit.downloads)));
+        facts.push(tr!("{count} downloads", count = count_label(hit.downloads)));
         if hit.likes > 0 {
-            facts.push(format!("{} likes", count_label(hit.likes)));
+            facts.push(tr!("{count} likes", count = count_label(hit.likes)));
         }
         facts.push(license_label(hit.license.as_deref()));
         if let Some(updated) = hit.updated {
-            facts.push(format!("updated {}", ago(now, updated)));
+            facts.push(tr!("updated {when}", when = ago(now, updated)));
         }
         let downloaded = self.repo_listed(hit.id.author(), hit.id.name());
         let id = hit.id.clone();
@@ -836,12 +860,12 @@ impl Shell {
                                     .flex_none()
                                     .text_size(px(12.))
                                     .text_color(t.text_muted)
-                                    .child(format!("by {}", hit.id.author())),
+                                    .child(tr!("by {author}", author = hit.id.author())),
                             )
                             .children(hit.kinds.iter().map(|k| tag(&t, kind_label(*k))))
-                            .when(hit.gated, |d| d.child(tag(&t, "Needs account")))
+                            .when(hit.gated, |d| d.child(tag(&t, tr("Needs account"))))
                             .when(downloaded, |d| {
-                                d.child(tag(&t, "Downloaded").text_color(t.ok))
+                                d.child(tag(&t, tr("Downloaded")).text_color(t.ok))
                             }),
                     )
                     .child(secondary(&t, facts.join(" \u{b7} "))),
@@ -855,7 +879,7 @@ impl Shell {
         let back = div().flex().child(text_button(
             "discover-back",
             Some("arrow-left"),
-            "Discover",
+            tr("Discover"),
             &t,
             cx.listener(|this, _, _, cx| this.close_repo(cx)),
         ));
@@ -872,10 +896,10 @@ impl Shell {
             .child(
                 div()
                     .text_color(t.text_muted)
-                    .child(format!("by {}", open.id.author())),
+                    .child(tr!("by {author}", author = open.id.author())),
             );
         let body: AnyElement = match &open.repo {
-            None => secondary(&t, "Reading the list of files\u{2026}").into_any_element(),
+            None => secondary(&t, tr("Reading the list of files\u{2026}")).into_any_element(),
             Some(Err(problem)) => div()
                 .flex()
                 .flex_col()
@@ -884,7 +908,7 @@ impl Shell {
                 .child(div().text_color(t.error).child(problem.clone()))
                 .child(button(
                     "repo-retry",
-                    "Try again",
+                    tr("Try again"),
                     ButtonKind::Secondary,
                     &t,
                     {
@@ -909,11 +933,11 @@ impl Shell {
         let t = self.theme;
         let memory = self.model_memory();
         let suggested = suggest(&repo.files, memory);
-        let facts = format!(
-            "{} \u{b7} {} downloads in the last month \u{b7} {} files",
-            license_label(repo.license.as_deref()),
-            count_label(repo.downloads),
-            repo.files.len()
+        let facts = tr!(
+            "{license} \u{b7} {downloads} downloads in the last month \u{b7} {files} files",
+            license = license_label(repo.license.as_deref()),
+            downloads = count_label(repo.downloads),
+            files = repo.files.len()
         );
         let mut notes: Vec<AnyElement> = Vec::new();
         if repo.gated {
@@ -921,12 +945,14 @@ impl Shell {
             let signed_in = self.net.has_token();
             let (text, action): (&'static str, AnyElement) = if signed_in {
                 (
-                    "Its author shares it with accounts that accept their terms. Accept them \
-                     on its page on huggingface.co while signed in, then download here.",
+                    tr(
+                        "Its author shares it with accounts that accept their terms. Accept them \
+                         on its page on huggingface.co while signed in, then download here.",
+                    ),
                     text_button(
                         "gated-page",
                         Some("external-link"),
-                        "Open on Hugging Face",
+                        tr("Open on Hugging Face"),
                         &t,
                         move |_, _, cx| cx.open_url(&page),
                     )
@@ -934,12 +960,14 @@ impl Shell {
                 )
             } else {
                 (
-                    "This model needs a Hugging Face account and its author's approval. Add a \
-                     token in Settings > Network to download it.",
+                    tr(
+                        "This model needs a Hugging Face account and its author's approval. Add \
+                         a token in Settings > Network to download it.",
+                    ),
                     text_button(
                         "gated-settings",
                         Some("settings-2"),
-                        "Add a token",
+                        tr("Add a token"),
                         &t,
                         cx.listener(|this, _, _, cx| {
                             this.open_settings(crate::shell::SettingsSection::Network, cx)
@@ -963,7 +991,7 @@ impl Shell {
             notes.push(
                 note_line(
                     &t,
-                    "Some files are split into parts; the app does not download those yet.",
+                    tr("Some files are split into parts; the app does not download those yet."),
                 )
                 .into_any_element(),
             );
@@ -973,8 +1001,10 @@ impl Shell {
             _ => Some(
                 note_line(
                     &t,
-                    "Whether a file fits is known once llama.cpp is installed. It comes with \
-                     the first model you download.",
+                    tr(
+                        "Whether a file fits is known once llama.cpp is installed. It comes with \
+                         the first model you download.",
+                    ),
                 )
                 .into_any_element(),
             ),
@@ -990,10 +1020,12 @@ impl Shell {
             secondary(
                 &t,
                 if repo.hidden > 0 {
-                    "Hugging Face lists this repository's files only for an account that may \
-                     download them."
+                    tr(
+                        "Hugging Face lists this repository's files only for an account that may \
+                         download them.",
+                    )
                 } else {
-                    "This repository has no single-file GGUF models the app can download."
+                    tr("This repository has no single-file GGUF models the app can download.")
                 },
             )
         });
@@ -1039,11 +1071,11 @@ impl Shell {
                 .flex_none()
                 .text_size(px(12.))
                 .text_color(t.text_muted)
-                .child(format!("Reads images, +{}", format::bytes(p.size)))
+                .child(tr!("Reads images, +{size}", size = format::bytes(p.size)))
         });
         let key = 10_000 + ix as u64;
         let action: AnyElement = if repo.gated && !self.net.has_token() {
-            secondary(&t, "Needs an account").into_any_element()
+            secondary(&t, tr("Needs an account")).into_any_element()
         } else {
             self.download_action(&wanted, key, suggested, &t, cx)
         };
@@ -1065,7 +1097,7 @@ impl Shell {
                 Some(
                     secondary(
                         &t,
-                        "Reading the start of the file to see whether it fits\u{2026}",
+                        tr("Reading the start of the file to see whether it fits\u{2026}"),
                     )
                     .into_any_element(),
                 ),
@@ -1075,6 +1107,7 @@ impl Shell {
                 Some(secondary(&t, message.clone()).into_any_element()),
                 None,
             ),
+            None if checking => (None, None),
             None if installed => {
                 let path = file.path.clone();
                 (
@@ -1083,17 +1116,27 @@ impl Shell {
                         text_button(
                             ("fit-check", key),
                             None,
-                            "Will it fit?",
+                            tr("Will it fit?"),
                             &t,
                             cx.listener(move |this, _, _, cx| this.check_fit(path.clone(), cx)),
                         )
-                        .when(checking, |b| b.opacity(0.5))
                         .into_any_element(),
                     ),
                 )
             }
             None => (None, None),
         };
+        // Suggested only while nothing says it will not fit.
+        let recommended = suggested
+            && match open.fits.get(&file.path) {
+                Some(RemoteFit::Known { assessment, .. }) => {
+                    assessment.verdict != Verdict::WillNotFit
+                }
+                Some(RemoteFit::Checking) => false,
+                Some(RemoteFit::Failed(_)) | None => {
+                    self.model_memory().is_some_and(|m| leaves_room(file, m))
+                }
+            };
         let quant = hub::quant(&name).map(str::to_owned);
         div()
             .flex()
@@ -1111,11 +1154,16 @@ impl Shell {
                     .items_center()
                     .gap(px(10.))
                     .children(quant.map(|q| {
+                        let known = hub::quality(&q);
+                        let tip =
+                            known.map_or(tr("How the model was compressed"), |k| tr(k.means()));
                         div()
+                            .id(("quality", key))
                             .flex_none()
-                            .w(px(96.))
+                            .w(px(144.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(q)
+                            .tooltip(tooltip(format!("{q}: {tip}"), t))
+                            .child(known.map_or(q, |k| tr(k.name()).to_owned()))
                     }))
                     .child(
                         div()
@@ -1137,38 +1185,44 @@ impl Shell {
                             .child(file.path.clone()),
                     )
                     .children(images)
-                    .when(suggested, |d| {
+                    .when(recommended, |d| {
                         d.child(
                             div()
                                 .flex_none()
                                 .text_size(px(12.))
                                 .text_color(t.ok)
-                                .child("Suggested"),
+                                .child(tr("Suggested")),
                         )
                     })
                     .children(ask)
                     .child(action),
             )
             .children(fit)
-            .children(self.download_failure(&wanted, &t))
+            .children(self.download_failure(&wanted, key, cx))
             .into_any_element()
     }
 }
 
-/// The file to look at first: `Q4_K_M`, the usual balance of size and quality; failing
-/// that the largest that leaves room in the memory for models; failing that the smallest.
+/// Whether `file` leaves the context and the rest of the computer enough of `memory`.
+fn leaves_room(file: &RemoteFile, memory: Memory) -> bool {
+    file.size <= memory.room() / 100 * SUGGEST_SHARE_PERCENT
+}
+
+/// The file to look at first: `Q4_K_M`, the usual balance of size and quality, unless it
+/// is too large; then the largest that leaves room in the memory for models; failing that
+/// the smallest.
 fn suggest(files: &[RemoteFile], memory: Option<Memory>) -> Option<usize> {
-    if let Some(ix) = files
-        .iter()
-        .position(|f| hub::quant(f.name()).is_some_and(|q| q.eq_ignore_ascii_case("Q4_K_M")))
-    {
+    let room = |f: &RemoteFile| memory.is_some_and(|m| leaves_room(f, m));
+    if let Some(ix) = files.iter().position(|f| {
+        hub::quant(f.name()).is_some_and(|q| q.eq_ignore_ascii_case("Q4_K_M"))
+            && (memory.is_none() || room(f))
+    }) {
         return Some(ix);
     }
-    let room = memory.map(|m| m.room() / 100 * SUGGEST_SHARE_PERCENT);
     files
         .iter()
         .enumerate()
-        .filter(|(_, f)| room.is_some_and(|room| f.size <= room))
+        .filter(|(_, f)| room(f))
         .max_by_key(|(_, f)| f.size)
         .or_else(|| files.iter().enumerate().min_by_key(|(_, f)| f.size))
         .map(|(ix, _)| ix)
@@ -1178,7 +1232,8 @@ fn suggest(files: &[RemoteFile], memory: Option<Memory>) -> Option<usize> {
 fn hub_problem(error: &HubError) -> SharedString {
     match error {
         HubError::Fetch(FetchError::Offline) => {
-            "Work offline is on. Turn it off in Settings > Network to search Hugging Face.".into()
+            tr("Work offline is on. Turn it off in Settings > Network to search Hugging Face.")
+                .into()
         }
         other => format!("{}.", format::sentence(&other.to_string())).into(),
     }
@@ -1187,25 +1242,29 @@ fn hub_problem(error: &HubError) -> SharedString {
 /// "up to 4B" and the like, inside a sentence.
 fn size_phrase(size: Size) -> String {
     match size {
-        Size::Any => "of any size".to_owned(),
-        other => other.label().to_lowercase(),
+        Size::Any => tr("of any size").to_owned(),
+        other => {
+            let label = other.label();
+            let first = label.chars().next().map_or(0, char::len_utf8);
+            label[..first].to_lowercase() + &label[first..]
+        }
     }
 }
 
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
-        Kind::Uncensored => "Uncensored",
-        Kind::Coding => "Coding",
-        Kind::Reasoning => "Reasoning",
-        Kind::Vision => "Reads images",
-        Kind::Roleplay => "Roleplay",
+        Kind::Uncensored => tr("Uncensored"),
+        Kind::Coding => tr("Coding"),
+        Kind::Reasoning => tr("Reasoning"),
+        Kind::Vision => tr("Reads images"),
+        Kind::Roleplay => tr("Roleplay"),
     }
 }
 
 fn license_label(license: Option<&str>) -> String {
     match license {
-        Some(l) => format!("{} license", license_name(l)),
-        None => "License not stated".to_owned(),
+        Some(l) => tr!("{license} license", license = license_name(l)),
+        None => tr("License not stated").to_owned(),
     }
 }
 
@@ -1214,7 +1273,7 @@ fn license_name(id: &str) -> String {
     match id {
         "apache-2.0" => "Apache-2.0".to_owned(),
         "mit" => "MIT".to_owned(),
-        "other" => "Own".to_owned(),
+        "other" => tr("Own").to_owned(),
         _ => id.to_owned(),
     }
 }
@@ -1301,6 +1360,13 @@ mod tests {
             file("m-Q2_K.gguf", 3 * GIB),
         ];
         assert_eq!(suggest(&files, Some(memory)), Some(1));
+        // Q4_K_M itself may be too large.
+        let files = [
+            file("m-Q4_K_M.gguf", 90 * GIB),
+            file("m-Q2_K.gguf", 3 * GIB),
+        ];
+        assert_eq!(suggest(&files, Some(memory)), Some(1));
+        assert_eq!(suggest(&files, None), Some(0));
         // Nothing leaves room: the smallest, which says why in its verdict.
         let files = [
             file("big-Q8_0.gguf", 90 * GIB),

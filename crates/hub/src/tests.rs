@@ -151,6 +151,19 @@ fn names_are_checked_before_they_reach_a_url_or_a_path() {
     assert_eq!(quant("gpt-oss-20b-MXFP4.gguf"), Some("MXFP4"));
     assert_eq!(quant("Qwen3.8-27B-UD-IQ2_XXS.gguf"), Some("IQ2_XXS"));
     assert_eq!(quant("model.gguf"), None);
+    for (name, want) in [
+        ("Q2_K", Some(Quality::Rough)),
+        ("IQ3_XXS", Some(Quality::Rough)),
+        ("Q4_K_M", Some(Quality::Balanced)),
+        ("MXFP4", Some(Quality::Balanced)),
+        ("Q6_K", Some(Quality::High)),
+        ("Q8_0", Some(Quality::Full)),
+        ("BF16", Some(Quality::Full)),
+        ("Q99999999999", None),
+        ("Q", None),
+    ] {
+        assert_eq!(quality(name), want, "{name}");
+    }
     assert_eq!(encode("qwen 3 coder/ё"), "qwen%203%20coder%2F%D1%91");
 }
 

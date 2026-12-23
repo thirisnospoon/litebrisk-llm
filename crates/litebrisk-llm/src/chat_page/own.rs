@@ -1,0 +1,246 @@
+//! What a chat's menu does with the chat itself: a new name, and a copy as a file.
+
+use std::fmt::Write as _;
+
+use gpui::{AppContext, Context, Entity, Subscription, Window};
+use store::{Message, Role};
+
+use crate::shell::Shell;
+use crate::text::{count, tr};
+use crate::text_area::{Submitted, TextArea};
+
+/// Longer titles are cut everywhere they are shown.
+const MAX_TITLE: usize = 120;
+const MAX_FILE_NAME: usize = 80;
+
+/// The chat being renamed, the field with its new title, and its Enter.
+pub(super) struct Renaming {
+    chat_id: i64,
+    pub(super) field: Entity<TextArea>,
+    _enter: Subscription,
+}
+
+fn clean_title(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    one_line.chars().take(MAX_TITLE).collect()
+}
+
+/// `title` as a file name Windows takes.
+fn file_name(title: &str) -> String {
+    let kept: String = title
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let name: String = clean_title(&kept).chars().take(MAX_FILE_NAME).collect();
+    let name = name.trim_matches(['.', ' ']);
+    format!("{}.md", if name.is_empty() { tr("Chat") } else { name })
+}
+
+/// The conversation as Markdown. Thinking is left out: it is not part of the answer.
+fn to_markdown(title: &str, messages: &[Message]) -> String {
+    let mut out = format!("# {title}\n");
+    for message in messages {
+        let who = match message.role {
+            Role::User => tr("You"),
+            Role::Assistant => tr("Model"),
+            Role::System => continue,
+        };
+        let _ = write!(out, "\n## {who}\n\n");
+        if !message.images.is_empty() {
+            let images = count!(
+                message.images.len(),
+                "1 image, not included",
+                "{n} images, not included"
+            );
+            let _ = write!(out, "({images})\n\n");
+        }
+        out.push_str(message.content.trim());
+        out.push('\n');
+    }
+    out
+}
+
+impl Shell {
+    fn title_of_current(&self) -> Option<(i64, String)> {
+        let id = self.chats.current?;
+        let chat = self.chats.list.iter().find(|c| c.id == id)?;
+        Some((id, chat.title.clone()))
+    }
+
+    pub(crate) fn rename_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_picks() {
+            return;
+        }
+        let Some((chat_id, title)) = self.title_of_current() else {
+            return;
+        };
+        self.chats.chat_menu_open = false;
+        cx.notify();
+        let theme = self.theme;
+        let field = cx.new(|cx| {
+            let mut field = TextArea::new(title.clone().into(), theme, cx);
+            field.set_text(&title, cx);
+            field.select_everything(cx);
+            field
+        });
+        let enter = cx.subscribe(&field, |this, _, _: &Submitted, cx| this.save_title(cx));
+        window.focus(field.read(cx).focus_handle());
+        self.chats.renaming = Some(Renaming {
+            chat_id,
+            field,
+            _enter: enter,
+        });
+    }
+
+    /// An empty title keeps the old one.
+    pub(super) fn save_title(&mut self, cx: &mut Context<Self>) {
+        let Some(renaming) = self.chats.renaming.take() else {
+            return;
+        };
+        self.chats.focus_composer = true;
+        cx.notify();
+        let id = renaming.chat_id;
+        let title = clean_title(renaming.field.read(cx).text());
+        if title.is_empty() {
+            return;
+        }
+        let saved = self.db.rename_chat(id, title.clone());
+        cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(chat) = this.chats.list.iter_mut().find(|c| c.id == id) {
+                            chat.title = title;
+                        }
+                    }
+                    Err(error) => {
+                        this.chats.problem =
+                            Some(tr!("The title could not be saved: {error}.", error).into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lists the chat on screen above the others, or back among them.
+    pub(super) fn pin_chat(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        self.close_chat_menu(cx);
+        let Some(id) = self.chats.current else {
+            return;
+        };
+        let saved = self.db.pin_chat(id, pinned);
+        cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(chat) = this.chats.list.iter_mut().find(|c| c.id == id) {
+                            chat.pinned = pinned;
+                        }
+                    }
+                    Err(error) => {
+                        this.chats.problem =
+                            Some(tr!("The chat could not be saved: {e}.", e = error).into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where to save the chat on screen, and writes it there as Markdown.
+    pub(super) fn save_chat_as_file(&mut self, cx: &mut Context<Self>) {
+        self.close_chat_menu(cx);
+        let Some((_, title)) = self.title_of_current() else {
+            return;
+        };
+        let text = to_markdown(&title, &self.chats.messages);
+        let folder = std::env::var_os("USERPROFILE")
+            .map(|home| std::path::PathBuf::from(home).join("Documents"))
+            .unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&folder, Some(&file_name(&title)));
+        cx.spawn(async move |this, cx| {
+            let problem = match picked.await {
+                Ok(Ok(Some(path))) => cx
+                    .background_executor()
+                    .spawn(async move { store::write_file(&path, text.as_bytes()) })
+                    .await
+                    .err()
+                    .map(|e| tr!("The chat could not be saved: {e}.", e)),
+                Ok(Err(error)) => Some(tr!("Windows could not ask where to save: {error}.", error)),
+                Ok(Ok(None)) | Err(_) => None,
+            };
+            if let Some(problem) = problem {
+                let _ = this.update(cx, |this, cx| {
+                    this.chats.problem = Some(problem.into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use store::{ImageFile, Status};
+
+    use super::*;
+
+    fn message(role: Role, content: &str, images: usize) -> Message {
+        Message {
+            id: 1,
+            chat_id: 1,
+            seq: 0,
+            role,
+            content: content.into(),
+            reasoning: Some("hidden".into()),
+            status: Status::Done,
+            tokens_per_second: None,
+            created_at: 0,
+            images: vec![
+                ImageFile {
+                    file: "a.jpg".into(),
+                    width: 1,
+                    height: 1,
+                };
+                images
+            ],
+        }
+    }
+
+    #[test]
+    fn a_file_name_has_only_what_windows_takes() {
+        assert_eq!(file_name("Что такое C:\\?"), "Что такое C.md");
+        assert_eq!(file_name("  ...  "), "Chat.md");
+        assert_eq!(file_name("a\nb\u{0}"), "a b.md");
+        assert_eq!(file_name(&"я".repeat(500)).chars().count(), 83);
+    }
+
+    #[test]
+    fn a_title_is_one_short_line() {
+        assert_eq!(clean_title(" a \n\t b "), "a b");
+        assert_eq!(clean_title(&"x".repeat(500)).len(), MAX_TITLE);
+    }
+
+    #[test]
+    fn the_file_has_the_conversation_without_the_thinking() {
+        let messages = [
+            message(Role::System, "Be brief.", 0),
+            message(Role::User, "Look\n", 2),
+            message(Role::Assistant, "```\ncode\n```", 0),
+        ];
+        assert_eq!(
+            to_markdown("T", &messages),
+            "# T\n\n## You\n\n(2 images, not included)\n\nLook\n\n## Model\n\n```\ncode\n```\n"
+        );
+    }
+}

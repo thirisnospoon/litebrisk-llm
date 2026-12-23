@@ -10,6 +10,7 @@ use store::{Model, RunOn, Settings};
 use crate::format;
 use crate::runtime_page::RuntimeState;
 use crate::shell::{Shell, secondary, title};
+use crate::text::tr;
 use crate::widgets::{ButtonKind, button, checkbox, segment, segments};
 
 const GIB: u64 = 1 << 30;
@@ -55,15 +56,17 @@ pub(crate) fn context_choice(settings: &Settings) -> ContextChoice {
 
 /// What CUDA is and what it needs, with the driver found when it is too old.
 fn cuda_note(driver: Option<u32>) -> String {
-    let mut note = format!(
+    let mut note = tr!(
         "CUDA is often faster than Vulkan on NVIDIA cards. It needs a GeForce 16, RTX 20 or \
-         newer card, NVIDIA driver {CUDA_MIN_DRIVER} or newer, and a 661 MB download (830 MB \
-         on disk). It has not been tested on NVIDIA hardware by the maintainers; if it fails, \
-         turn it off and report the problem from Settings > About."
+         newer card, NVIDIA driver {CUDA_MIN_DRIVER} or newer, and a 661 MB download (830 MB on \
+         disk). It has not been tested on NVIDIA hardware by the maintainers; if it fails, turn \
+         it off and report the problem from Settings > About.",
+        CUDA_MIN_DRIVER
     );
     if let Some(driver) = driver.filter(|d| *d < CUDA_MIN_DRIVER) {
-        note.push_str(&format!(
-            " This computer has driver {driver}: update it from nvidia.com first."
+        note.push_str(&tr!(
+            " This computer has driver {driver}: update it from nvidia.com first.",
+            driver
         ));
     }
     note
@@ -170,13 +173,18 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Models"))
-            .child(div().pt(px(8.)).child("Run models on"))
+            .child(title(tr("Models")))
+            .child(div().pt(px(8.)).child(tr("Run models on")))
             .child(
                 div().flex().child(
                     group()
-                        .child(run_on("run-auto", "Automatic", RunOn::Auto, cx))
-                        .child(run_on("run-cpu", "Processor only", RunOn::Processor, cx)),
+                        .child(run_on("run-auto", tr("Automatic"), RunOn::Auto, cx))
+                        .child(run_on(
+                            "run-cpu",
+                            tr("Processor only"),
+                            RunOn::Processor,
+                            cx,
+                        )),
                 ),
             )
             .child(secondary(t, self.run_on_note()));
@@ -185,7 +193,7 @@ impl Shell {
             page = page
                 .child(div().pt(px(4.)).flex().child(checkbox(
                     "use-cuda",
-                    "Use CUDA on the NVIDIA card (experimental)",
+                    tr("Use CUDA on the NVIDIA card (experimental)"),
                     on,
                     t,
                     cx.listener(move |this, _, _, cx| this.set_cuda(!on, cx)),
@@ -195,9 +203,9 @@ impl Shell {
         if self.gpu_support_missing() && !self.settings.work_offline {
             let package = self.runtime_package();
             let what = if package.backend == Backend::Cuda {
-                "Install CUDA support"
+                tr("Install CUDA support")
             } else {
-                "Install graphics card support"
+                tr("Install graphics card support")
             };
             page = page.child(div().flex().child(button(
                 "install-gpu",
@@ -213,15 +221,15 @@ impl Shell {
         let total_gb = memory.map_or(0, |m| whole_gb(m.total));
         let custom = self.settings.memory_limit_gb;
         page = page
-            .child(div().pt(px(16.)).child("Memory for models"))
+            .child(div().pt(px(16.)).child(tr("Memory for models")))
             .child(
                 div().flex().items_center().gap(px(12.)).child(
                     group()
                         .child(segment(
                             "limit-auto",
-                            &format!(
-                                "Automatic ({})",
-                                format::bytes(memory.map_or(0, |m| default_limit(m.total)))
+                            &tr!(
+                                "Automatic ({size})",
+                                size = format::bytes(memory.map_or(0, |m| default_limit(m.total)))
                             ),
                             custom.is_none(),
                             t,
@@ -229,7 +237,7 @@ impl Shell {
                         ))
                         .child(segment(
                             "limit-custom",
-                            "Custom",
+                            tr("Custom"),
                             custom.is_some(),
                             t,
                             cx.listener(move |this, _, _, cx| {
@@ -260,7 +268,7 @@ impl Shell {
                             .min_w(px(56.))
                             .flex()
                             .justify_center()
-                            .child(SharedString::from(format!("{gb} GB"))),
+                            .child(SharedString::from(tr!("{gb} GB", gb))),
                     )
                     .child(button(
                         "limit-more",
@@ -287,20 +295,23 @@ impl Shell {
             };
         let mut contexts = group();
         for (i, (value, label)) in CONTEXTS.into_iter().enumerate() {
-            contexts = contexts.child(context(CONTEXT_IDS[i], label, value, cx));
+            contexts = contexts.child(context(CONTEXT_IDS[i], tr(label), value, cx));
         }
-        page.child(div().pt(px(16.)).child("Context length"))
+        page.child(div().pt(px(16.)).child(tr("Context length")))
             .child(div().flex().child(contexts))
             .child(secondary(
                 t,
-                SharedString::from(format!(
+                SharedString::from(tr!(
                     "How much of the chat the model keeps in mind. Automatic takes the longest \
-                     that fits the memory for models, up to {}K tokens. Longer takes more \
+                     that fits the memory for models, up to {max}K tokens. Longer takes more \
                      memory; a model never gets more than it was trained for.",
-                    AUTO_CONTEXT / 1024
+                    max = AUTO_CONTEXT / 1024
                 )),
             ))
-            .child(secondary(t, "Changes apply the next time a model loads."))
+            .child(secondary(
+                t,
+                tr("Changes apply the next time a model loads."),
+            ))
             .into_any_element()
     }
 
@@ -314,49 +325,55 @@ impl Shell {
 
     fn run_on_note(&self) -> SharedString {
         if self.cpu_only() {
-            return "Models run on the processor only. Slower, and the graphics card stays free \
-                    for other programs."
-                .into();
+            return tr(
+                "Models run on the processor only. Slower, and the graphics card stays free for \
+                 other programs.",
+            )
+            .into();
         }
         let cards: Vec<&str> = self.gpus.iter().map(|g| g.name.as_str()).collect();
         if let Some(gpu) = self.gpus.first() {
             let how = if gpu.shared {
-                "which shares this computer's memory"
+                tr("which shares this computer's memory")
             } else {
-                "with memory of its own"
+                tr("with memory of its own")
             };
-            return format!(
-                "Automatic uses {} ({how}) and the processor for what does not fit on it.",
-                cards.join(" and ")
+            return tr!(
+                "Automatic uses {cards} ({how}) and the processor for what does not fit on it.",
+                cards = cards.join(tr(" and ")),
+                how
             )
             .into();
         }
         if self.gpu_support_missing() && !self.settings.work_offline {
-            return "This computer has a graphics card, but the installed runtime is for the \
-                    processor only."
-                .into();
+            return tr(
+                "This computer has a graphics card, but the installed runtime is for the \
+                 processor only.",
+            )
+            .into();
         }
         if !self.has_gpu {
-            return "No graphics card was found, so models run on the processor.".into();
+            return tr("No graphics card was found, so models run on the processor.").into();
         }
-        "Automatic uses the graphics card when the runtime can, and the processor otherwise.".into()
+        tr("Automatic uses the graphics card when llama.cpp can, and the processor otherwise.")
+            .into()
     }
 
     fn limit_note(&self, m: Memory) -> SharedString {
         let left = m.total.saturating_sub(m.limit);
-        let mut note = format!(
-            "Models may use {} of this computer's {}, which leaves {} for Windows and other \
-             programs.",
-            format::bytes(m.limit),
-            format::bytes(m.total),
-            format::bytes(left)
+        let mut note = tr!(
+            "Models may use {limit} of this computer's {total}, which leaves {left} for Windows \
+             and other programs.",
+            limit = format::bytes(m.limit),
+            total = format::bytes(m.total),
+            left = format::bytes(left)
         );
         if !self.cpu_only() && self.gpus.iter().any(|g| g.shared) {
-            note.push_str(
+            note.push_str(tr(
                 " The graphics card borrows from the same memory, so this covers it too.",
-            );
+            ));
         } else if m.discrete_gpu.is_some() {
-            note.push_str(" The graphics card's own memory comes on top.");
+            note.push_str(tr(" The graphics card's own memory comes on top."));
         }
         note.into()
     }

@@ -415,7 +415,7 @@ impl Translate {
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("the runtime reported an error");
+                .unwrap_or("llama.cpp reported an error");
             return Step::Failed(crate::chat::runtime_message(message));
         }
         if let Some(timings) = event.get("timings") {
@@ -427,7 +427,7 @@ impl Translate {
         }
         let delta = &choice["delta"];
         if !self.calls.add(&delta["tool_calls"]) {
-            return Step::Failed("the runtime wrote a tool call larger than allowed".into());
+            return Step::Failed("llama.cpp wrote a tool call larger than allowed".into());
         }
         let content = delta["content"].as_str().unwrap_or_default();
         let thinking = delta["reasoning_content"].as_str().unwrap_or_default();

@@ -25,14 +25,16 @@ use net::{Cancel, Download, DownloadError, Net, Progress};
 
 pub use bench::{Speed, measure_speed};
 pub use chat::{ChatError, Delta, Finished, Message, Role, Sampling, ThinkingArg, reply};
-pub use context::{Turn, count_tokens, repeating, reply_room, trim_point};
+pub use context::{
+    Turn, asks_room, count_tokens, earlier_asks, repeating, reply_room, room_to_go_on, trim_point,
+};
 pub use diagnose::{Diagnosis, diagnose};
 pub use models::{ModelDownloadError, PICKS, Pick, Source, download_model};
 pub use package::{Archive, Backend, CPU, CUDA, CUDA_MIN_DRIVER, Package, VULKAN, for_machine};
 pub use planner::{Gpu, HelperTarget, Plan, PlanError, Target, estimate, plan, plan_with_helper};
 pub use remote::{HeaderCache, plan_header};
 pub use remote_chat::{MAX_REMOTE_MODELS, RemoteModel, remote_models, remote_reply};
-pub use server::{Exited, Launch, Server, StartError, start};
+pub use server::{Exited, Launch, LoadProgress, Server, StartError, start};
 pub use slots::{restore_reading, save_reading};
 pub use unpack::UnpackError;
 
@@ -54,14 +56,14 @@ pub enum Stage {
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
     #[error(
-        "not enough free space: the runtime needs {needed} MB and the drive has {free} MB free",
+        "not enough free space: llama.cpp needs {needed} MB and the drive has {free} MB free",
         needed = .needed / 1_000_000,
         free = .free / 1_000_000
     )]
     NoSpace { needed: u64, free: u64 },
     #[error("the download failed: {0}")]
     Download(#[from] DownloadError),
-    #[error("the runtime could not be unpacked: {0}")]
+    #[error("llama.cpp could not be unpacked: {0}")]
     Unpack(#[from] UnpackError),
     #[error("cannot prepare the data folder: {0}")]
     Disk(io::Error),
@@ -299,10 +301,16 @@ pub(crate) mod tests {
             key_dir: dir.0.clone(),
             readings_dir: Some(dir.0.clone()),
             helper: None,
+            progress: LoadProgress::default(),
         };
+        let progress = launch.progress.clone();
         let started = Instant::now();
         let (server, exited) = block_on(start(&net, launch, &Cancel::new())).unwrap();
-        println!("ready after {:?}", started.elapsed());
+        println!(
+            "ready after {:?}, {:?}% read",
+            started.elapsed(),
+            progress.percent()
+        );
         assert!(
             !dir.0.join("server.key").exists(),
             "the key file must be gone"
@@ -339,6 +347,36 @@ pub(crate) mod tests {
         .unwrap();
         println!("reply {:?}, {finished:?}", content.lock().unwrap());
         assert!(!content.lock().unwrap().trim().is_empty());
+
+        // A reply that ends the conversation is gone on with, not started over.
+        let content = Arc::new(Mutex::new(String::new()));
+        let seen = content.clone();
+        let mut unfinished = ask("List the first eight planets from the Sun, one per line.");
+        unfinished.push(Message::text(
+            Role::Assistant,
+            "Mercury\nVenus\nEarth\n".to_owned(),
+        ));
+        block_on(reply(
+            &net,
+            &server,
+            &unfinished,
+            Sampling {
+                temperature: 0.0,
+                thinking: ThinkingArg::Enabled {
+                    on: false,
+                    budget: None,
+                },
+            },
+            move |d| {
+                if let Delta::Content(t) = d {
+                    seen.lock().unwrap().push_str(&t);
+                }
+            },
+            &Cancel::new(),
+        ))
+        .unwrap();
+        println!("the rest {:?}", content.lock().unwrap());
+        assert!(content.lock().unwrap().starts_with("Mars"));
 
         // Stop a long reply once it is going.
         let cancel = Cancel::new();
@@ -427,6 +465,7 @@ pub(crate) mod tests {
             key_dir: dir.0.clone(),
             readings_dir: None,
             helper: Some(helper),
+            progress: LoadProgress::default(),
         };
         let (server, _) = block_on(start(&net, launch(model.clone()), &Cancel::new())).unwrap();
         assert!(server.helped());

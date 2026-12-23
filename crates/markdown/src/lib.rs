@@ -24,14 +24,14 @@ pub struct Document {
     pub anchors: Vec<(String, usize)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Block {
     /// The first source line (0-based).
     pub line: usize,
     pub kind: BlockKind,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum BlockKind {
     Heading {
         level: u8,
@@ -60,14 +60,14 @@ pub enum BlockKind {
     Rule,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct Item {
     /// A task list item: checked or not.
     pub task: Option<bool>,
     pub blocks: Vec<Block>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Align {
     None,
     Left,
@@ -75,13 +75,13 @@ pub enum Align {
     Right,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Piece {
     Text(Rich),
     Image(Image),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Image {
     pub src: String,
     pub alt: String,
@@ -90,13 +90,13 @@ pub struct Image {
 }
 
 /// Text with styled byte ranges. Ranges of different styles may overlap (bold inside a link).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rich {
     pub text: String,
     pub spans: Vec<(Range<usize>, Style)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Style {
     Bold,
     Italic,

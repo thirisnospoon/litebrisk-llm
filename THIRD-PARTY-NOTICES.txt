@@ -484,7 +484,7 @@ Lucide icons (https://lucide.dev)
 
 Where the icons in this folder come from:
 
-- stop-solid is Litebrisk's own and covered by this project's license (MIT OR Apache-2.0).
+- stop-solid is Litebrisk's own and covered by this project's license (GPL-3.0, see NOTICE).
 - Every other icon is from Lucide (https://lucide.dev), unmodified, under the license below.
 
 ISC License

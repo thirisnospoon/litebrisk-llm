@@ -28,15 +28,17 @@ pub struct LocalPost {
 pub enum LocalError {
     #[error("{0}")]
     Unavailable(String),
-    #[error("the runtime is not answering")]
+    #[error("llama.cpp is not answering")]
     Unreachable,
-    #[error("the runtime answered {status}: {body}")]
+    #[error("llama.cpp answered {status}: {body}")]
     Status { status: u16, body: String },
-    #[error("the runtime sent nothing for {} seconds", .0.as_secs())]
+    #[error("llama.cpp sent nothing for {} seconds", .0.as_secs())]
     Stalled(Duration),
-    #[error("the runtime sent a line longer than 1 MB")]
+    #[error("llama.cpp sent a line longer than 1 MB")]
     LineTooLong,
-    #[error("the connection to the runtime broke: {0}")]
+    #[error("llama.cpp's answer is longer than {} MB", .0 / (1024 * 1024))]
+    AnswerTooLong(usize),
+    #[error("the connection to llama.cpp broke: {0}")]
     Broken(String),
     #[error("cancelled")]
     Cancelled,
@@ -84,6 +86,56 @@ impl Net {
     where
         L: FnMut(&[u8]) -> bool + Send + 'static,
     {
+        let idle = post.idle;
+        self.local_post(post, cancel, move |mut response| async move {
+            read_lines(&mut response, idle, &mut on_line)
+                .await
+                .map_err(|e| match e {
+                    LineError::Stalled => LocalError::Stalled(idle),
+                    LineError::TooLong => LocalError::LineTooLong,
+                    LineError::Broken(e) => LocalError::Broken(e),
+                })
+        })
+    }
+
+    /// Sends `post` and returns the whole answer, at most `max` bytes of it: for answers
+    /// that come as one piece of JSON, which may be one long line. Cancelling closes the
+    /// connection.
+    pub fn local_answer(
+        &self,
+        post: LocalPost,
+        max: usize,
+        cancel: &Cancel,
+    ) -> impl Future<Output = Result<Vec<u8>, LocalError>> + use<> {
+        let idle = post.idle;
+        self.local_post(post, cancel, move |mut response| async move {
+            let mut answer = Vec::new();
+            while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
+                .await
+                .map_err(|_| LocalError::Stalled(idle))?
+                .map_err(|e| LocalError::Broken(e.without_url().to_string()))?
+            {
+                if answer.len() + chunk.len() > max {
+                    return Err(LocalError::AnswerTooLong(max));
+                }
+                answer.extend_from_slice(&chunk);
+            }
+            Ok(answer)
+        })
+    }
+
+    /// Sends `post` and gives an answer with status 200 to `read`.
+    fn local_post<T, R, F>(
+        &self,
+        post: LocalPost,
+        cancel: &Cancel,
+        read: R,
+    ) -> impl Future<Output = Result<T, LocalError>> + use<T, R, F>
+    where
+        T: Send + 'static,
+        R: FnOnce(reqwest::Response) -> F + Send + 'static,
+        F: Future<Output = Result<T, LocalError>> + Send,
+    {
         let LocalPost {
             port,
             path,
@@ -98,7 +150,7 @@ impl Net {
             let (reply, answer) = futures_channel::oneshot::channel();
             runtime.spawn(async move {
                 let work = async {
-                    let mut response = tokio::time::timeout(
+                    let response = tokio::time::timeout(
                         idle,
                         client
                             .post(format!("http://127.0.0.1:{port}{path}"))
@@ -119,13 +171,7 @@ impl Net {
                             body,
                         });
                     }
-                    read_lines(&mut response, idle, &mut on_line)
-                        .await
-                        .map_err(|e| match e {
-                            LineError::Stalled => LocalError::Stalled(idle),
-                            LineError::TooLong => LocalError::LineTooLong,
-                            LineError::Broken(e) => LocalError::Broken(e),
-                        })
+                    read(response).await
                 };
                 let result = tokio::select! {
                     result = work => result,

@@ -4,16 +4,17 @@
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
-    Subscription, div, prelude::FluentBuilder, px,
+    Subscription, div, px,
 };
 use hub::HubError;
 use net::{Cancel, FetchError};
 
 use crate::format;
-use crate::shell::{Shell, secondary};
+use crate::shell::{Shell, secondary, title};
+use crate::text::tr;
 use crate::text_area::{Submitted, TextArea};
 use crate::theme::Theme;
-use crate::widgets::{ButtonKind, button, heading};
+use crate::widgets::{ButtonKind, button, unavailable};
 
 /// The generic credential the token is kept under.
 const TOKEN_TARGET: &str = "Litebrisk LLM/Hugging Face token";
@@ -65,7 +66,7 @@ impl Shell {
                         Ok(token) if token_shape_ok(&token) => this.net.set_token(Some(token)),
                         _ => {
                             this.hf.problem = Some(
-                                "The saved Hugging Face token is not one; add it again.".into(),
+                                tr("The saved Hugging Face token is not one; add it again.").into(),
                             );
                         }
                     },
@@ -77,9 +78,10 @@ impl Shell {
                     }
                     Err(error) => {
                         this.hf.problem = Some(
-                            format!(
+                            tr!(
                                 "The Hugging Face token could not be read from Credential \
-                                 Manager ({error}), so gated models cannot be downloaded."
+                                 Manager ({error}), so gated models cannot be downloaded.",
+                                error
                             )
                             .into(),
                         );
@@ -98,8 +100,9 @@ impl Shell {
             return;
         }
         if !token_shape_ok(&token) {
-            self.hf.problem =
-                Some("That is not a Hugging Face token. Copy it again from huggingface.co.".into());
+            self.hf.problem = Some(
+                tr("That is not a Hugging Face token. Copy it again from huggingface.co.").into(),
+            );
             cx.notify();
             return;
         }
@@ -143,8 +146,9 @@ impl Shell {
                     (Ok(_), Some(Err(error))) => {
                         this.net.set_token(before);
                         this.hf.problem = Some(
-                            format!(
-                                "The token could not be saved in Credential Manager ({error})."
+                            tr!(
+                                "The token could not be saved in Credential Manager ({error}).",
+                                error
                             )
                             .into(),
                         );
@@ -179,10 +183,12 @@ impl Shell {
                 let _ = this.update(cx, |this, cx| {
                     if this.hf.generation == generation {
                         this.hf.problem = Some(
-                            format!(
+                            tr!(
                                 "The token is no longer used, but Credential Manager did not \
                                  delete it ({error}). It is listed there as \
-                                 \u{201c}{TOKEN_TARGET}\u{201d}."
+                                 \u{201c}{TOKEN_TARGET}\u{201d}.",
+                                error,
+                                TOKEN_TARGET
                             )
                             .into(),
                         );
@@ -209,16 +215,18 @@ impl Shell {
                 .flex_col()
                 .items_start()
                 .gap(px(8.))
-                .child(format!("Signed in to Hugging Face as {name}."))
+                .child(tr!("Signed in to Hugging Face as {name}.", name))
                 .child(secondary(
                     &t,
-                    "Gated models download with this account once you accept their terms on \
-                     huggingface.co. The token is kept in Windows Credential Manager and sent \
-                     only to huggingface.co.",
+                    tr(
+                        "Gated models download with this account once you accept their terms on \
+                         huggingface.co. The token is kept in Windows Credential Manager and \
+                         sent only to huggingface.co.",
+                    ),
                 ))
                 .child(button(
                     "hf-remove",
-                    "Remove token",
+                    tr("Remove token"),
                     ButtonKind::Secondary,
                     &t,
                     cx.listener(|this, _, _, cx| this.remove_hf_token(cx)),
@@ -230,10 +238,12 @@ impl Shell {
                 .gap(px(8.))
                 .child(secondary(
                     &t,
-                    "Some models, such as Llama and Gemma, download only for a Hugging Face \
-                     account whose owner accepted their terms. To use them, create a token \
-                     with read access on huggingface.co and paste it here. It is kept in \
-                     Windows Credential Manager and sent only to huggingface.co.",
+                    tr(
+                        "Some models, such as Llama and Gemma, download only for a Hugging Face \
+                         account whose owner accepted their terms. To use them, create a token \
+                         with read access on huggingface.co and paste it here. It is kept in \
+                         Windows Credential Manager and sent only to huggingface.co.",
+                    ),
                 ))
                 .child(
                     div()
@@ -242,6 +252,8 @@ impl Shell {
                         .gap(px(8.))
                         .child(
                             div()
+                                .flex()
+                                .flex_col()
                                 .w(px(360.))
                                 .px(px(10.))
                                 .py(px(6.))
@@ -252,23 +264,25 @@ impl Shell {
                                 .line_height(px(20.))
                                 .child(self.hf.field.clone()),
                         )
-                        .child(
+                        .child(if self.hf.checking {
+                            unavailable(
+                                "hf-save",
+                                tr("Checking\u{2026}"),
+                                tr("Asking Hugging Face whether the token works"),
+                                &t,
+                            )
+                        } else {
                             button(
                                 "hf-save",
-                                if self.hf.checking {
-                                    "Checking\u{2026}"
-                                } else {
-                                    "Save token"
-                                },
+                                tr("Save token"),
                                 ButtonKind::Secondary,
                                 &t,
                                 cx.listener(|this, _, _, cx| this.save_hf_token(cx)),
                             )
-                            .when(self.hf.checking, |b| b.opacity(0.6)),
-                        )
+                        })
                         .child(button(
                             "hf-tokens-page",
-                            "Create a token",
+                            tr("Create a token"),
                             ButtonKind::Secondary,
                             &t,
                             |_, _, cx| cx.open_url(TOKENS_PAGE),
@@ -281,7 +295,7 @@ impl Shell {
             .flex_col()
             .gap(px(8.))
             .pt(px(16.))
-            .child(heading(&t, "Hugging Face account"))
+            .child(title(tr("Hugging Face account")))
             .child(body)
             .children(
                 self.hf
@@ -295,15 +309,16 @@ impl Shell {
 
 fn whoami_problem(error: &HubError) -> SharedString {
     match error {
-        HubError::Refused => "Hugging Face did not accept this token. Check that it was copied \
-                              whole and has read access."
-            .into(),
+        HubError::Refused => tr("Hugging Face did not accept this token. Check that it was \
+                                 copied whole and has read access.")
+        .into(),
         HubError::Fetch(FetchError::Offline) => {
-            "Work offline is on, so the token cannot be checked. Turn it off above first.".into()
+            tr("Work offline is on, so the token cannot be checked. Turn it off above first.")
+                .into()
         }
-        other => format!(
-            "The token could not be checked: {}.",
-            format::sentence(&other.to_string())
+        other => tr!(
+            "The token could not be checked: {error}.",
+            error = format::sentence(&other.to_string())
         )
         .into(),
     }

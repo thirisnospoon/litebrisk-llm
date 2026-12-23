@@ -5,8 +5,54 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+### Changed
+
+- Litebrisk LLM is now GPL-3.0, with one additional term: copies and modified versions keep
+  the credit line in NOTICE and in Settings > About. Releases up to 0.2.0 stay under
+  MIT OR Apache-2.0. The setup program removes the old LICENSE-MIT and
+  LICENSE-APACHE; after an update from inside 0.2.0 or in a portable copy they may stay, and
+  you can delete them.
+- Only the part of a reply that is on screen is laid out, and a reply being written is
+  redrawn at most 30 times a second. Streaming a 36 KB reply at 200 tokens a second took
+  60% of a processor core and now takes 17%; long replies no longer get slower to show as
+  they grow.
+- Plain words in place of terms: how a reply's speed compares with reading, how full the
+  chat's memory is, and the quality of each file in Discover (Rough, Balanced, High, Full).
+  The numbers and the quantization are in the tooltips. Messages call the program that
+  runs models llama.cpp everywhere, not sometimes "the runtime".
+- A download has one button, Pause. What arrived is deleted with the separate Delete
+  button once it is paused, so gigabytes are no longer lost to a click on Cancel.
+- Buttons that cannot be used at the moment take no clicks and say why in a tooltip.
+- Settings are in two groups: General (theme and updates), Models, Network, Storage and
+  About for everyone, Local API and Remote servers under Advanced. A message that sends you
+  to a setting has a button that opens it.
+- A model's settings start with Find the fastest settings; context, processor and helper are
+  folded under Set by hand.
+- The status bar says what the model is doing ("Qwen3 14B ready"); its context, memory and
+  unload time are in the tooltip. How full the chat's memory is shows from half full on.
+- The window opens about 30% sooner: the graphics device is set up once, not twice.
+- Clearing the saved readings asks first.
+- With the Balanced style, a model whose file carries its author's sampling settings now
+  follows them.
+
 ### Added
 
+- The app speaks Russian and Ukrainian besides English. It follows the display language of
+  Windows; Settings > General > Language changes it at once.
+- Rename chat, Pin chat and Save as Markdown, in the chat's menu. F2 renames the open chat or
+  project.
+- When a chat outgrows the model's context, the model still sees your own messages from the part
+  that no longer fits, shortened, so it remembers names, numbers and what you asked for.
+- Saved prompts: type / in the empty message box to choose one, change it or write a new one.
+- Continue, under a reply that was stopped or cut off: the model on this computer writes the
+  rest of it instead of starting over.
+- Settings > Storage shows what models, downloads, readings and the rest take.
+- How far the model is loaded, in percent, on the graphics card.
+- The arrow keys move through an open menu, Enter chooses and Esc closes it. The keyboard goes
+  back to the message box after.
+- Ctrl+Z and Ctrl+Y in every text field, a word at a time. Ctrl+1, Ctrl+2 and Ctrl+3 open
+  Chats, My models and Discover.
+- A remote server's key can be changed without removing the server.
 - Large models write faster with a helper: a small model with the same tokenizer, such
   as Qwen3 0.6B for Qwen3 14B, guesses the next words and the large model checks them.
   The answers are the large model's own. The app picks the helper from the models you
@@ -23,6 +69,26 @@ All notable changes are listed here. The project follows
 
 ### Fixed
 
+- A reply that was still being written when you opened another chat was saved empty or without
+  its last lines.
+- After a choice in some menus the keyboard went nowhere, and shortcuts did nothing until a
+  click.
+- In a narrow window some choices in Discover and Settings were out of reach past its edge. They
+  go to the next line now, and the window has a smallest size.
+- A list with blank lines between its items kept its shape only once the reply was finished;
+  while it was written, parts of it could show as code or as separate lists.
+- A reply cut off at the context limit while another chat was open could not be continued.
+- A reply that fills the context by itself no longer promises that Continue makes room; it says
+  to choose a longer context.
+- Editing a message with images and then opening another chat carried the images over to it.
+- A download paused while it fetched the file a model needs to read images could be neither
+  resumed as such nor deleted.
+- A model that started loading just before the last one's 30 idle minutes ended was stopped.
+- A message longer than a line could run past the edge of the message box and push the Send
+  button out of the window instead of wrapping.
+- Names cut to fit end with an ellipsis everywhere.
+- Lines no longer break inside words with a typographic apostrophe (don’t), or before a
+  question mark or a closing bracket.
 - A model loaded on the processor only showed far too little memory in use after loading
   (1.7 GB for Qwen3 14B, which takes about 10 GB): pieces of the mapped file past the 64th
   were not counted.
@@ -30,6 +96,15 @@ All notable changes are listed here. The project follows
   finish.
 - The local APIs also answer on `::1`, so programs that look up `localhost` and try IPv6
   first, such as those built on Node.js, reach them.
+- Discover no longer marks a file as Suggested when it does not fit this computer.
+- The pictures of a chat are let go when you open another one; they stayed in memory until
+  the app closed.
+- Every reply and API request left a 30-minute timer behind. There is one now.
+- Discover reads model headers and search results without holding up the window.
+- Counting the tokens of a conversation, and API answers without streaming, failed when
+  llama.cpp's answer was longer than 1 MB.
+- The memory planner hung until its time limit when it printed more than the app reads.
+- Get more models, in a chat's model list, opens Discover.
 
 ## 0.2.0 - 2026-12-14
 

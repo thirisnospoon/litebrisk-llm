@@ -21,12 +21,7 @@ use crate::Failure;
 const PRODUCT: &str = "litebrisk-llm";
 const PLATFORM: &str = "windows-x64";
 const KEY_VAR: &str = "LITEBRISK_LLM_UPDATE_KEY_FILE";
-const PACKAGE_FILES: [&str; 4] = [
-    "README.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
-    "THIRD-PARTY-NOTICES.txt",
-];
+const PACKAGE_FILES: [&str; 4] = ["README.md", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"];
 const PORTABLE_NOTE: &str = "This file keeps Litebrisk LLM portable: models, chats and \
 settings are kept in the\r\n'Litebrisk LLM' folder next to litebrisk-llm.exe instead of \
 %USERPROFILE%\\Litebrisk LLM.\r\nDelete this file to use %USERPROFILE%\\Litebrisk LLM.\r\n";

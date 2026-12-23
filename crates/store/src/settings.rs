@@ -20,6 +20,18 @@ pub enum Appearance {
     Dark,
 }
 
+/// The language of the window (ADR 0022).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// The display language of Windows, or English when the app does not speak it.
+    #[default]
+    System,
+    English,
+    Russian,
+    Ukrainian,
+}
+
 /// Where models run (ADR 0009).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,6 +110,7 @@ pub struct DiscoverView {
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
+    pub language: Language,
     /// No network access at all (ADR 0007).
     pub work_offline: bool,
     pub run_on: RunOn,

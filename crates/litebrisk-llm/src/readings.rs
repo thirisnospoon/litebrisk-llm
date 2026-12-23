@@ -8,6 +8,7 @@ use net::{Cancel, LocalError};
 use runtime::ChatError;
 
 use crate::shell::Shell;
+use crate::text::tr;
 
 /// Shorter chats read again in a few seconds; saving them is not worth the disk.
 pub(crate) const SAVE_FROM: u32 = 2048;
@@ -116,16 +117,20 @@ impl Shell {
         .detach();
     }
 
-    /// Measures the folder for Settings > Storage.
-    pub(crate) fn measure_readings(&mut self, cx: &mut Context<Self>) {
-        let dir = self.folder.readings_dir();
-        let measured = cx
-            .background_executor()
-            .spawn(async move { store::readings_size(&dir) });
+    /// Measures the data folder and the readings in it for Settings > Storage.
+    pub(crate) fn measure_storage(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder.clone();
+        let measured = cx.background_executor().spawn(async move {
+            (
+                store::readings_size(&folder.readings_dir()),
+                store::usage(&folder),
+            )
+        });
         cx.spawn(async move |this, cx| {
-            let size = measured.await.ok();
+            let (readings, usage) = measured.await;
             let _ = this.update(cx, |this, cx| {
-                this.readings_size = size;
+                this.readings_size = readings.ok();
+                this.storage_usage = usage.ok();
                 cx.notify();
             });
         })
@@ -133,6 +138,7 @@ impl Shell {
     }
 
     pub(crate) fn clear_readings(&mut self, cx: &mut Context<Self>) {
+        self.confirm_clear_readings = false;
         self.chats.saved_readings.clear();
         let dir = self.folder.readings_dir();
         let cleared = cx
@@ -140,7 +146,7 @@ impl Shell {
             .spawn(async move { store::remove_readings(&dir, |_, _| true) });
         cx.spawn(async move |this, cx| {
             let _ = cleared.await;
-            let _ = this.update(cx, |this, cx| this.measure_readings(cx));
+            let _ = this.update(cx, |this, cx| this.measure_storage(cx));
         })
         .detach();
     }
@@ -238,37 +244,59 @@ impl Shell {
 
         let t = &self.theme;
         let size = match self.readings_size {
-            Some(0) => "None saved".to_owned(),
+            Some(0) => tr("None saved").to_owned(),
             Some(size) => crate::format::bytes(size),
-            None => "Measuring…".to_owned(),
+            None => tr("Measuring…").to_owned(),
         };
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
             .pt(px(16.))
-            .child("Saved readings of long chats")
+            .child(tr("Saved readings of long chats"))
             .child(div().flex().items_center().gap(px(12.)).child(size).when(
                 self.readings_size.is_some_and(|s| s > 0),
                 |d| {
+                    if !self.confirm_clear_readings {
+                        return d.child(button(
+                            "clear-readings",
+                            tr("Clear"),
+                            ButtonKind::Secondary,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_clear_readings = true;
+                                cx.notify();
+                            }),
+                        ));
+                    }
                     d.child(button(
-                        "clear-readings",
-                        "Clear",
-                        ButtonKind::Secondary,
+                        "clear-readings-yes",
+                        tr("Clear readings"),
+                        ButtonKind::Danger,
                         t,
                         cx.listener(|this, _, _, cx| this.clear_readings(cx)),
+                    ))
+                    .child(button(
+                        "clear-readings-no",
+                        tr("Keep"),
+                        ButtonKind::Secondary,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_clear_readings = false;
+                            cx.notify();
+                        }),
                     ))
                 },
             ))
             .child(secondary(
                 t,
-                format!(
+                tr!(
                     "When you go back to a long chat, the model reads it from here in seconds \
                      instead of reading the whole conversation again. Kept for chats over \
-                     {} tokens, at most {} in all; the oldest go first. Clearing only makes \
-                     those chats slower to answer the first time.",
-                    crate::format::tokens(SAVE_FROM),
-                    crate::format::bytes(store::READINGS_CAP),
+                     {tokens} tokens, at most {size} in all; the oldest go first. Clearing only \
+                     makes those chats slower to answer the first time.",
+                    tokens = crate::format::tokens(SAVE_FROM),
+                    size = crate::format::bytes(store::READINGS_CAP)
                 ),
             ))
             .into_any_element()

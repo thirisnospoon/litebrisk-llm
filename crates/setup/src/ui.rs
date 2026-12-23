@@ -363,7 +363,7 @@ impl Setup {
                         div()
                             .text_size(px(12.))
                             .text_color(rgba(0xffffffaa))
-                            .child("Open source, MIT or Apache-2.0"),
+                            .child("Open source, GPL-3.0"),
                     ),
             )
     }

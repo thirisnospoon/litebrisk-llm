@@ -21,6 +21,10 @@ A server is a name, a base URL and, optionally, a key.
   again. A crash between the two leaves a server marked as having a key it lacks, and the
   first request says the key is missing. Removing the server deletes the key, and says so
   if Windows refuses. It is sent as a bearer token to that server only.
+- Change key replaces the key in place, or forgets it when the field is left empty. The
+  server must first answer `GET <base>/models` with the new one, so a mistyped key does not
+  replace a working one. The server cannot be removed while that runs: the key would be
+  written after its server was gone.
 - Adding a server asks `GET <base>/models` and keeps the model ids it lists: at most 200,
   each at most 200 characters of printable text, without control or bidirectional
   formatting characters. Refresh models asks again; an empty answer changes nothing,

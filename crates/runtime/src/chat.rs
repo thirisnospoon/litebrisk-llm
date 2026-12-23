@@ -12,7 +12,6 @@ use crate::Server;
 /// The server sends a token every few milliseconds while it generates, but reading a long
 /// prompt on a slow processor can take minutes before the first one.
 const IDLE: Duration = Duration::from_secs(300);
-const TOP_P: f64 = 0.95;
 /// Thinking at a low temperature goes round in circles: Qwen3 and others ask for at least
 /// this while the model thinks, whatever style the answer is in.
 const THINKING_TEMPERATURE: f64 = 0.6;
@@ -139,6 +138,8 @@ pub struct Finished {
     pub tokens_per_second: Option<f64>,
     /// Tokens of the context the conversation and the reply take.
     pub context_used: Option<u32>,
+    /// The tokens written, thinking included.
+    pub written: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -213,7 +214,6 @@ struct Request<'a> {
     messages: &'a [Message],
     stream: bool,
     temperature: f64,
-    top_p: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,6 +221,8 @@ struct Request<'a> {
     return_progress: bool,
 }
 
+/// The other sampling settings are left to the server, which takes the ones the model's
+/// author wrote in the file (`general.sampling.*`) and its own defaults for the rest.
 fn request(messages: &[Message], sampling: Sampling) -> Request<'_> {
     Request {
         messages,
@@ -231,7 +233,6 @@ fn request(messages: &[Message], sampling: Sampling) -> Request<'_> {
         } else {
             sampling.temperature.clamp(0.0, 2.0)
         },
-        top_p: TOP_P,
         chat_template_kwargs: sampling.thinking.kwargs(),
         thinking_budget_tokens: sampling.thinking.budget(),
         return_progress: true,
@@ -251,14 +252,14 @@ pub(crate) fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta
         return false;
     }
     let Ok(event) = serde_json::from_slice::<Value>(data) else {
-        state.error = Some("the runtime sent a reply that could not be read".into());
+        state.error = Some("the server sent a reply that could not be read".into());
         return false;
     };
     if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
         let message = error
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("the runtime reported an error");
+            .unwrap_or("the server reported an error");
         state.error = Some(message.chars().take(500).collect());
         return false;
     }
@@ -292,6 +293,9 @@ pub(crate) fn read_line(line: &[u8], state: &mut State, on_delta: &impl Fn(Delta
                 .iter()
                 .map(|key| event["timings"][key].as_u64())
                 .sum::<Option<u64>>()
+                .and_then(|n| u32::try_from(n).ok()),
+            written: event["timings"]["predicted_n"]
+                .as_u64()
                 .and_then(|n| u32::try_from(n).ok()),
         });
     }
@@ -387,6 +391,7 @@ mod tests {
                 cut_short: false,
                 tokens_per_second: Some(48.29),
                 context_used: Some(631),
+                written: Some(15),
             })
         );
     }

@@ -23,6 +23,7 @@ use self::fit::Fit;
 use crate::format;
 use crate::icons::icon;
 use crate::shell::{Shell, secondary};
+use crate::text::{count, tr};
 use crate::text_area::{Submitted, TextArea};
 use crate::widgets::{ButtonKind, button, icon_button, text_button};
 
@@ -65,6 +66,8 @@ pub(crate) struct ModelList {
     confirm_delete: Option<i64>,
     /// The model whose own settings are open.
     tuning: Option<i64>,
+    /// Its settings by hand are unfolded.
+    by_hand: bool,
     /// The speed run going on, and each model's runs once its settings were opened
     /// (ADR 0021).
     bench: Option<speed::Bench>,
@@ -88,7 +91,7 @@ impl Shell {
                         this.models.loaded = true;
                         this.models
                             .messages
-                            .push(format!("The model list could not be read: {error}.").into());
+                            .push(tr!("The model list could not be read: {error}.", error).into());
                         cx.notify();
                     });
                     return;
@@ -230,7 +233,7 @@ impl Shell {
                     Err(error) => this
                         .models
                         .messages
-                        .push(format!("The name could not be saved: {error}.").into()),
+                        .push(tr!("The name could not be saved: {error}.", error).into()),
                 }
                 cx.notify();
             });
@@ -244,7 +247,7 @@ impl Shell {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Import".into()),
+            prompt: Some(tr("Import").into()),
         });
         cx.spawn(async move |this, cx| {
             let paths = match picked.await {
@@ -252,9 +255,13 @@ impl Shell {
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(error)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.models
-                            .messages
-                            .push(format!("The file dialog could not open: {error:#}.").into());
+                        this.models.messages.push(
+                            tr!(
+                                "The file dialog could not open: {error}.",
+                                error = format!("{error:#}")
+                            )
+                            .into(),
+                        );
                         cx.notify();
                     });
                     return;
@@ -278,10 +285,9 @@ impl Shell {
                     this.models.importing -= 1;
                     match outcome {
                         Ok((Added::New(model), projector)) => this.add_row(model, projector, cx),
-                        Ok((Added::AlreadyListed(model), _)) => this
-                            .models
-                            .messages
-                            .push(format!("{} is already in the list.", model.new.name).into()),
+                        Ok((Added::AlreadyListed(model), _)) => this.models.messages.push(
+                            tr!("{name} is already in the list.", name = model.new.name).into(),
+                        ),
                         Err(message) => this.models.messages.push(message.into()),
                     }
                     cx.notify();
@@ -462,7 +468,7 @@ impl Shell {
                     Err(error) => this
                         .models
                         .messages
-                        .push(format!("The model could not be removed: {error}.").into()),
+                        .push(tr!("The model could not be removed: {error}.", error).into()),
                 }
                 cx.notify();
             });
@@ -507,31 +513,43 @@ impl Shell {
                 Ok(()) => {
                     // The runtime may take a moment to let go of the file after it is told
                     // to stop, so a file in use is tried again for two seconds.
-                    let mut outcome = std::fs::remove_file(&path);
-                    for _ in 0..20 {
-                        match &outcome {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                background.timer(Duration::from_millis(100)).await;
-                                outcome = std::fs::remove_file(&path);
+                    let (file, timers) = (path.clone(), background.clone());
+                    let outcome = background
+                        .spawn(async move {
+                            let mut outcome = std::fs::remove_file(&file);
+                            for _ in 0..20 {
+                                match &outcome {
+                                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                        timers.timer(Duration::from_millis(100)).await;
+                                        outcome = std::fs::remove_file(&file);
+                                    }
+                                    _ => break,
+                                }
                             }
-                            _ => break,
-                        }
-                    }
-                    // By now the runtime has let go of the projector too. One left behind
-                    // is small, and is used again only by a model in the same folder.
-                    if let Some(projector) = &projector {
-                        let _ = std::fs::remove_file(projector);
-                    }
+                            // By now the runtime has let go of the projector too. One left
+                            // behind is small, and is used again only by a model in the
+                            // same folder.
+                            if let Some(projector) = &projector {
+                                let _ = std::fs::remove_file(projector);
+                            }
+                            outcome
+                        })
+                        .await;
                     let message = match outcome {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!(
-                            "The model was taken off the list, but its file could not be deleted ({e}). Delete it in File Explorer: {}",
-                            path.display()
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(tr!(
+                            "The model was taken off the list, but its file could not be deleted \
+                             ({e}). Delete it in File Explorer: {path}",
+                            e,
+                            path = path.display()
                         )),
                         _ => None,
                     };
                     (true, message)
                 }
-                Err(error) => (false, Some(format!("The model could not be deleted: {error}."))),
+                Err(error) => (
+                    false,
+                    Some(tr!("The model could not be deleted: {error}.", error)),
+                ),
             };
             let _ = this.update(cx, |this, cx| {
                 if gone {
@@ -563,22 +581,27 @@ impl Shell {
         let downloaded: u64 = managed().map(|r| r.model.new.size_bytes).sum::<u64>()
             + projectors.values().sum::<u64>();
         let summary: SharedString = match list.rows.len() {
-            0 => "Models you download or import appear here.".into(),
-            n if downloaded == 0 => {
-                format!("{n} {}", if n == 1 { "model" } else { "models" }).into()
+            0 => tr("Models you download or add appear here.").into(),
+            n => {
+                let models = count!(n, "1 model", "{n} models");
+                if downloaded == 0 {
+                    models.into()
+                } else {
+                    tr!(
+                        "{models}, {size} downloaded",
+                        models,
+                        size = format::bytes(downloaded)
+                    )
+                    .into()
+                }
             }
-            n => format!(
-                "{n} {}, {} downloaded",
-                if n == 1 { "model" } else { "models" },
-                format::bytes(downloaded),
-            )
-            .into(),
         };
         let status = (list.importing > 0).then(|| {
-            SharedString::from(match list.importing {
-                1 => "Reading 1 file\u{2026}".to_owned(),
-                n => format!("Reading {n} files\u{2026}"),
-            })
+            count!(
+                list.importing,
+                "Reading 1 file\u{2026}",
+                "Reading {n} files\u{2026}"
+            )
         });
 
         let header = div()
@@ -596,7 +619,7 @@ impl Shell {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("My models"),
+                            .child(tr("My models")),
                     )
                     .child(
                         div()
@@ -613,7 +636,7 @@ impl Shell {
             })
             .child(button(
                 "import",
-                "Import a GGUF file",
+                tr("Add a model file"),
                 ButtonKind::Secondary,
                 &t,
                 cx.listener(|this, _, _, cx| this.pick_models(cx)),
@@ -636,7 +659,7 @@ impl Shell {
             div().flex().child(text_button(
                 "messages-dismiss",
                 Some("x"),
-                "Dismiss",
+                tr("Dismiss"),
                 &t,
                 cx.listener(|this, _, _, cx| {
                     this.models.messages.clear();
@@ -660,7 +683,7 @@ impl Shell {
                 .gap(px(12.))
                 .child(button(
                     "models-discover",
-                    "Find more models",
+                    tr("Find more models"),
                     if list.rows.is_empty() {
                         ButtonKind::Primary
                     } else {
@@ -671,9 +694,13 @@ impl Shell {
                 ))
                 .child(secondary(
                     &t,
-                    "Discover searches Hugging Face and shows whether each file fits \
-                     before you download it.",
-                ))
+                    tr(
+                        "Discover searches Hugging Face and shows whether each file fits before \
+                         you download it.",
+                    ),
+                )
+                .flex_1()
+                .min_w_0())
         });
 
         div()
@@ -717,6 +744,8 @@ impl Shell {
                 .gap(px(8.))
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .min_w_0()
                         .px(px(8.))
@@ -729,14 +758,14 @@ impl Shell {
                 )
                 .child(button(
                     ("rename-save", id as u64),
-                    "Save",
+                    tr("Save"),
                     ButtonKind::Primary,
                     &t,
                     cx.listener(|this, _, _, cx| this.finish_rename(cx)),
                 ))
                 .child(button(
                     ("rename-cancel", id as u64),
-                    "Cancel",
+                    tr("Cancel"),
                     ButtonKind::Secondary,
                     &t,
                     cx.listener(|this, _, _, cx| {
@@ -748,8 +777,9 @@ impl Shell {
                         .text_size(px(12.))
                         .text_color(t.text_muted)
                         .whitespace_nowrap()
-                        .child(format!(
-                            "Up to {MAX_LABEL} characters; empty for its own name"
+                        .child(tr!(
+                            "Up to {MAX_LABEL} characters; empty for its own name",
+                            MAX_LABEL
                         )),
                 )
                 .into_any_element();
@@ -785,7 +815,7 @@ impl Shell {
                 icon_button(
                     ("rename", id as u64),
                     "pencil",
-                    "Rename",
+                    tr("Rename"),
                     &t,
                     cx.listener(move |this, _, window, cx| this.start_rename(id, window, cx)),
                 )
@@ -802,13 +832,13 @@ impl Shell {
         let own = tune::summary(row.model.overrides);
         let helper = self
             .planned_helper(id)
-            .map(|h| format!("Writes faster with {}", h.display_name()));
+            .map(|h| tr!("Writes faster with {helper}", helper = h.display_name()));
         let details = [
             m.size_label.as_deref(),
             m.file_type.as_deref(),
             Some(&format::bytes(m.size_bytes)),
-            row.projector.is_some().then_some("Reads images"),
-            (!managed).then_some("Imported, stays where it is"),
+            row.projector.is_some().then_some(tr("Reads images")),
+            (!managed).then_some(tr("Imported, stays where it is")),
             helper.as_deref(),
             own.as_deref(),
         ]
@@ -821,10 +851,10 @@ impl Shell {
         let file_line = match row.file {
             FileState::Present if managed => None,
             FileState::Present => Some((t.text_muted, m.path.clone())),
-            FileState::Missing => Some((t.error, format!("File not found: {}", m.path))),
+            FileState::Missing => Some((t.error, tr!("File not found: {path}", path = m.path))),
             FileState::Changed => Some((
                 t.warning,
-                format!("The file changed since it was added: {}", m.path),
+                tr!("The file changed since it was added: {path}", path = m.path),
             )),
         };
         let path = PathBuf::from(&m.path);
@@ -838,18 +868,18 @@ impl Shell {
                     div()
                         .text_size(px(12.))
                         .text_color(t.text_muted)
-                        .child(format!("Delete {}?", format::bytes(m.size_bytes))),
+                        .child(tr!("Delete {size}?", size = format::bytes(m.size_bytes))),
                 )
                 .child(button(
                     ("delete-yes", id as u64),
-                    "Delete",
+                    tr("Delete"),
                     ButtonKind::Danger,
                     &t,
                     cx.listener(move |this, _, _, cx| this.delete_model(id, cx)),
                 ))
                 .child(button(
                     ("delete-no", id as u64),
-                    "Keep",
+                    tr("Keep"),
                     ButtonKind::Secondary,
                     &t,
                     cx.listener(|this, _, _, cx| {
@@ -866,7 +896,7 @@ impl Shell {
                 .when(row.file == FileState::Present, |d| {
                     d.child(button(
                         ("chat-on", id as u64),
-                        "New chat",
+                        tr("New chat"),
                         ButtonKind::Secondary,
                         &t,
                         cx.listener(move |this, _, _, cx| this.use_model_for_new_chat(id, cx)),
@@ -875,7 +905,7 @@ impl Shell {
                 .child(icon_button(
                     ("tune", id as u64),
                     "settings-2",
-                    "Settings for this model",
+                    tr("Settings for this model"),
                     &t,
                     cx.listener(move |this, _, _, cx| this.toggle_tuning(id, cx)),
                 ))
@@ -883,7 +913,7 @@ impl Shell {
                     d.child(icon_button(
                         ("reveal", id as u64),
                         "folder",
-                        "Show in folder",
+                        tr("Show in folder"),
                         &t,
                         move |_, _, cx| reveal(&path, cx),
                     ))
@@ -892,7 +922,7 @@ impl Shell {
                     icon_button(
                         ("remove", id as u64),
                         "trash-2",
-                        "Delete model",
+                        tr("Delete model"),
                         &t,
                         cx.listener(move |this, _, _, cx| {
                             this.models.confirm_delete = Some(id);
@@ -903,7 +933,7 @@ impl Shell {
                     icon_button(
                         ("remove", id as u64),
                         "x",
-                        "Remove from list (the file stays)",
+                        tr("Remove from list (the file stays)"),
                         &t,
                         cx.listener(move |this, _, _, cx| this.remove_model(id, cx)),
                     )
@@ -989,7 +1019,7 @@ async fn import_one(
     let added = db
         .add_model(new)
         .await
-        .map_err(|error| format!("The model could not be added: {error}."))?;
+        .map_err(|error| tr!("The model could not be added: {error}.", error))?;
     Ok((added, projector))
 }
 

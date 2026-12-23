@@ -60,7 +60,7 @@ pub fn measure_speed(
             replies.push(post("/v1/chat/completions", chat_body(ask)).await?);
         }
         speed(&read, &replies)
-            .ok_or_else(|| ChatError::Runtime("the runtime did not say how fast it ran".into()))
+            .ok_or_else(|| ChatError::Runtime("llama.cpp did not say how fast it ran".into()))
     }
 }
 

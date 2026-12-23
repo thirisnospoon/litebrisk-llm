@@ -13,6 +13,7 @@ use store::{ImageError, ImageFile, MAX_IMAGES};
 
 use crate::icons::icon;
 use crate::shell::Shell;
+use crate::text::{count, tr};
 use crate::widgets::{icon_button, tooltip};
 
 const STRIP_SIDE: f32 = 64.;
@@ -65,7 +66,7 @@ impl Shell {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach".into()),
+            prompt: Some(tr("Attach").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
@@ -104,8 +105,14 @@ impl Shell {
     fn prepare(&mut self, mut sources: Vec<Source>, cx: &mut Context<Self>) {
         let attached = &mut self.attached;
         let room = MAX_IMAGES.saturating_sub(attached.images.len() + attached.preparing);
-        attached.problem = (sources.len() > room)
-            .then(|| format!("A message can carry {MAX_IMAGES} images.").into());
+        attached.problem = (sources.len() > room).then(|| {
+            count!(
+                MAX_IMAGES,
+                "A message can carry 1 image.",
+                "A message can carry {n} images."
+            )
+            .into()
+        });
         sources.truncate(room);
         if sources.is_empty() {
             cx.notify();
@@ -154,17 +161,19 @@ impl Shell {
 
     pub(crate) fn no_images_reason(&self) -> SharedString {
         if self.chat_remote().is_some() {
-            return "Remote models are sent text only. Remove the images, or choose a model \
-                    in My models marked Reads images."
-                .into();
+            return tr(
+                "Remote models are sent text only. Remove the images, or choose a model in My \
+                 models marked Reads images.",
+            )
+            .into();
         }
         match self.chat_model() {
-            Some(m) => format!(
-                "{} does not read images. Choose a model marked Reads images in My models.",
-                m.display_name()
+            Some(m) => tr!(
+                "{name} does not read images. Choose a model marked Reads images in My models.",
+                name = m.display_name()
             )
             .into(),
-            None => "Choose a model for this chat first.".into(),
+            None => tr("Choose a model for this chat first.").into(),
         }
     }
 
@@ -183,7 +192,7 @@ impl Shell {
             icon_button(
                 "attach",
                 "image-plus",
-                "Attach images",
+                tr("Attach images"),
                 &t,
                 cx.listener(|this, _, _, cx| this.pick_images(cx)),
             )
@@ -198,8 +207,10 @@ impl Shell {
                 .justify_center()
                 .opacity(0.45)
                 .tooltip(tooltip(
-                    "This model does not read images. Models that do are marked Reads images \
-                     in My models.",
+                    tr(
+                        "This model does not read images. Models that do are marked Reads images \
+                         in My models.",
+                    ),
                     t,
                 ))
                 .child(icon("image-plus", 16., t.text_muted))
@@ -228,7 +239,12 @@ impl Shell {
                 .border_color(t.divider)
                 .bg(t.panel)
                 .when_some(path, |d, path| {
-                    d.child(img(path).size_full().object_fit(ObjectFit::Cover))
+                    d.child(
+                        img(path)
+                            .image_cache(&self.chats.pictures)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
                 })
                 .child(
                     div()
@@ -246,7 +262,7 @@ impl Shell {
                         .border_color(t.divider)
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
-                        .tooltip(tooltip("Remove image", t))
+                        .tooltip(tooltip(tr("Remove image"), t))
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_attached(ix, cx)))
                         .child(icon("x", 12., t.text)),
                 )
@@ -263,7 +279,7 @@ impl Shell {
                 .border_color(t.divider)
                 .text_size(px(12.))
                 .text_color(t.text_muted)
-                .child("Reading")
+                .child(tr("Reading"))
         });
         Some(
             div()
@@ -313,14 +329,20 @@ impl Shell {
                 .bg(t.panel)
                 .cursor_pointer()
                 .tooltip(tooltip(
-                    format!(
-                        "{} \u{00d7} {} px. Click to open.",
-                        image.width, image.height
+                    tr!(
+                        "{width} \u{00d7} {height} px. Click to open.",
+                        width = image.width,
+                        height = image.height
                     ),
                     t,
                 ))
                 .when_some(thumb, |d, thumb| {
-                    d.child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                    d.child(
+                        img(thumb)
+                            .image_cache(&self.chats.pictures)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
                 })
                 .when_some(full, |d, full| {
                     d.on_click(move |_, _, cx| cx.open_with_system(&full))
@@ -367,16 +389,16 @@ impl Source {
     fn name(&self) -> String {
         match self {
             Source::File(path) => path.file_name().map_or_else(
-                || "The file".to_owned(),
+                || tr("The file").to_owned(),
                 |n| n.to_string_lossy().into_owned(),
             ),
-            Source::Bytes(_) => "The pasted image".to_owned(),
+            Source::Bytes(_) => tr("The pasted image").to_owned(),
         }
     }
 }
 
 fn image_problem(name: &str, error: &ImageError) -> SharedString {
-    format!("{name} was not attached: {error}.").into()
+    tr!("{name} was not attached: {error}.", name, error).into()
 }
 
 /// `width` by `height` scaled to fit a square of `side`, never larger than it is.

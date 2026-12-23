@@ -1,27 +1,37 @@
 //! Numbers as people read them.
 
+use crate::text::{count, decimal, tr};
+
 /// A file size the way File Explorer shows it: powers of 1024, labelled KB, MB, GB, so the
 /// two agree when the user compares them.
 pub(crate) fn bytes(n: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if n == 1 {
-        return "1 byte".to_owned();
+    if n < 1024 {
+        return count!(n, "1 byte", "{n} bytes");
     }
+    let (value, digits, unit) = scaled(n);
+    let unit = [tr("KB"), tr("MB"), tr("GB"), tr("TB")][unit];
+    format!("{} {unit}", decimal(value, digits))
+}
+
+/// [`bytes`] in English whatever the language of the window, for the problem report.
+pub(crate) fn english_bytes(n: u64) -> String {
     if n < 1024 {
         return format!("{n} bytes");
     }
+    let (value, digits, unit) = scaled(n);
+    format!("{value:.digits$} {}", ["KB", "MB", "GB", "TB"][unit])
+}
+
+/// `n` in the largest fitting unit from KB (0) to TB (3), and how many digits to show.
+fn scaled(n: u64) -> (f64, usize, usize) {
     let mut value = n as f64 / 1024.0;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    while value >= 1024.0 && unit < 3 {
         value /= 1024.0;
         unit += 1;
     }
     // Three significant figures at most: "4.6 GB", "38.2 GB", "610 MB".
-    if value >= 100.0 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    (value, if value >= 100.0 { 0 } else { 1 }, unit)
 }
 
 /// A context length: "4K" for 4,096 tokens, as model cards and llama.cpp write it.
@@ -37,25 +47,39 @@ pub(crate) fn tokens(n: u32) -> String {
 pub(crate) fn thousands(n: u32) -> String {
     match n {
         0..1024 => n.to_string(),
-        1024..10_240 => format!("{:.1}K", f64::from(n) / 1024.0),
+        1024..10_240 => format!("{}K", decimal(f64::from(n) / 1024.0, 1)),
         _ => format!("{}K", n / 1024),
+    }
+}
+
+/// How fast a reply was written, next to how fast people read: about 5 tokens a second.
+pub(crate) fn pace(tokens_per_second: f64) -> &'static str {
+    if tokens_per_second >= 15. {
+        tr("Fast")
+    } else if tokens_per_second >= 5. {
+        tr("At reading pace")
+    } else {
+        tr("Slower than reading")
     }
 }
 
 /// "today", "3 days ago", "2 months ago", "1 year ago": coarse on purpose.
 pub(crate) fn ago(now: i64, then: i64) -> String {
     let days = (now - then).max(0) / 86_400;
-    let (n, unit) = match days {
-        0 => return "today".to_owned(),
-        1..31 => (days, "day"),
-        31..365 => (days / 30, "month"),
-        _ => (days / 365, "year"),
-    };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+    match days {
+        0 => tr("today").to_owned(),
+        1..31 => count!(days, "1 day ago", "{n} days ago"),
+        31..365 => count!(days / 30, "1 month ago", "{n} months ago"),
+        _ => count!(days / 365, "1 year ago", "{n} years ago"),
+    }
 }
 
 /// `text` with its first letter capitalized, for an error message that starts a sentence.
+/// llama.cpp keeps its own spelling.
 pub(crate) fn sentence(text: &str) -> String {
+    if text.starts_with("llama.cpp") {
+        return text.to_owned();
+    }
     let mut chars = text.chars();
     chars
         .next()
@@ -80,6 +104,7 @@ mod tests {
         assert_eq!(sentence("cannot read x"), "Cannot read x");
         assert_eq!(sentence("éclair"), "Éclair");
         assert_eq!(sentence(""), "");
+        assert_eq!(sentence("llama.cpp stopped"), "llama.cpp stopped");
     }
 
     #[test]

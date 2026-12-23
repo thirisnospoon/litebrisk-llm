@@ -76,8 +76,9 @@ pub fn install(zip: &Path, dir: &Path, manifest: Option<&Manifest>) -> Result<us
     if !dir.join(PORTABLE).exists() {
         files.retain(|f| f != Path::new(PORTABLE));
     }
+    let previous = recorded(dir);
     let count = swap(&staging.0.join(&root), &files, dir)?;
-    record(dir, &files);
+    record(dir, &files, &previous);
     Ok(count)
 }
 
@@ -289,10 +290,21 @@ fn swap(from: &Path, files: &[PathBuf], dir: &Path) -> Result<usize, ApplyError>
     Ok(done.len())
 }
 
-/// Adds `files` to the install's record, for the uninstaller.
-fn record(dir: &Path, files: &[PathBuf]) {
-    let mut names = recorded(dir);
-    names.extend(files.iter().map(|f| f.to_string_lossy().replace('\\', "/")));
+/// Records `files` for the uninstaller, and removes the files of the `previous` package
+/// that this one no longer has, such as the license texts of an earlier license. A file
+/// that cannot be removed stays recorded, so the uninstaller still takes it.
+fn record(dir: &Path, files: &[PathBuf], previous: &BTreeSet<String>) {
+    let mut names: BTreeSet<String> = files
+        .iter()
+        .map(|f| f.to_string_lossy().replace('\\', "/"))
+        .collect();
+    let gone: Vec<String> = previous.difference(&names).cloned().collect();
+    for name in gone {
+        let path = dir.join(&name);
+        if path.is_file() && fs::remove_file(&path).is_err() {
+            names.insert(name);
+        }
+    }
     let text: String = names.into_iter().map(|n| n + "\n").collect();
     let _ = fs::write(dir.join(RECORD), text);
 }
@@ -477,6 +489,41 @@ pub(crate) mod tests {
             Err(ApplyError::NotSigned(_))
         ));
         assert_eq!(fs::read(dir.join(EXE)).unwrap(), b"current");
+    }
+
+    #[test]
+    fn files_the_new_package_no_longer_has_are_removed() {
+        let t = TestDir::new();
+        let (zip, dir) = (t.path().join("p.zip"), t.path().join("app"));
+        let old: &[(&str, &[u8])] = &[
+            (
+                "litebrisk-llm-0.2.0-windows-x64/litebrisk-llm.exe",
+                b"old exe",
+            ),
+            ("litebrisk-llm-0.2.0-windows-x64/LICENSE-MIT", b"mit"),
+        ];
+        make_zip(&zip, old);
+        install(&zip, &dir, None).unwrap();
+        fs::write(dir.join("LICENSE-APACHE.mine"), b"user").unwrap();
+        let new: &[(&str, &[u8])] = &[
+            (
+                "litebrisk-llm-0.3.0-windows-x64/litebrisk-llm.exe",
+                b"new exe",
+            ),
+            ("litebrisk-llm-0.3.0-windows-x64/LICENSE", b"gpl"),
+        ];
+        make_zip(&zip, new);
+        install(&zip, &dir, None).unwrap();
+        assert!(!dir.join("LICENSE-MIT").exists());
+        assert_eq!(fs::read(dir.join("LICENSE")).unwrap(), b"gpl");
+        assert!(
+            dir.join("LICENSE-APACHE.mine").exists(),
+            "not the package's: kept"
+        );
+        assert_eq!(
+            recorded(&dir),
+            ["LICENSE".to_owned(), EXE.to_owned()].into_iter().collect()
+        );
     }
 
     #[test]

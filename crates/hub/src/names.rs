@@ -92,6 +92,52 @@ pub fn quant(name: &str) -> Option<&str> {
     (known && shaped).then_some(last)
 }
 
+/// What a quantization means for the person choosing a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Rough,
+    Balanced,
+    High,
+    Full,
+}
+
+impl Quality {
+    pub fn name(self) -> &'static str {
+        match self {
+            Quality::Rough => "Rough",
+            Quality::Balanced => "Balanced",
+            Quality::High => "High quality",
+            Quality::Full => "Full quality",
+        }
+    }
+
+    pub fn means(self) -> &'static str {
+        match self {
+            Quality::Rough => "takes the least memory, but answers are noticeably worse",
+            Quality::Balanced => "much smaller than the original and almost as good",
+            Quality::High => "closer to the original, slower and larger",
+            Quality::Full => "as good as the original, the slowest and largest",
+        }
+    }
+}
+
+/// The quality `quant` (as [`quant`] finds it) stands for, by the bits it keeps per weight.
+pub fn quality(quant: &str) -> Option<Quality> {
+    let bits: u32 = quant
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    match bits {
+        1..=3 => Some(Quality::Rough),
+        4 => Some(Quality::Balanced),
+        5..=7 => Some(Quality::High),
+        8..=32 => Some(Quality::Full),
+        _ => None,
+    }
+}
+
 /// The parameter count a repository's name gives, such as 27 billion for
 /// `Qwen3.8-27B-GGUF` or 360 million for `SmolLM2-360M-GGUF`: a number standing alone between
 /// separators and followed by `B` or `M`. The first one counts, so `35B-A3B` is the total,

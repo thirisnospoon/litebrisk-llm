@@ -1,5 +1,6 @@
 //! What Windows says about itself and the processor, for problem reports.
 
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 use crate::install::{get_dword, get_string};
@@ -40,6 +41,25 @@ pub fn processor() -> Option<String> {
     let name = get_string(HKEY_LOCAL_MACHINE, PROCESSOR, "ProcessorNameString")?;
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     (!name.is_empty()).then_some(name)
+}
+
+/// The display language of Windows, as far as the app tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayLanguage {
+    Russian,
+    Ukrainian,
+    Other,
+}
+
+pub fn display_language() -> DisplayLanguage {
+    // SAFETY: takes nothing and only returns the language identifier.
+    let id = unsafe { GetUserDefaultUILanguage() };
+    // The low ten bits are the language, the rest the region.
+    match id & 0x3ff {
+        0x19 => DisplayLanguage::Russian,
+        0x22 => DisplayLanguage::Ukrainian,
+        _ => DisplayLanguage::Other,
+    }
 }
 
 /// Logical processors.

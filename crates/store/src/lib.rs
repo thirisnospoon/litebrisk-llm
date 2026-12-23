@@ -10,12 +10,15 @@ mod lock;
 mod models;
 mod projector;
 mod projects;
+mod prompts;
 mod readings;
 pub mod relocate;
 mod remotes;
 mod settings;
 mod speeds;
+mod usage;
 
+pub use atomic::write as write_file;
 pub use chats::{
     Chat, Fork, Found, MATCH_END, MATCH_START, MAX_FOUND, Message, MessageUpdate, Role, Status,
 };
@@ -31,16 +34,18 @@ pub use models::{
 };
 pub use projector::{Projector, find_projector};
 pub use projects::{MAX_PROJECT_NAME, Project};
+pub use prompts::{MAX_PROMPT, Prompt};
 pub use readings::{
     READINGS_CAP, reading_file, reading_is_current, reading_of, readings_size, remove_readings,
     trim_readings,
 };
 pub use remotes::{MAX_SERVER_NAME, RemoteModel, RemoteServer};
 pub use settings::{
-    Appearance, DiscoverView, Effort, Loaded, RunOn, Settings, SettingsError, SettingsProblem,
-    SettingsWriter, Style,
+    Appearance, DiscoverView, Effort, Language, Loaded, RunOn, Settings, SettingsError,
+    SettingsProblem, SettingsWriter, Style,
 };
 pub use speeds::{MAX_SPEED_RUNS, SpeedRun, SpeedTrial};
+pub use usage::{Usage, usage};
 
 #[cfg(test)]
 pub(crate) mod test_dir {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Replaces `path` with `bytes` so that a crash leaves either the old file or the new one,
 /// never a mix: the bytes go to a temporary file in the same folder, are flushed to disk, and
 /// the temporary file is renamed over `path`.
-pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temp = temp_path(path)?;
     let result = write_new(&temp, bytes).and_then(|()| fs::rename(&temp, path));
     if result.is_err() {

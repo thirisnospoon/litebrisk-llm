@@ -9,7 +9,7 @@ yanked = "deny"
 [licenses]
 version = 2
 confidence-threshold = 0.9
-# Permissive licenses only: the app ships as one binary under MIT OR Apache-2.0.
+# Permissive licenses only, all of them compatible with GPL-3.0, which the app ships under.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -25,6 +25,8 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+# Crates of this workspace are not published; their license is the workspace's.
+private = { ignore = true }
 
 [bans]
 multiple-versions = "warn"

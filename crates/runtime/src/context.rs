@@ -8,7 +8,6 @@
 //! the last prompt, and every change to that start makes it read the whole conversation
 //! again.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use net::{Cancel, LocalPost, Net};
@@ -49,7 +48,7 @@ pub fn count_tokens(
         let rendered = post_json(&net, port, &key, "/apply-template", template, &cancel).await?;
         let Some(prompt) = rendered["prompt"].as_str() else {
             return Err(ChatError::Runtime(
-                "the runtime could not lay out the conversation".into(),
+                "llama.cpp could not lay out the conversation".into(),
             ));
         };
         let body = serde_json::to_vec(&serde_json::json!({ "content": prompt }))
@@ -58,9 +57,7 @@ pub fn count_tokens(
         tokens["tokens"]
             .as_array()
             .map(|t| u32::try_from(t.len()).unwrap_or(u32::MAX))
-            .ok_or_else(|| {
-                ChatError::Runtime("the runtime could not count the conversation".into())
-            })
+            .ok_or_else(|| ChatError::Runtime("llama.cpp could not count the conversation".into()))
     }
 }
 
@@ -79,30 +76,9 @@ pub(crate) async fn post_json(
         body,
         idle: IDLE,
     };
-    let answer = Arc::new(Mutex::new((Vec::new(), false)));
-    let kept = answer.clone();
-    net.local_stream(
-        post,
-        move |line| {
-            let mut answer = kept.lock().unwrap_or_else(|e| e.into_inner());
-            if answer.0.len() + line.len() > MAX_ANSWER {
-                answer.1 = true;
-                return false;
-            }
-            answer.0.extend_from_slice(line);
-            true
-        },
-        cancel,
-    )
-    .await?;
-    let answer = std::mem::take(&mut *answer.lock().unwrap_or_else(|e| e.into_inner()));
-    if answer.1 {
-        return Err(ChatError::Runtime(
-            "the runtime sent too long an answer".into(),
-        ));
-    }
-    serde_json::from_slice(&answer.0)
-        .map_err(|_| ChatError::Runtime("the runtime sent an answer that could not be read".into()))
+    let answer = net.local_answer(post, MAX_ANSWER, cancel).await?;
+    serde_json::from_slice(&answer)
+        .map_err(|_| ChatError::Runtime("llama.cpp sent an answer that could not be read".into()))
 }
 
 /// The room a context of `context` tokens keeps free for the reply, thinking included.
@@ -118,6 +94,15 @@ pub fn reply_room(context: u32, thinking: ThinkingArg) -> u32 {
         ThinkingArg::Default | ThinkingArg::Enabled { on: false, .. } => 2048,
     };
     wanted.min(context / 2)
+}
+
+/// Whether a reply that filled the context can go on once the messages before it are left out:
+/// it has to leave room itself. `written` tokens made `written_len` bytes of text, thinking
+/// included, and the reply that is sent back is `reply_len` bytes.
+pub fn room_to_go_on(context: u32, written: u32, written_len: usize, reply_len: usize) -> bool {
+    let tokens = u64::from(written) * reply_len as u64 / written_len.max(1) as u64;
+    let room = context.saturating_sub(reply_room(context, ThinkingArg::Default));
+    tokens < u64::from(room)
 }
 
 /// One message of the conversation, as [`trim_point`] sees it.
@@ -154,6 +139,55 @@ pub fn trim_point(turns: &[Turn], fixed: usize, counted: u32, room: u32) -> Opti
         }
     }
     Some(start)
+}
+
+/// The bytes [`earlier_asks`] may take: a tenth of `context` tokens, at what ordinary text
+/// takes in the scripts the vocabularies cover well.
+pub fn asks_room(context: u32) -> usize {
+    (context / 10) as usize * 4
+}
+
+/// What the model is told of the part of a conversation that no longer fits its context
+/// (docs/adr/0023-long-chats.md): `asks`, the user's messages of that part in order, in at
+/// most `room` bytes. The longest are cut first. `None` when there is nothing to tell.
+pub fn earlier_asks(asks: &[&str], room: usize) -> Option<String> {
+    const HEADING: &str = "Earlier in this conversation, in messages that are no longer shown, \
+                           the user wrote:";
+    const BULLET: &str = "\n- ";
+    const CUT_MARK: &str = "\u{2026}";
+    /// Shorter pieces say too little to be worth sending.
+    const SHORTEST_CUT: usize = 80;
+    let room = room.checked_sub(HEADING.len())?;
+    let asks: Vec<&str> = asks
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let taken = |asks: &[&str], cut: usize| {
+        asks.iter()
+            .map(|a| BULLET.len() + a.len().min(cut) + CUT_MARK.len())
+            .sum::<usize>()
+    };
+    let first = (0..asks.len()).find(|&ix| taken(&asks[ix..], SHORTEST_CUT) <= room)?;
+    let asks = &asks[first..];
+    let (mut cut, mut too_long) = (SHORTEST_CUT, room + 1);
+    while cut + 1 < too_long {
+        let middle = usize::midpoint(cut, too_long);
+        if taken(asks, middle) <= room {
+            cut = middle;
+        } else {
+            too_long = middle;
+        }
+    }
+    let mut told = HEADING.to_owned();
+    for ask in asks {
+        told.push_str(BULLET);
+        told.push_str(&ask[..ask.floor_char_boundary(cut)]);
+        if ask.len() > cut {
+            told.push_str(CUT_MARK);
+        }
+    }
+    Some(told)
 }
 
 /// Whether the end of `text` is one piece repeated over and over: a model that lost its way
@@ -221,6 +255,37 @@ mod tests {
     }
 
     #[test]
+    fn earlier_asks_are_kept_whole_until_they_do_not_fit() {
+        let room = asks_room(4096);
+        assert_eq!(room, 1636);
+        assert_eq!(earlier_asks(&[], room), None);
+        assert_eq!(earlier_asks(&[" \n"], room), None);
+        let told = earlier_asks(&[" I am Marina.\n", "My son is Lev."], room).unwrap();
+        assert!(told.ends_with("the user wrote:\n- I am Marina.\n- My son is Lev."));
+
+        // The paste is cut, the short ones stay whole.
+        let paste = "\u{457}".repeat(5000);
+        let told = earlier_asks(&["I am Marina.", &paste, "My son is Lev."], room).unwrap();
+        assert!(told.contains("- I am Marina.\n- \u{457}"));
+        assert!(told.ends_with("\u{457}\u{2026}\n- My son is Lev."));
+        assert!((room - 20..=room).contains(&told.len()), "{}", told.len());
+
+        // More of them than there is room for: the oldest go.
+        let many: Vec<String> = (0..100)
+            .map(|i| format!("{i:03} {}", "x".repeat(200)))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let told = earlier_asks(&many, room).unwrap();
+        assert!(!told.contains("- 080 ") && told.contains("- 090 ") && told.contains("- 099 "));
+        assert!(told.len() <= room);
+        let told = earlier_asks(&["ok"; 1000], room).unwrap();
+        assert!(told.len() <= room);
+        for room in [0, 90, 120] {
+            assert_eq!(earlier_asks(&[&paste], room), None);
+        }
+    }
+
+    #[test]
     fn the_reply_keeps_room_for_its_thinking() {
         let off = ThinkingArg::Enabled {
             on: false,
@@ -239,6 +304,17 @@ mod tests {
         assert_eq!(reply_room(32_768, high), 8192);
         assert_eq!(reply_room(4096, high), 2048);
         assert_eq!(reply_room(32_768, ThinkingArg::Effort("low")), 8192);
+    }
+
+    #[test]
+    fn a_reply_goes_on_only_when_it_leaves_room_itself() {
+        assert!(room_to_go_on(4096, 1000, 4000, 4000));
+        assert!(!room_to_go_on(4096, 3500, 14_000, 14_000));
+        // A short answer after long thinking, which is not sent back.
+        assert!(room_to_go_on(4096, 3500, 14_000, 1000));
+        // The end of a long reply that went on once already.
+        assert!(!room_to_go_on(4096, 500, 2000, 14_000));
+        assert!(!room_to_go_on(4096, 10, 0, 2_000_000));
     }
 
     #[test]

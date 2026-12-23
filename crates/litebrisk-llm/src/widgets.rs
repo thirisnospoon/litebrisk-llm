@@ -2,10 +2,10 @@
 //! text, 6 px corners. Each takes the theme it draws with.
 
 use gpui::{
-    AnyElement, App, AppContext, BoxShadow, ClickEvent, Corner, Div, ElementId, FontWeight,
-    InteractiveElement, IntoElement, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, hsla, point,
-    prelude::FluentBuilder, px, transparent_black,
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Corner, Div, ElementId, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, hsla, point,
+    prelude::FluentBuilder, px, relative, transparent_black,
 };
 
 use crate::icons::icon;
@@ -108,11 +108,46 @@ pub(crate) fn button(
     }
 }
 
+/// A button that cannot be used now, in place of [`button`]: it takes no clicks and no
+/// focus, and its tooltip says why.
+pub(crate) fn unavailable(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    why: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(CONTROL_H))
+        .px(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.divider)
+        .text_size(px(13.))
+        .text_color(theme.text_muted.opacity(0.7))
+        .tooltip(tooltip(why, *theme))
+        .child(label.into())
+}
+
 /// A square button with only an icon; `label` names it for the tooltip.
 pub(crate) fn icon_button(
     id: impl Into<ElementId>,
     icon_name: &'static str,
     label: &'static str,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    unnamed_icon_button(id, icon_name, theme, on_click).tooltip(tooltip(label, *theme))
+}
+
+/// An [`icon_button`] without its tooltip, for while the menu it opened would be under it.
+pub(crate) fn unnamed_icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
     theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -123,7 +158,6 @@ pub(crate) fn icon_button(
         .justify_center()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
-        .tooltip(tooltip(label, *theme))
         .child(icon(icon_name, 16., theme.text_muted))
 }
 
@@ -208,9 +242,11 @@ pub(crate) enum Opens {
 
 /// A popover for the control it is placed next to, whose parent must be `relative()`. It
 /// is drawn above everything else, kept inside the window, and a press anywhere outside
-/// it calls `dismiss` with the press.
+/// it calls `dismiss` with the press. Whoever opens it gives `focus` the keyboard, and the arrow
+/// keys then move between the controls in it.
 pub(crate) fn popover(
     opens: Opens,
+    focus: &FocusHandle,
     content: impl IntoElement,
     dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -218,6 +254,7 @@ pub(crate) fn popover(
         Opens::Up => (div().absolute().top_0().left_0(), Corner::BottomLeft),
         Opens::DownLeftward => (div().absolute().bottom_0().right_0(), Corner::TopRight),
     };
+    let focus = focus.clone();
     let gap = |d: Div| match opens {
         Opens::Up => d.mb(px(6.)),
         Opens::DownLeftward => d.mt(px(6.)),
@@ -230,6 +267,22 @@ pub(crate) fn popover(
                 .child(
                     gap(div())
                         .occlude()
+                        .track_focus(&focus)
+                        .on_key_down(move |event, window, cx| {
+                            let before = window.focused(cx);
+                            match event.keystroke.key.as_str() {
+                                "down" | "right" => window.focus_next(),
+                                "up" | "left" => window.focus_prev(),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                            // At either end the focus stays where it was.
+                            if let Some(before) = before
+                                && !focus.contains_focused(window, cx)
+                            {
+                                window.focus(&before);
+                            }
+                        })
                         .on_mouse_down_out(dismiss)
                         .child(content),
                 ),
@@ -238,10 +291,29 @@ pub(crate) fn popover(
     )
 }
 
+/// A thin line filled to `percent`, under text that says the same.
+pub(crate) fn progress_line(theme: &Theme, percent: u8) -> Div {
+    div()
+        .mt(px(6.))
+        .w(px(200.))
+        .h(px(4.))
+        .rounded(px(2.))
+        .bg(theme.divider)
+        .child(
+            div()
+                .h_full()
+                .w(relative(f32::from(percent.min(100)) / 100.))
+                .rounded(px(2.))
+                .bg(theme.fill),
+        )
+}
+
 /// A row of [`segment`]s.
 pub(crate) fn segments(theme: &Theme) -> Div {
     div()
+        .max_w_full()
         .flex()
+        .flex_wrap()
         .gap(px(2.))
         .p(px(2.))
         .rounded(px(8.))
@@ -291,7 +363,6 @@ pub(crate) fn menu_item(
 /// A section heading inside a panel: small, muted, semibold.
 pub(crate) fn heading(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
-        .px(px(8.))
         .pt(px(12.))
         .pb(px(4.))
         .text_size(px(12.))
@@ -326,6 +397,8 @@ pub(crate) fn checkbox(
     pressable(id, theme, Box::new(on_click))
         .h(px(CONTROL_H))
         .px(px(6.))
+        // The box lines up with the text around it; the padding is for the hover fill.
+        .ml(px(-7.))
         .gap(px(8.))
         .text_size(px(13.))
         .hover(move |s| s.bg(hover))

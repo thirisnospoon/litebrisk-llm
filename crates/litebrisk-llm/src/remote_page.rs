@@ -11,9 +11,10 @@ use store::{RemoteModel, RemoteServer};
 
 use crate::format;
 use crate::shell::{Shell, secondary, title};
+use crate::text::{count, tr};
 use crate::text_area::TextArea;
 use crate::theme::Theme;
-use crate::widgets::{ButtonKind, button};
+use crate::widgets::{ButtonKind, button, unavailable};
 
 /// API keys are rarely past 200 characters; anything far past that was not one.
 const MAX_KEY: usize = 4096;
@@ -27,6 +28,9 @@ pub(crate) struct Remotes {
     /// A server being added or refreshed; its id, or `None` for one being added.
     busy: Option<Option<i64>>,
     confirm_delete: Option<i64>,
+    /// The server whose key is being changed, and the field for the new one.
+    rekeying: Option<i64>,
+    new_key: Entity<TextArea>,
     problem: Option<SharedString>,
 }
 
@@ -40,12 +44,14 @@ impl Remotes {
             key: cx.new(|cx| TextArea::new("Key, if the server needs one".into(), theme, cx)),
             busy: None,
             confirm_delete: None,
+            rekeying: None,
+            new_key: cx.new(|cx| TextArea::new("New key; leave empty for none".into(), theme, cx)),
             problem: None,
         }
     }
 
     pub(crate) fn set_theme(&mut self, theme: Theme, cx: &mut Context<Shell>) {
-        for field in [&self.name, &self.address, &self.key] {
+        for field in [&self.name, &self.address, &self.key, &self.new_key] {
             field.update(cx, |f, cx| f.set_theme(theme, cx));
         }
     }
@@ -80,20 +86,24 @@ pub(crate) fn host_of(server: &RemoteServer) -> String {
         .unwrap_or_else(|| server.base_url.clone())
 }
 
+fn plausible_key(key: &str) -> bool {
+    key.len() <= MAX_KEY && !key.chars().any(char::is_control)
+}
+
 /// What a failed model list means for the person adding the server.
 fn list_problem(error: &runtime::ChatError) -> SharedString {
     match error {
         runtime::ChatError::Remote(e) if e.is_unauthorized() => {
-            "The server refused the key. Check that it was copied whole.".into()
+            tr("The server refused the key. Check that it was copied whole.").into()
         }
-        runtime::ChatError::Remote(net::RemoteError::Status { status: 404, .. }) => {
-            "The server has no model list at this address. OpenAI-compatible addresses \
-             usually end in /v1."
-                .into()
-        }
-        _ => format!(
-            "The server's models could not be listed: {}.",
-            format::sentence(&error.to_string())
+        runtime::ChatError::Remote(net::RemoteError::Status { status: 404, .. }) => tr(
+            "The server has no model list at this address. OpenAI-compatible addresses usually \
+             end in /v1.",
+        )
+        .into(),
+        _ => tr!(
+            "The server's models could not be listed: {error}.",
+            error = format::sentence(&error.to_string())
         )
         .into(),
     }
@@ -112,8 +122,9 @@ impl Shell {
                         this.remotes.models = models;
                     }
                     Err(error) => {
-                        this.remotes.problem =
-                            Some(format!("The remote servers could not be read: {error}.").into());
+                        this.remotes.problem = Some(
+                            tr!("The remote servers could not be read: {error}.", error).into(),
+                        );
                     }
                 }
                 cx.notify();
@@ -136,17 +147,20 @@ impl Shell {
             }
             match platform::credential::read(&target) {
                 Ok(Some(bytes)) => String::from_utf8(bytes).map(Some).map_err(|_| {
-                    "The server's key in Credential Manager is not text. Remove the server and \
-                     add it again."
-                        .into()
+                    tr(
+                        "The server's key in Credential Manager is not text. Enter it again in \
+                         Settings > Remote servers.",
+                    )
+                    .into()
                 }),
-                Ok(None) => Err(
-                    "The server's key is missing from Credential Manager. Remove \
-                                 the server and add it again."
-                        .into(),
-                ),
-                Err(error) => Err(format!(
-                    "The server's key could not be read from Credential Manager ({error})."
+                Ok(None) => Err(tr(
+                    "The server's key is missing from Credential Manager. Enter it again in \
+                     Settings > Remote servers.",
+                )
+                .into()),
+                Err(error) => Err(tr!(
+                    "The server's key could not be read from Credential Manager ({error}).",
+                    error
                 )
                 .into()),
             }
@@ -168,13 +182,13 @@ impl Shell {
                 return;
             }
         };
-        if key.len() > MAX_KEY || key.chars().any(char::is_control) {
-            self.remotes.problem = Some("That does not look like a key.".into());
+        if !plausible_key(&key) {
+            self.remotes.problem = Some(tr("That does not look like a key.").into());
             cx.notify();
             return;
         }
         let name = if name.is_empty() {
-            base.host_str().unwrap_or("Server").to_owned()
+            base.host_str().unwrap_or(tr("Server")).to_owned()
         } else {
             name
         };
@@ -188,12 +202,12 @@ impl Shell {
             let outcome: Result<(), SharedString> = async {
                 let models = listed.await.map_err(|e| list_problem(&e))?;
                 if models.is_empty() {
-                    return Err("The server lists no models.".into());
+                    return Err(tr("The server lists no models.").into());
                 }
                 let server = db
                     .add_remote_server(&name, base.to_string(), key.is_some(), models)
                     .await
-                    .map_err(|e| SharedString::from(format!("The server was not saved: {e}.")))?;
+                    .map_err(|e| SharedString::from(tr!("The server was not saved: {e}.", e)))?;
                 if let Some(key) = key {
                     let target = key_target(server.id);
                     let saved = cx
@@ -202,9 +216,10 @@ impl Shell {
                         .await;
                     if let Err(error) = saved {
                         let _ = db.delete_remote_server(server.id).await;
-                        return Err(format!(
-                            "The key could not be saved in Credential Manager ({error}), so \
-                             the server was not added."
+                        return Err(tr!(
+                            "The key could not be saved in Credential Manager ({error}), so the \
+                             server was not added.",
+                            error
                         )
                         .into());
                     }
@@ -256,11 +271,11 @@ impl Shell {
                     .await
                     .map_err(|e| list_problem(&e))?;
                 if models.is_empty() {
-                    return Err("The server lists no models now; the list was kept.".into());
+                    return Err(tr("The server lists no models now; the list was kept.").into());
                 }
                 db.set_remote_models(id, models)
                     .await
-                    .map_err(|e| format!("The model list was not saved: {e}.").into())
+                    .map_err(|e| tr!("The model list was not saved: {e}.", e).into())
             }
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -276,8 +291,78 @@ impl Shell {
         .detach();
     }
 
+    /// Replaces the key of server `id` with the one typed, or forgets it when none was,
+    /// once the server has answered with it.
+    fn change_remote_key(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(server) = self.remotes.server(id) else {
+            return;
+        };
+        if self.remotes.busy.is_some() {
+            return;
+        }
+        let Ok(base) = net::remote_base(&server.base_url) else {
+            return;
+        };
+        let key = self.remotes.new_key.read(cx).text().trim().to_owned();
+        if !plausible_key(&key) {
+            self.remotes.problem = Some(tr("That does not look like a key.").into());
+            cx.notify();
+            return;
+        }
+        let key = (!key.is_empty()).then_some(key);
+        self.remotes.busy = Some(Some(id));
+        self.remotes.problem = None;
+        cx.notify();
+        let listed = runtime::remote_models(&self.net, &base, key.clone());
+        let db = self.db.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome: Result<(), SharedString> = async {
+                listed.await.map_err(|e| list_problem(&e))?;
+                let has_key = key.is_some();
+                let target = key_target(id);
+                let stored = cx.background_executor().spawn(async move {
+                    match key {
+                        Some(key) => platform::credential::write(&target, key.as_bytes()),
+                        None => platform::credential::delete(&target),
+                    }
+                });
+                stored.await.map_err(|e| {
+                    SharedString::from(tr!("Credential Manager refused the change ({e}).", e))
+                })?;
+                db.set_remote_has_key(id, has_key)
+                    .await
+                    .map_err(|e| tr!("The change was not saved: {e}.", e).into())
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.remotes.busy = None;
+                match outcome {
+                    Ok(()) => {
+                        if this.remotes.rekeying == Some(id) {
+                            this.close_rekeying(cx);
+                        }
+                        this.load_remotes(cx);
+                    }
+                    Err(problem) => this.remotes.problem = Some(problem),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_rekeying(&mut self, cx: &mut Context<Self>) {
+        self.remotes.rekeying = None;
+        self.remotes.new_key.update(cx, |f, cx| f.set_text("", cx));
+        cx.notify();
+    }
+
     fn delete_remote(&mut self, id: i64, cx: &mut Context<Self>) {
         self.remotes.confirm_delete = None;
+        // A key being changed would be written after its server is gone.
+        if self.remotes.busy == Some(Some(id)) {
+            return;
+        }
         if let Some(cancel) = self.remote_reply_on(id) {
             cancel.cancel();
         }
@@ -299,14 +384,15 @@ impl Shell {
                 match (result, forgot) {
                     (Err(error), _) => {
                         this.remotes.problem =
-                            Some(format!("The server could not be removed: {error}.").into());
+                            Some(tr!("The server could not be removed: {error}.", error).into());
                     }
                     (Ok(()), Err(error)) => {
                         this.remotes.problem = Some(
-                            format!(
+                            tr!(
                                 "The server was removed, but Credential Manager did not delete \
-                                 its key ({error}). Remove \"{}\" there.",
-                                key_target(id)
+                                 its key ({error}). Remove \"{name}\" there.",
+                                error,
+                                name = key_target(id)
                             )
                             .into(),
                         );
@@ -325,6 +411,8 @@ impl Shell {
         let t = self.theme;
         let field = |area: &Entity<TextArea>, width: f32| {
             div()
+                .flex()
+                .flex_col()
                 .w(px(width))
                 .px(px(10.))
                 .py(px(6.))
@@ -352,17 +440,15 @@ impl Shell {
                 .count();
             let refreshing = self.remotes.busy == Some(Some(id));
             let confirming = self.remotes.confirm_delete == Some(id);
-            div()
+            let row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(12.))
-                .py(px(8.))
-                .border_b_1()
-                .border_color(t.divider)
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(200.))
                         .flex()
                         .flex_col()
                         .child(server.name.clone())
@@ -371,51 +457,131 @@ impl Shell {
                             format!(
                                 "{} \u{b7} {} \u{b7} {}",
                                 host_of(server),
-                                if count == 1 {
-                                    "1 model".to_owned()
-                                } else {
-                                    format!("{count} models")
-                                },
+                                count!(count, "1 model", "{n} models"),
                                 if server.has_key {
-                                    "with a key"
+                                    tr("with a key")
                                 } else {
-                                    "no key"
+                                    tr("no key")
                                 }
                             ),
                         )),
                 )
-                .child(
+                .child(if refreshing {
+                    unavailable(
+                        ("remote-refresh", id as u64),
+                        tr("Refreshing\u{2026}"),
+                        tr("Asking the server for its models"),
+                        &t,
+                    )
+                } else {
                     button(
                         ("remote-refresh", id as u64),
-                        if refreshing {
-                            "Refreshing\u{2026}"
-                        } else {
-                            "Refresh models"
-                        },
+                        tr("Refresh models"),
                         ButtonKind::Secondary,
                         &t,
                         cx.listener(move |this, _, _, cx| this.refresh_remote(id, cx)),
                     )
-                    .when(refreshing, |b| b.opacity(0.6)),
-                )
-                .child(if confirming {
-                    button(
-                        ("remote-delete-yes", id as u64),
-                        "Remove server",
-                        ButtonKind::Danger,
-                        &t,
-                        cx.listener(move |this, _, _, cx| this.delete_remote(id, cx)),
-                    )
-                } else {
-                    button(
-                        ("remote-delete", id as u64),
-                        "Remove",
+                })
+                .when(!refreshing && self.remotes.rekeying != Some(id), |d| {
+                    d.child(button(
+                        ("remote-rekey", id as u64),
+                        tr("Change key"),
                         ButtonKind::Secondary,
                         &t,
                         cx.listener(move |this, _, _, cx| {
-                            this.remotes.confirm_delete = Some(id);
-                            cx.notify();
+                            this.close_rekeying(cx);
+                            this.remotes.rekeying = Some(id);
+                            this.remotes.confirm_delete = None;
                         }),
+                    ))
+                })
+                .when(!refreshing, |d| {
+                    d.child(if confirming {
+                        button(
+                            ("remote-delete-yes", id as u64),
+                            tr("Remove server"),
+                            ButtonKind::Danger,
+                            &t,
+                            cx.listener(move |this, _, _, cx| this.delete_remote(id, cx)),
+                        )
+                    } else {
+                        button(
+                            ("remote-delete", id as u64),
+                            tr("Remove"),
+                            ButtonKind::Secondary,
+                            &t,
+                            cx.listener(move |this, _, _, cx| {
+                                this.remotes.confirm_delete = Some(id);
+                                cx.notify();
+                            }),
+                        )
+                    })
+                });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(t.divider)
+                .child(row)
+                .when(confirming, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(div().flex_1().child(secondary(
+                                &t,
+                                tr("Removing a server removes its key and models. Its chats \
+                                    stay, with no model until you pick one."),
+                            )))
+                            .child(button(
+                                ("remote-delete-no", id as u64),
+                                tr("Keep"),
+                                ButtonKind::Secondary,
+                                &t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.remotes.confirm_delete = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                })
+                .when(self.remotes.rekeying == Some(id), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(field(&self.remotes.new_key, 360.))
+                            .child(if self.remotes.busy.is_some() {
+                                unavailable(
+                                    ("remote-rekey-save", id as u64),
+                                    tr("Checking\u{2026}"),
+                                    tr("Asking the server with this key"),
+                                    &t,
+                                )
+                            } else {
+                                button(
+                                    ("remote-rekey-save", id as u64),
+                                    tr("Save key"),
+                                    ButtonKind::Primary,
+                                    &t,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.change_remote_key(id, cx)
+                                    }),
+                                )
+                            })
+                            .when(!refreshing, |d| {
+                                d.child(button(
+                                    ("remote-rekey-cancel", id as u64),
+                                    tr("Cancel"),
+                                    ButtonKind::Secondary,
+                                    &t,
+                                    cx.listener(|this, _, _, cx| this.close_rekeying(cx)),
+                                ))
+                            }),
                     )
                 })
         });
@@ -424,34 +590,29 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(title("Remote servers"))
-            .child(div().pt(px(8.)).child(
+            .child(title(tr("Remote servers")))
+            .child(div().pt(px(8.)).child(tr(
                 "Chats can run on a model served by another computer or a service that speaks \
                  the OpenAI API: llama-server, LM Studio or vLLM on a stronger machine, or a \
-                 hosted provider. What you type in those chats is sent to that server; chats \
-                 on models in My models stay on this computer.",
-            ))
+                 hosted provider. What you type in those chats is sent to that server; chats on \
+                 models in My models stay on this computer.",
+            )))
             .child(secondary(
                 &t,
-                "Use https, or plain http to an IP address on your own network. Keys are kept \
-                 in Windows Credential Manager and sent only to their server. Work offline \
-                 stops all of it.",
+                tr(
+                    "Use https, or plain http to an IP address on your own network. Keys are \
+                     kept in Windows Credential Manager and sent only to their server. Work \
+                     offline stops all of it.",
+                ),
             ))
             .children(servers)
-            .when(self.remotes.confirm_delete.is_some(), |d| {
-                d.child(secondary(
-                    &t,
-                    "Removing a server removes its key and models. Its chats stay, with no model \
-                     until you pick one.",
-                ))
-            })
-            .child(div().pt(px(16.)).child(title("Add a server")))
+            .child(div().pt(px(16.)).child(title(tr("Add a server"))))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(label("Name"))
+                    .child(label(tr("Name")))
                     .child(field(&self.remotes.name, 360.)),
             )
             .child(
@@ -459,7 +620,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(label("Address"))
+                    .child(label(tr("Address")))
                     .child(field(&self.remotes.address, 360.)),
             )
             .child(
@@ -467,25 +628,25 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(label("Key"))
+                    .child(label(tr("Key")))
                     .child(field(&self.remotes.key, 360.)),
             )
-            .child(
-                div().pl(px(80.)).flex().child(
-                    button(
-                        "remote-add",
-                        if adding {
-                            "Checking\u{2026}"
-                        } else {
-                            "Add server"
-                        },
-                        ButtonKind::Primary,
-                        &t,
-                        cx.listener(|this, _, _, cx| this.add_remote(cx)),
-                    )
-                    .when(adding, |b| b.opacity(0.6)),
-                ),
-            )
+            .child(div().pl(px(80.)).flex().child(if adding {
+                unavailable(
+                    "remote-add",
+                    tr("Checking\u{2026}"),
+                    tr("Asking the server for its models"),
+                    &t,
+                )
+            } else {
+                button(
+                    "remote-add",
+                    tr("Add server"),
+                    ButtonKind::Primary,
+                    &t,
+                    cx.listener(|this, _, _, cx| this.add_remote(cx)),
+                )
+            }))
             .children(
                 self.remotes
                     .problem
