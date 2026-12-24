@@ -4,12 +4,12 @@ The model may use gigabytes; the app around it should not. These limits apply to
 release build and are checked by `cargo xtask budget` in CI. A change that goes over one is
 a bug unless the pull request makes the case for raising it.
 
-| Measure | Limit | Measured 2026-12-14 |
+| Measure | Limit | Measured 2026-12-23 |
 |---|---|---|
-| `litebrisk-llm.exe` size | 20 MB | 13.1 MB |
-| Process start to visible window, median of 5 | 500 ms | 280 ms |
-| Idle private working set, 5 s after start | 80 MB | 24.0 MB |
-| Idle CPU over 10 s | 10 M cycles | 0.8 M cycles |
+| `litebrisk-llm.exe` size | 20 MB | 13.7 MB |
+| Process start to visible window, median of 5 | 500 ms | 363 ms |
+| Idle private working set, 5 s after start | 80 MB | 21.8 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.0 to 1.0 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.
@@ -23,8 +23,8 @@ Direct3D device once instead of twice took the start from 476 to 342 ms, and fro
 ms in a second pair of runs. Most of what is left is that device (about 220 ms) and
 DirectWrite (about 50 ms). Compare builds on the same day, not across days.
 
-The setup, `litebrisk-llm-<version>-setup.exe`, is 11.0 MB: the 5.6 MB installer with the
-5.4 MB release zip appended.
+The setup, `litebrisk-llm-<version>-setup.exe`, is 12.0 MB: the 5.6 MB installer with the
+6.4 MB release zip appended.
 
 Chats, measured on 2026-12-23 with a chat of 1,000 messages and a server that streams a
 36 KB reply (prose, 250 lines of code, a table of 250 rows) at 200 tokens a second:

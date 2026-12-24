@@ -5,6 +5,8 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-24
+
 ### Changed
 
 - Litebrisk LLM is now GPL-3.0, with one additional term: copies and modified versions keep
@@ -69,6 +71,8 @@ All notable changes are listed here. The project follows
 
 ### Fixed
 
+- The window in front no longer uses the processor when nothing happens: Windows reports the
+  mouse moving when only other windows change, and each report drew a second of frames.
 - A reply that was still being written when you opened another chat was saved empty or without
   its last lines.
 - After a choice in some menus the keyboard went nowhere, and shortcuts did nothing until a

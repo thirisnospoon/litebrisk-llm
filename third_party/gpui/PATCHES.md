@@ -21,6 +21,13 @@ ticking because every animated frame presents. A lost GPU device is noticed at t
 tick instead of within one refresh. Changed lines in `platform.rs`, `window.rs`,
 `events.rs` and `vsync.rs` are marked `patch:`.
 
+Windows sends mouse moves to the window under the pointer when windows around it change,
+though the pointer has not moved. GPUI took each one for input, and after input it presents
+the active window on every display refresh for a second. `src/platform/windows/events.rs`
+now drops a move with the position, button and modifiers of the last one; the pointer
+leaving the window clears that memory (`last_mouse_move` in `window.rs`; `MouseMoveEvent`
+in `src/interactive.rs` gains `PartialEq`). The changed lines are marked `patch:`.
+
 `src/taffy.rs` spells two literals as `0.0_f32` and `1.0_f32`: as a path dependency GPUI's
 warnings show in every build, and the current compiler warns about the untyped ones.
 

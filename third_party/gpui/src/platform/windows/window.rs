@@ -47,6 +47,8 @@ pub struct WindowsWindowState {
     pub last_reported_capslock: Option<Capslock>,
     pub system_key_handled: bool,
     pub hovered: bool,
+    // patch: the last move passed on, to drop repeats; `None` while the pointer is elsewhere.
+    pub last_mouse_move: Option<MouseMoveEvent>,
 
     pub renderer: DirectXRenderer,
 
@@ -137,6 +139,7 @@ impl WindowsWindowState {
             last_reported_capslock,
             system_key_handled,
             hovered,
+            last_mouse_move: None,
             renderer,
             click_state,
             current_cursor,

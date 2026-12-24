@@ -331,7 +331,8 @@ impl Default for NavigationDirection {
 }
 
 /// A mouse move event from the platform
-#[derive(Clone, Debug, Default)]
+// patch: PartialEq, to recognize a repeated move.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MouseMoveEvent {
     /// The position of the mouse on the window.
     pub position: Point<Pixels>,

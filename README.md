@@ -102,6 +102,10 @@ are no layer counts to tune, which is a shame only if tuning layer counts was yo
   blocks with colors for about 20 languages and a Copy button.
 - Regenerate a reply or edit an earlier message, and keep every version: the arrows under
   a message switch between them.
+- Continue a reply that was stopped or cut off, and save a chat as Markdown.
+- Type / in the empty message box for prompts you saved.
+- When a chat outgrows the model's context, your own earlier messages still go along,
+  shortened, so the model remembers the names and numbers you gave it.
 - Give a chat its own instructions (a system prompt), or put chats in a project that
   shares instructions and a model.
 - The interface speaks English, Russian and Ukrainian, and follows the language of Windows
@@ -117,6 +121,8 @@ are no layer counts to tune, which is a shame only if tuning layer counts was yo
 - Going back to a long chat, the app loads what the model already read from disk instead
   of making it read the whole conversation again. With Qwen3 0.6B a 3,000-token chat went
   from 3.7 seconds to 0.2.
+- Large models write faster with a small helper that guesses the next words, such as Qwen3
+  0.6B for Qwen3 14B. The large model checks every guess, so the answers stay its own.
 - Find the fastest settings tries a model on your graphics card, on the processor and
   with its helper, and switches to the winner in one click. Integrated graphics sometimes
   lose that race; now you will know.
@@ -133,9 +139,9 @@ window.
 
 ### Downloads that behave
 
-Downloads show progress, pause, resume, and can be cancelled with the partial file
-deleted. Every file is pinned to a commit and checked against its SHA-256, so what you run
-is exactly what you asked for.
+Downloads show progress, pause and resume, and a paused one can be deleted. Every file is
+pinned to a commit and checked against its SHA-256, so what you run is exactly what you
+asked for.
 
 ### For developers: a local OpenAI-compatible API
 
@@ -171,9 +177,9 @@ The app around the model is a native Rust program, not a web browser in disguise
 
 | | Litebrisk LLM | Limit checked in CI |
 |---|---|---|
-| Program size | 13.1 MB | 20 MB |
-| Start to window | 0.28 s | 0.5 s |
-| Memory while idle | 24 MB | 80 MB |
+| Program size | 13.7 MB | 20 MB |
+| Start to window | 0.36 s | 0.5 s |
+| Memory while idle | 22 MB | 80 MB |
 | CPU while idle | practically none | 10 M cycles per 10 s |
 
 The memory goes to the model, where it belongs. The model runs in its own process and its
@@ -235,7 +241,7 @@ The files are not code-signed yet, so Windows SmartScreen may look worried. Choo
 info, then Run anyway. To check a file, compare its hash with the release's `SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\litebrisk-llm-0.2.0-setup.exe
+Get-FileHash .\litebrisk-llm-0.3.0-setup.exe
 ```
 
 Updates are off until you turn on Settings > General > Check for updates. The app then

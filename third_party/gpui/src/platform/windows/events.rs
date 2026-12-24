@@ -288,13 +288,7 @@ impl WindowsWindowInner {
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
 
-        let mut lock = self.state.borrow_mut();
-        let Some(mut func) = lock.callbacks.input.take() else {
-            return Some(1);
-        };
-        let scale_factor = lock.scale_factor;
-        drop(lock);
-
+        let scale_factor = self.state.borrow().scale_factor;
         let pressed_button = match MODIFIERKEYS_FLAGS(wparam.loword() as u32) {
             flags if flags.contains(MK_LBUTTON) => Some(MouseButton::Left),
             flags if flags.contains(MK_RBUTTON) => Some(MouseButton::Right),
@@ -309,20 +303,39 @@ impl WindowsWindowInner {
         };
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
-        let input = PlatformInput::MouseMove(MouseMoveEvent {
+        let event = MouseMoveEvent {
             position: logical_point(x, y, scale_factor),
             pressed_button,
             modifiers: current_modifiers(),
-        });
-        let handled = !func(input).propagate;
+        };
+        if self.is_repeated_mouse_move(&event) {
+            return Some(0);
+        }
+        let Some(mut func) = self.state.borrow_mut().callbacks.input.take() else {
+            return Some(1);
+        };
+        let handled = !func(PlatformInput::MouseMove(event)).propagate;
         self.state.borrow_mut().callbacks.input = Some(func);
 
         if handled { Some(0) } else { Some(1) }
     }
 
+    // patch: Windows sends mouse moves to the window under a pointer that has not moved
+    // when windows around it change. Taken for input, each one kept the active window
+    // presenting on every display refresh for a second.
+    fn is_repeated_mouse_move(&self, event: &MouseMoveEvent) -> bool {
+        let last = &mut self.state.borrow_mut().last_mouse_move;
+        if last.as_ref() == Some(event) {
+            return true;
+        }
+        *last = Some(event.clone());
+        false
+    }
+
     fn handle_mouse_leave_msg(&self) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
         lock.hovered = false;
+        lock.last_mouse_move = None;
         if let Some(mut callback) = lock.callbacks.hovered_status_change.take() {
             drop(lock);
             callback(false);
@@ -930,22 +943,22 @@ impl WindowsWindowInner {
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
 
-        let mut lock = self.state.borrow_mut();
-        let mut func = lock.callbacks.input.take()?;
-        let scale_factor = lock.scale_factor;
-        drop(lock);
-
+        let scale_factor = self.state.borrow().scale_factor;
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-        let input = PlatformInput::MouseMove(MouseMoveEvent {
+        let event = MouseMoveEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
             pressed_button: None,
             modifiers: current_modifiers(),
-        });
-        let handled = !func(input).propagate;
+        };
+        if self.is_repeated_mouse_move(&event) {
+            return Some(0);
+        }
+        let mut func = self.state.borrow_mut().callbacks.input.take()?;
+        let handled = !func(PlatformInput::MouseMove(event)).propagate;
         self.state.borrow_mut().callbacks.input = Some(func);
 
         if handled { Some(0) } else { None }
