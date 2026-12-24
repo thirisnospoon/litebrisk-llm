@@ -5,6 +5,9 @@ the server when a model is needed, talks to it over HTTP on the loopback interfa
 it when the model is unloaded or the app exits. A crash in the server does not take the app
 down, and the app's memory can be measured apart from the model's.
 
+A document attached to a chat is read by a third one, the app's executable started again for that
+file alone and gone a moment later (ADR 0024).
+
 ## Crates
 
 | Crate | Owns | Depends on |
@@ -13,6 +16,7 @@ down, and the app's memory can be measured apart from the model's.
 | `platform` | Windows API calls: process memory and windows, the title bar, free disk space, job objects, system memory, graphics adapters, random keys, owner-only files and Credential Manager. All `unsafe` code. | `windows` |
 | `domain` | Types and rules with no I/O: memory estimates and the verdicts drawn from them (ADR 0004). | nothing |
 | `gguf` | Reading GGUF headers with a limit on every count and length. No I/O of its own. | `thiserror` |
+| `documents` | Documents attached to chats (ADR 0024): the text of text files, PDF and Word files, read in a second process of the app's own executable with a memory and a time limit. | `platform`, `pdf-extract`, `roxmltree`, `zip` |
 | `markdown` | Replies as Markdown: parsed into blocks and styled runs for drawing, the unfinished tail of a streaming reply parsed again as it grows. Code blocks colored by a small lexer per language family, once per block, up to 64 KB. Nothing in a reply acts: links are not followed, images are not fetched. | `pulldown-cmark` |
 | `net` | The one HTTP client (ADR 0007): allowed hosts, Work offline, pinned downloads that resume and can be cancelled. Requests to the runtime's server on loopback. Its thread starts with the first request. | `reqwest`, `rustls` |
 | `runtime` | llama.cpp runtime packages (ADR 0003): the pinned builds, one or more archives each, installing one into the data folder. The models offered for download and downloading them (ADR 0008). Running its memory planner and planning the longest context within the memory limit (ADR 0004, 0009). Planning a file from its header alone, and the cache of such headers (ADR 0010). Starting `llama-server`, telling from its log why it stopped, streaming chat replies from it, fitting a conversation to its context and cancelling replies (ADR 0002). | `domain`, `net`, `platform`, `zip` |

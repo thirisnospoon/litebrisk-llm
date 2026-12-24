@@ -5,6 +5,7 @@ use std::future::Future;
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::{Db, DbError};
+use crate::documents::{self, DocumentFile, MAX_DOCUMENTS, NewDocument};
 use crate::images::{ImageFile, MAX_IMAGES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,16 @@ pub struct Message {
     pub created_at: i64,
     /// Images the user attached, in order.
     pub images: Vec<ImageFile>,
+    /// Documents the user attached, in order.
+    pub documents: Vec<DocumentFile>,
+}
+
+/// What a new message carries besides its text, at most [`MAX_IMAGES`] and
+/// [`MAX_DOCUMENTS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attachments {
+    pub images: Vec<ImageFile>,
+    pub documents: Vec<NewDocument>,
 }
 
 impl Role {
@@ -483,6 +494,18 @@ impl Db {
                     });
                 }
             }
+            let mut stmt = conn.prepare_cached(
+                "SELECT d.message_id, d.id, d.name, d.pages, octet_length(d.text)
+                 FROM documents d JOIN messages m ON m.id = d.message_id
+                 WHERE m.chat_id = ?1 ORDER BY d.message_id, d.position",
+            )?;
+            let mut rows = stmt.query([chat_id])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                if let Some(message) = messages.iter_mut().find(|m| m.id == id) {
+                    message.documents.push(documents::file(row, 1)?);
+                }
+            }
             Ok(messages)
         })
     }
@@ -506,19 +529,24 @@ impl Db {
         content: String,
         status: Status,
     ) -> impl Future<Output = Result<Message, DbError>> + use<> {
-        self.add_message_with_images(chat_id, role, content, status, Vec::new())
+        self.add_message_with(chat_id, role, content, status, Attachments::default())
     }
 
-    /// [`Db::add_message`] with images attached, at most [`MAX_IMAGES`].
-    pub fn add_message_with_images(
+    /// [`Db::add_message`] with images and documents.
+    pub fn add_message_with(
         &self,
         chat_id: i64,
         role: Role,
         content: String,
         status: Status,
-        mut images: Vec<ImageFile>,
+        attachments: Attachments,
     ) -> impl Future<Output = Result<Message, DbError>> + use<> {
+        let Attachments {
+            mut images,
+            mut documents,
+        } = attachments;
         images.truncate(MAX_IMAGES);
+        documents.truncate(MAX_DOCUMENTS);
         self.call(move |conn| {
             let tx = conn.transaction()?;
             let seq: i64 = tx.query_row(
@@ -549,6 +577,7 @@ impl Db {
                 message_row,
             )?;
             message.images = images;
+            message.documents = documents::add(&tx, id, &documents)?;
             tx.commit()?;
             Ok(message)
         })
@@ -607,7 +636,8 @@ fn set_aside(tx: &rusqlite::Transaction<'_>, chat_id: i64, seq: i64) -> rusqlite
     let keep: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = ?1 AND m.seq >= ?2
              AND (m.content <> '' OR m.reasoning <> ''
-                  OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)))",
+                  OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)
+                  OR EXISTS (SELECT 1 FROM documents d WHERE d.message_id = m.id)))",
         params![chat_id, seq],
         |r| r.get(0),
     )?;
@@ -693,6 +723,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         tokens_per_second: row.get(7)?,
         created_at: row.get(8)?,
         images: Vec::new(),
+        documents: Vec::new(),
     })
 }
 
@@ -1044,12 +1075,15 @@ mod tests {
             height: 10,
         };
         let images = vec![image('a', 10), image('b', 20)];
-        let sent = block_on(db.add_message_with_images(
+        let sent = block_on(db.add_message_with(
             chat.id,
             Role::User,
             "look".into(),
             Status::Done,
-            images.clone(),
+            Attachments {
+                images: images.clone(),
+                ..Attachments::default()
+            },
         ))
         .unwrap();
         assert_eq!(sent.images, images);
@@ -1061,12 +1095,15 @@ mod tests {
 
         // More than a message may carry are cut, not refused.
         let many: Vec<ImageFile> = (0..12).map(|i| image('c', 10 + i)).collect();
-        let m = block_on(db.add_message_with_images(
+        let m = block_on(db.add_message_with(
             chat.id,
             Role::User,
             String::new(),
             Status::Done,
-            many,
+            Attachments {
+                images: many,
+                ..Attachments::default()
+            },
         ))
         .unwrap();
         assert_eq!(m.images.len(), MAX_IMAGES);

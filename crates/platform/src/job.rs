@@ -16,9 +16,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -33,13 +34,30 @@ pub struct Job(OwnedHandle);
 
 impl Job {
     pub fn new() -> io::Result<Self> {
+        Self::with(JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default())
+    }
+
+    /// A job for one process that handles files from anywhere: it gets at most `memory`
+    /// bytes, starts no others, and when it crashes Windows keeps no report of it.
+    pub fn limited(memory: usize) -> io::Result<Self> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            ProcessMemoryLimit: memory,
+            ..Default::default()
+        };
+        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        Self::with(limits)
+    }
+
+    fn with(mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> io::Result<Self> {
         // SAFETY: no security attributes and no name: a private, unnamed job.
         let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }?;
         // SAFETY: `raw` was just created and nothing else holds it.
         let job = Job(unsafe { OwnedHandle::new(raw) });
 
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: `limits` is the structure this information class expects, and its size is
         // passed with it.
         unsafe {
@@ -165,6 +183,26 @@ mod tests {
             wait_for_exit(&mut child, Duration::from_secs(5)),
             "outlived its job"
         );
+    }
+
+    #[test]
+    fn a_limited_job_holds_memory_and_other_processes_back() {
+        let take = |job: &Job, megabytes: u32| {
+            let script =
+                format!("try {{ $a = [byte[]]::new({megabytes}MB); exit 7 }} catch {{ exit 8 }}");
+            let mut child = job
+                .spawn(Command::new("powershell").args(["-NoProfile", "-Command", &script]))
+                .unwrap();
+            assert!(wait_for_exit(&mut child, Duration::from_secs(60)));
+            child.wait().unwrap().code()
+        };
+        assert_eq!(take(&Job::limited(400 << 20).unwrap(), 10), Some(7));
+        assert_eq!(take(&Job::limited(400 << 20).unwrap(), 600), Some(8));
+
+        // The ping that this waits for never starts.
+        let job = Job::limited(400 << 20).unwrap();
+        let mut child = job.spawn(&mut long_running()).unwrap();
+        assert!(wait_for_exit(&mut child, Duration::from_secs(10)));
     }
 
     #[test]

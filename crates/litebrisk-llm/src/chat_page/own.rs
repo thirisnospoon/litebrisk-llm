@@ -58,6 +58,11 @@ fn to_markdown(title: &str, messages: &[Message]) -> String {
             );
             let _ = write!(out, "({images})\n\n");
         }
+        if !message.documents.is_empty() {
+            let names: Vec<&str> = message.documents.iter().map(|d| d.name.as_str()).collect();
+            let names = tr!("not included: {names}", names = names.join(", "));
+            let _ = write!(out, "({names})\n\n");
+        }
         out.push_str(message.content.trim());
         out.push('\n');
     }
@@ -191,7 +196,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use store::{ImageFile, Status};
+    use store::{DocumentFile, ImageFile, Status};
 
     use super::*;
 
@@ -214,6 +219,7 @@ mod tests {
                 };
                 images
             ],
+            documents: Vec::new(),
         }
     }
 
@@ -233,14 +239,21 @@ mod tests {
 
     #[test]
     fn the_file_has_the_conversation_without_the_thinking() {
+        let mut asked = message(Role::User, "Look\n", 2);
+        asked.documents.push(DocumentFile {
+            id: 1,
+            name: "lease.pdf".into(),
+            pages: Some(2),
+            size: 9,
+        });
         let messages = [
             message(Role::System, "Be brief.", 0),
-            message(Role::User, "Look\n", 2),
+            asked,
             message(Role::Assistant, "```\ncode\n```", 0),
         ];
         assert_eq!(
             to_markdown("T", &messages),
-            "# T\n\n## You\n\n(2 images, not included)\n\nLook\n\n## Model\n\n```\ncode\n```\n"
+            "# T\n\n## You\n\n(2 images, not included)\n\n(not included: lease.pdf)\n\nLook\n\n## Model\n\n```\ncode\n```\n"
         );
     }
 }

@@ -50,6 +50,14 @@ pub enum ImageError {
     Disk(io::Error),
 }
 
+/// Whether the file at `path` starts like a picture [`prepare_image`] takes, whatever its name.
+pub fn is_image_file(path: &Path) -> bool {
+    let mut start = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(32).read_to_end(&mut start))
+        .is_ok_and(|_| image::guess_format(&start).is_ok_and(|format| format.reading_enabled()))
+}
+
 /// Reads a file the user picked, up to [`MAX_IMAGE_BYTES`].
 pub fn read_image_file(path: &Path) -> Result<Vec<u8>, ImageError> {
     let file = fs::File::open(path).map_err(ImageError::Unreadable)?;

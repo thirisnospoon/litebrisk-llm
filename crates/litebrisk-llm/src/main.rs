@@ -112,6 +112,13 @@ fn acquire_lock(folder: &DataFolder) -> Result<FolderLock, LockError> {
 }
 
 fn main() {
+    // A copy started only to read one attached document (ADR 0024): no window, no data folder.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == documents::CHILD_ARG)
+    {
+        std::process::exit(documents::child_main());
+    }
     // Started by an update or a move of the data folder: the copy that did it is closing and
     // still holds the folder, so wait for it to end first.
     let args: Vec<String> = std::env::args().collect();

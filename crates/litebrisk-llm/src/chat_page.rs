@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use domain::fit::{Device, DeviceUsage};
+use domain::fit::{ContextChoice, Device, DeviceUsage};
 use futures::StreamExt;
 use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared};
@@ -27,12 +27,14 @@ use runtime::{
     Stage, StartError, ThinkingArg,
 };
 use store::{
-    Chat, Effort, Fork, ImageFile, Message, MessageUpdate, Model, Role, Status, Style, Thinking,
+    Attachments, Chat, DocumentFile, Effort, Fork, Message, MessageUpdate, Model, NewDocument,
+    Role, Status, Style, Thinking,
 };
 
 use crate::format;
 use crate::icons::icon;
 use crate::markdown_view::{self, Heights, ReplyText, Strip};
+use crate::model_settings::CONTEXTS;
 use crate::models_page::FALLBACK_CONTEXT;
 use crate::projects_page::{SideRow, combined_instructions};
 use crate::runtime_page::RuntimeState;
@@ -100,10 +102,12 @@ pub(crate) struct Chats {
     renaming: Option<own::Renaming>,
     chat_menu_open: bool,
     /// Move focus to the message box at the next render, which has the window.
-    focus_composer: bool,
+    pub(crate) focus_composer: bool,
     prompts: prompts::Prompts,
     /// The chat whose last message left no room for the user's earlier ones (ADR 0023).
     asks_left_out: Option<i64>,
+    /// Offered beside the problem, when that is what helps.
+    longer_context: Option<LongerContext>,
     /// The form of a saved prompt takes the keyboard at the next render.
     focus_prompt: bool,
     /// The sent message being rewritten in the message box; sending replaces it and the
@@ -240,10 +244,7 @@ enum Popup {
 /// What a reply answers.
 enum Ask {
     /// A new message.
-    Send {
-        text: String,
-        images: Vec<ImageFile>,
-    },
+    Send { text: String, attached: Attachments },
     /// The conversation again, without the reply at `from_seq`.
     Again { from_seq: i64 },
     /// The rest of this reply, which was cut off.
@@ -252,7 +253,7 @@ enum Ask {
     Edit {
         from_seq: i64,
         text: String,
-        images: Vec<ImageFile>,
+        attached: Attachments,
     },
 }
 
@@ -351,6 +352,14 @@ enum ServerState {
     },
 }
 
+/// The way out for a message that does not fit: the model with a longer context.
+#[derive(Debug, Clone, Copy)]
+struct LongerContext {
+    chat_id: i64,
+    model_id: i64,
+    context: u32,
+}
+
 /// What the crash banner offers to do about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fix {
@@ -418,6 +427,7 @@ impl Chats {
             focus_composer: false,
             prompts: prompts::Prompts::default(),
             asks_left_out: None,
+            longer_context: None,
             focus_prompt: false,
             editing: None,
             instructions,
@@ -451,10 +461,16 @@ impl Chats {
     }
 }
 
-fn title_for(text: &str) -> String {
+/// A chat's title: the first line of its first message, or else the document it is about.
+fn title_for(text: &str, attached: &Attachments) -> String {
+    let document = attached.documents.iter().find_map(|d| match d {
+        NewDocument::Read { name, .. } => Some(name.as_str()),
+        NewDocument::CopyOf(_) => None,
+    });
     let line = text
         .lines()
         .find(|l| !l.trim().is_empty())
+        .or(document)
         .unwrap_or(tr("New chat"));
     let line = line.trim();
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
@@ -465,12 +481,12 @@ fn title_for(text: &str) -> String {
 }
 
 /// What the model is sent: the chat's instructions, then the conversation so far, without
-/// replies that produced nothing and without the model's thinking. A message's images go
-/// with it when they are in `images`.
+/// replies that produced nothing and without the model's thinking. A message's images and
+/// documents go with it when they are in `files`.
 fn history(
     instructions: Option<&str>,
     messages: &[Message],
-    images: &HashMap<String, Arc<[u8]>>,
+    files: &Files,
 ) -> Vec<runtime::Message> {
     let instructions =
         instructions.map(|text| runtime::Message::text(runtime::Role::System, text.to_owned()));
@@ -479,20 +495,53 @@ fn history(
         .chain(messages.iter().filter(|m| sendable(m)).map(|m| {
             runtime::Message {
                 role: runtime_role(m.role),
-                content: m.content.clone(),
+                content: with_documents(m, &files.documents),
                 images: m
                     .images
                     .iter()
-                    .filter_map(|i| images.get(&i.file).cloned())
+                    .filter_map(|i| files.images.get(&i.file).cloned())
                     .collect(),
             }
         }))
         .collect()
 }
 
-/// A message with text, or a question that is only images.
+/// The message as the model reads it: its documents, each between two lines that name it, and
+/// then its text.
+fn with_documents(m: &Message, texts: &HashMap<i64, String>) -> String {
+    let mut content = String::with_capacity(sent_len(m));
+    for document in &m.documents {
+        if let Some(text) = texts.get(&document.id) {
+            let name = document_name(document);
+            content.push_str(&format!(
+                "--- Start of {name} ---\n{}\n--- End of {name} ---\n\n",
+                text.trim_end()
+            ));
+        }
+    }
+    content.push_str(&m.content);
+    content
+}
+
+/// The name on one line, whatever the file system allowed.
+fn document_name(document: &DocumentFile) -> String {
+    document
+        .name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// About how many bytes `m` is when it is sent.
+fn sent_len(m: &Message) -> usize {
+    let documents: u64 = m.documents.iter().map(|d| d.size).sum();
+    m.content.len() + documents as usize
+}
+
+/// A message with text, or a question that is only files.
 fn sendable(m: &Message) -> bool {
-    !m.content.trim().is_empty() || (m.role == Role::User && !m.images.is_empty())
+    !m.content.trim().is_empty()
+        || (m.role == Role::User && !(m.images.is_empty() && m.documents.is_empty()))
 }
 
 impl Shell {
@@ -751,7 +800,7 @@ impl Shell {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
-            self.attached.take();
+            self.attached.clear();
         }
         self.chats.instructions_open = false;
         self.chats.found = None;
@@ -834,7 +883,8 @@ impl Shell {
             return;
         };
         let text = message.content.clone();
-        self.attached.replace(message.images.clone());
+        self.attached
+            .replace(message.images.clone(), &message.documents);
         self.chats.editing = Some(id);
         self.chats
             .composer
@@ -848,7 +898,7 @@ impl Shell {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
-            self.attached.take();
+            self.attached.clear();
             cx.notify();
         }
     }
@@ -1286,20 +1336,20 @@ impl Shell {
             return;
         }
         let text = self.chats.composer.read(cx).text().trim().to_owned();
-        let images = self.attached.images.clone();
-        if text.is_empty() && images.is_empty() {
+        if text.is_empty() && self.attached.is_empty() {
             return;
         }
         if self.attached.busy() {
-            self.chats.problem = Some(tr("The images are still being read.").into());
+            self.chats.problem = Some(tr("The attached files are still being read.").into());
             cx.notify();
             return;
         }
-        if !images.is_empty() && !self.chat_reads_images() {
+        if self.attached.has_images() && !self.chat_reads_images() {
             self.chats.problem = Some(self.no_images_reason());
             cx.notify();
             return;
         }
+        let attached = self.attached.contents();
         let edited = self
             .chats
             .editing
@@ -1308,9 +1358,9 @@ impl Shell {
             Some(message) => Ask::Edit {
                 from_seq: message.seq,
                 text,
-                images,
+                attached,
             },
-            None => Ask::Send { text, images },
+            None => Ask::Send { text, attached },
         };
         self.start_reply(ask, cx);
     }
@@ -1359,10 +1409,11 @@ impl Shell {
             self.chats
                 .composer
                 .update(cx, |composer, cx| composer.set_text("", cx));
-            self.attached.take();
+            self.attached.clear();
         }
         self.chats.editing = None;
         self.chats.problem = None;
+        self.chats.longer_context = None;
         self.chats.confirm_delete = false;
         let cancel = Cancel::new();
         self.chats.reply = Some(Reply {
@@ -1718,7 +1769,7 @@ impl Shell {
                 .flex_col()
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(over))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                    this.drop_images(paths, cx);
+                    this.drop_files(paths, cx);
                 }))
                 .children(self.instructions_panel(cx))
                 .child(self.conversation(cx))
@@ -2333,6 +2384,7 @@ impl Shell {
             banners.push(
                 banner(&t, t.warning, t.warning_bg, problem.clone())
                     .children(self.settings_link("problem-settings", problem, cx))
+                    .children(self.longer_context_button(cx))
                     .child(text_button(
                         "problem-dismiss",
                         Some("x"),
@@ -2340,6 +2392,7 @@ impl Shell {
                         &t,
                         cx.listener(|this, _, _, cx| {
                             this.chats.problem = None;
+                            this.chats.longer_context = None;
                             cx.notify();
                         }),
                     ))
@@ -2799,7 +2852,9 @@ impl Shell {
         let column = div().w(px(COLUMN)).max_w_full().flex().flex_col();
         let column = if user {
             let images = self.message_images(id, &message.images);
-            let bubble = (!message.content.is_empty() || images.is_none()).then(|| {
+            let documents = self.message_documents(&message.documents);
+            let only_text = images.is_none() && documents.is_none();
+            let bubble = (!message.content.is_empty() || only_text).then(|| {
                 div()
                     .max_w(relative(0.8))
                     .px(px(14.))
@@ -2814,6 +2869,7 @@ impl Shell {
                 .items_end()
                 .gap(px(6.))
                 .children(images)
+                .children(documents)
                 .children(bubble)
         } else {
             column.gap(px(6.)).child(body)
@@ -2921,7 +2977,10 @@ impl Shell {
         if message.seq != from || first.seq >= from {
             return None;
         }
-        let rule = || div().flex_1().h(px(1.)).bg(t.divider);
+        let documents = self.chats.messages[..ix]
+            .iter()
+            .any(|m| !m.documents.is_empty());
+        let rule = || div().flex_1().min_w(px(24.)).h(px(1.)).bg(t.divider);
         Some(
             div()
                 .w(px(COLUMN))
@@ -2931,17 +2990,22 @@ impl Shell {
                 .gap(px(12.))
                 .pb(px(16.))
                 .child(rule())
-                .child(secondary(
+                .child(div().min_w_0().text_center().child(secondary(
                     &t,
                     if self.chats.asks_left_out == self.chats.current {
                         tr("The model no longer sees the messages above: they do not fit its context.")
+                    } else if documents {
+                        tr(
+                            "Above this line the model sees only your messages, shortened and without \
+                             documents.",
+                        )
                     } else {
                         tr(
                             "The chat no longer fits the model's context. Above this line it \
                              sees only your messages, shortened.",
                         )
                     },
-                ))
+                )))
                 .child(rule())
                 .into_any_element(),
         )
@@ -3001,8 +3065,8 @@ impl Shell {
             return note;
         }
         let busy = self.chats.reply.is_some();
-        let empty = self.chats.composer.read(cx).text().trim().is_empty()
-            && self.attached.images.is_empty();
+        let empty =
+            self.chats.composer.read(cx).text().trim().is_empty() && self.attached.is_empty();
         let remote = self.chat_remote_label();
         let ready = !busy
             && !empty
@@ -3436,6 +3500,60 @@ impl Shell {
         }
     }
 
+    fn longer_context_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let offer = self
+            .chats
+            .longer_context
+            .filter(|offer| Some(offer.chat_id) == self.chats.current)?;
+        Some(
+            button(
+                "longer-context",
+                tr!(
+                    "Use a {context} context",
+                    context = format::tokens(offer.context)
+                ),
+                ButtonKind::Secondary,
+                &self.theme,
+                cx.listener(move |this, _, _, cx| this.use_longer_context(offer, cx)),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Gives the model the longer context from now on, and answers the message that needs it.
+    fn use_longer_context(&mut self, offer: LongerContext, cx: &mut Context<Self>) {
+        if self.chats.reply.is_some() || self.chats.current != Some(offer.chat_id) {
+            return;
+        }
+        // Both use the runtime that would be stopped here.
+        if self.measuring().is_some() {
+            self.chats.problem = Some(
+                tr(
+                    "My models is measuring a model's speed. Send again when it is done, or stop \
+                     it there.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.api.leases > 0 {
+            self.chats.problem = Some(
+                tr("The local API is answering with this model. Try again when it is done.").into(),
+            );
+            cx.notify();
+            return;
+        }
+        let mut own = self
+            .listed_model(offer.model_id)
+            .map(|m| m.overrides)
+            .unwrap_or_default();
+        own.context_tokens = Some(Some(offer.context));
+        self.set_model_overrides(offer.model_id, own, cx);
+        self.stop_server(cx);
+        self.regenerate(cx);
+    }
+
     fn apply_fix(&mut self, fix: Fix, cx: &mut Context<Self>) {
         let ServerState::Crashed { model_id, .. } = &self.chats.server else {
             return;
@@ -3806,24 +3924,24 @@ async fn run_reply(
         Outcome::Failed(Some(format!("{what}: {error}.").into()))
     };
     let mut unfinished = None;
-    let (from_seq, text, images) = match ask {
-        Ask::Send { text, images } => (None, Some(text), images),
-        Ask::Again { from_seq } => (Some(from_seq), None, Vec::new()),
+    let (from_seq, text, attached) = match ask {
+        Ask::Send { text, attached } => (None, Some(text), attached),
+        Ask::Again { from_seq } => (Some(from_seq), None, Attachments::default()),
         Ask::Continue { message } => {
             unfinished = Some(*message);
-            (None, None, Vec::new())
+            (None, None, Attachments::default())
         }
         Ask::Edit {
             from_seq,
             text,
-            images,
-        } => (Some(from_seq), Some(text), images),
+            attached,
+        } => (Some(from_seq), Some(text), attached),
     };
     let chat_id = match place.chat_id {
         Some(id) => id,
         None => match db
             .create_chat_in(
-                title_for(text.as_deref().unwrap_or_default()),
+                title_for(text.as_deref().unwrap_or_default(), &attached),
                 model_id,
                 remote_model_id,
                 place.instructions.as_deref(),
@@ -3864,7 +3982,7 @@ async fn run_reply(
     }
     if let Some(text) = text {
         let question = match db
-            .add_message_with_images(chat_id, Role::User, text, Status::Done, images)
+            .add_message_with(chat_id, Role::User, text, Status::Done, attached)
             .await
         {
             Ok(m) => m,
@@ -3928,6 +4046,10 @@ async fn run_reply(
         }
     });
 
+    let documents = match read_documents(db, &messages, context_from).await {
+        Ok(documents) => documents,
+        Err(error) => return failed(tr("The chat could not be read"), &error),
+    };
     let (model_id, style, thinking, launch) = match engine {
         Engine::Local {
             model_id,
@@ -3950,7 +4072,11 @@ async fn run_reply(
             let room = runtime::asks_room(LEAST_REMOTE_CONTEXT);
             let asks = runtime::earlier_asks(&asks_in(earlier), room);
             let system = combined_instructions(instructions.as_deref(), asks.as_deref());
-            let history = history(system.as_deref(), sent, &Images::new());
+            let files = Files {
+                images: Images::new(),
+                documents,
+            };
+            let history = history(system.as_deref(), sent, &files);
             let remote = runtime::RemoteModel { base, key, model };
             let (sender, deltas) = futures::channel::mpsc::unbounded();
             let Ok(done) = this.update(cx, |this, _| {
@@ -3981,11 +4107,13 @@ async fn run_reply(
         Ok(images) => images,
         Err(outcome) => return outcome,
     };
+    let files = Files { images, documents };
     let sent = Sent {
         chat_id,
+        model_id,
         instructions: instructions.as_deref(),
         messages: &messages,
-        images: &images,
+        files: &files,
         context_from,
     };
     let history = match fit_context(this, cx, db, sent, thinking, &cancel).await {
@@ -4131,16 +4259,40 @@ fn show_written(shown: &mut Message, written: &Message) {
 #[derive(Clone, Copy)]
 struct Sent<'a> {
     chat_id: i64,
+    model_id: i64,
     instructions: Option<&'a str>,
     /// All its messages, in order.
     messages: &'a [Message],
-    /// The images to send, by file; empty when the model does not read images.
-    images: &'a Images,
+    files: &'a Files,
     /// Where it started when it was last sent.
     context_from: Option<i64>,
 }
 
 type Images = HashMap<String, Arc<[u8]>>;
+
+/// What the messages sent carry.
+#[derive(Debug, Default)]
+struct Files {
+    /// By file; empty when the model does not read images.
+    images: Images,
+    /// The texts of the documents, by document.
+    documents: HashMap<i64, String>,
+}
+
+/// The documents of the messages that may be sent.
+async fn read_documents(
+    db: &store::Db,
+    messages: &[Message],
+    context_from: Option<i64>,
+) -> Result<HashMap<i64, String>, store::DbError> {
+    let Some(first) = messages[position_of(messages, context_from)..]
+        .iter()
+        .find(|m| !m.documents.is_empty())
+    else {
+        return Ok(HashMap::new());
+    };
+    db.document_texts(first.chat_id, first.seq).await
+}
 
 /// A remote server does not say how long its model's context is; any in use has this much.
 const LEAST_REMOTE_CONTEXT: u32 = 4096;
@@ -4232,9 +4384,10 @@ async fn fit_context(
 ) -> Result<Vec<runtime::Message>, Outcome> {
     let Sent {
         chat_id,
+        model_id,
         instructions,
         messages,
-        images,
+        files,
         context_from: saved_from,
     } = sent;
     let mut from = saved_from;
@@ -4256,7 +4409,7 @@ async fn fit_context(
             None
         };
         let system = combined_instructions(instructions, asks.as_deref());
-        let history = history(system.as_deref(), &messages[start..], images);
+        let history = history(system.as_deref(), &messages[start..], files);
         let Some(tokens) = count(this, cx, &history, cancel).await? else {
             return Ok(history);
         };
@@ -4296,7 +4449,7 @@ async fn fit_context(
             .map(|m| {
                 let turn = runtime::Turn {
                     role: runtime_role(m.role),
-                    len: m.content.len(),
+                    len: sent_len(m),
                 };
                 (m.seq, turn)
             })
@@ -4310,8 +4463,12 @@ async fn fit_context(
             _ => break,
         }
     }
-    let context = format::tokens(context);
-    if messages.last().is_some_and(|m| m.role == Role::Assistant) {
+    // A reply that goes on ends with its own beginning.
+    if messages
+        .last()
+        .is_some_and(|m| m.role == Role::Assistant && !m.content.is_empty())
+    {
+        let context = format::tokens(context);
         return Err(Outcome::Failed(Some(
             tr!(
                 "The model's context of {context} tokens has no room for the rest of this reply. \
@@ -4321,14 +4478,90 @@ async fn fit_context(
             .into(),
         )));
     }
-    Err(Outcome::Failed(Some(
-        tr!(
-            "This message is too long for the model's context of {context} tokens, with room \
-             left for the reply. Shorten it, or choose a longer context in Settings > Models.",
-            context
-        )
-        .into(),
-    )))
+    let question = messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or_default();
+    let alone = history(instructions, &messages[question..], files);
+    let Some(tokens) = count(this, cx, &alone, cancel).await? else {
+        return Ok(alone);
+    };
+    let longer = longer_context(this, cx, model_id, tokens, context, thinking).await;
+    let mut problem = tr!(
+        "This message takes {tokens} tokens, and the model's context of {context} has room for \
+         {room} beside the reply.",
+        tokens = format::thousands(tokens),
+        context = format::tokens(context),
+        room = format::thousands(context.saturating_sub(runtime::reply_room(context, thinking)))
+    );
+    if longer.is_none() {
+        problem.push(' ');
+        problem.push_str(tr(
+            "Shorten it, attach less, or choose a model with a longer context.",
+        ));
+    }
+    let _ = this.update(cx, |this, _| {
+        this.chats.longer_context = longer.map(|context| LongerContext {
+            chat_id,
+            model_id,
+            context,
+        });
+    });
+    Err(Outcome::Failed(Some(problem.into())))
+}
+
+/// The shortest choice of context that has room for a message of `tokens` and the reply, if
+/// the model was trained for it and it fits this computer.
+async fn longer_context(
+    this: &Weak,
+    cx: &mut gpui::AsyncApp,
+    model_id: i64,
+    tokens: u32,
+    now: u32,
+    thinking: ThinkingArg,
+) -> Option<u32> {
+    let (choice, runtime_dir, path, target) = this
+        .update(cx, |this, _| {
+            let RuntimeState::Installed(runtime_dir) = &this.runtime else {
+                return None;
+            };
+            let model = this.listed_model(model_id)?;
+            let model_max = model.new.context_length.and_then(|n| u32::try_from(n).ok());
+            let (choice, wanted) = context_with_room(tokens, now, model_max, thinking)?;
+            let mut target = this.plan_target(model)?;
+            target.wanted = wanted;
+            Some((
+                choice,
+                runtime_dir.clone(),
+                PathBuf::from(&model.new.path),
+                target,
+            ))
+        })
+        .ok()??;
+    let plan = cx
+        .background_executor()
+        .spawn(async move { runtime::plan(&runtime_dir, &path, target) })
+        .await
+        .ok()?;
+    (plan.estimate.context == target.wanted && plan.memory.holds(&plan.estimate)).then_some(choice)
+}
+
+/// The shortest choice longer than `now` that holds `tokens` and the reply, and what a model
+/// trained for `model_max` tokens gets with it.
+fn context_with_room(
+    tokens: u32,
+    now: u32,
+    model_max: Option<u32>,
+    thinking: ThinkingArg,
+) -> Option<(u32, u32)> {
+    CONTEXTS
+        .iter()
+        .filter_map(|(choice, _)| *choice)
+        .find_map(|choice| {
+            let gets = ContextChoice::Tokens(choice).wanted(model_max);
+            let room = gets.saturating_sub(runtime::reply_room(gets, thinking));
+            (gets > now && tokens <= room).then_some((choice, gets))
+        })
 }
 
 /// The index of the first message that is sent.
@@ -4660,6 +4893,7 @@ mod tests {
             tokens_per_second: None,
             created_at: 0,
             images: Vec::new(),
+            documents: Vec::new(),
         };
         // The chat was opened again and shows what was saved so far.
         let mut shown = written.clone();
@@ -4733,6 +4967,7 @@ mod tests {
             tokens_per_second: None,
             created_at: 0,
             images: Vec::new(),
+            documents: Vec::new(),
         }
     }
 
@@ -4746,14 +4981,61 @@ mod tests {
         };
         let mut only_images = message(Role::User, "", Status::Done);
         only_images.images = vec![image('a'), image('b')];
-        let read = HashMap::from([(file('a'), Arc::<[u8]>::from(&b"jpeg"[..]))]);
+        let read = Files {
+            images: HashMap::from([(file('a'), Arc::<[u8]>::from(&b"jpeg"[..]))]),
+            ..Files::default()
+        };
         let sent = history(None, &[only_images.clone()], &read);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].images.len(), 1);
         // A model that does not read images gets none, and an empty message stays out.
-        let sent = history(None, &[only_images], &HashMap::new());
+        let sent = history(None, &[only_images], &Files::default());
         assert_eq!(sent.len(), 1);
         assert!(sent[0].images.is_empty());
+    }
+
+    #[test]
+    fn documents_go_before_the_text_of_their_message() {
+        let document = |id, name: &str, size| DocumentFile {
+            id,
+            name: name.into(),
+            pages: None,
+            size,
+        };
+        let mut ask = message(Role::User, "How much?", Status::Done);
+        ask.documents = vec![document(1, "lease.pdf", 13), document(2, "a\nb.txt", 1)];
+        assert_eq!(sent_len(&ask), 23);
+        let files = Files {
+            documents: HashMap::from([(1, "Rent is 900.\n".into()), (2, "x".into())]),
+            ..Files::default()
+        };
+        assert_eq!(
+            history(None, &[ask], &files)[0].content,
+            "--- Start of lease.pdf ---\nRent is 900.\n--- End of lease.pdf ---\n\n\
+             --- Start of a b.txt ---\nx\n--- End of a b.txt ---\n\nHow much?"
+        );
+        // A document is a question by itself.
+        let mut only = message(Role::User, "", Status::Done);
+        only.documents = vec![document(1, "lease.pdf", 13)];
+        assert_eq!(history(None, &[only], &files).len(), 1);
+    }
+
+    #[test]
+    fn a_longer_context_is_offered_only_when_it_has_room() {
+        let off = ThinkingArg::Default;
+        assert_eq!(context_with_room(5000, 4096, None, off), Some((8192, 8192)));
+        assert_eq!(
+            context_with_room(7000, 4096, None, off),
+            Some((16_384, 16_384))
+        );
+        // A model trained for less than the choice gets all it was trained for.
+        assert_eq!(
+            context_with_room(34_000, 32_768, Some(40_960), off),
+            Some((65_536, 40_960))
+        );
+        assert_eq!(context_with_room(40_000, 32_768, Some(40_960), off), None);
+        assert_eq!(context_with_room(5000, 8192, Some(8192), off), None);
+        assert_eq!(context_with_room(100_000, 8192, None, off), None);
     }
 
     #[test]
@@ -4767,7 +5049,7 @@ mod tests {
                 message(Role::Assistant, "Half a rep", Status::Cancelled),
                 message(Role::Assistant, "", Status::Streaming),
             ],
-            &HashMap::new(),
+            &Files::default(),
         );
         let text: Vec<&str> = sent.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(text, ["Hi", "Again", "Half a rep"]);
@@ -4817,7 +5099,7 @@ mod tests {
         let sent = history(
             Some("Answer in one word."),
             &[message(Role::User, "Hi", Status::Done)],
-            &HashMap::new(),
+            &Files::default(),
         );
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].role, runtime::Role::System);
@@ -4827,9 +5109,21 @@ mod tests {
 
     #[test]
     fn a_title_is_the_first_line_cut_short() {
-        assert_eq!(title_for("\n  Привет, мир  \nsecond"), "Привет, мир");
+        let none = Attachments::default();
+        assert_eq!(title_for("\n  Привет, мир  \nsecond", &none), "Привет, мир");
         let long = "x".repeat(100);
-        assert_eq!(title_for(&long).chars().count(), TITLE_CHARS + 1);
-        assert_eq!(title_for("   "), "New chat");
+        assert_eq!(title_for(&long, &none).chars().count(), TITLE_CHARS + 1);
+        assert_eq!(title_for("   ", &none), "New chat");
+        // A file and no words: the chat is about the file.
+        let lease = Attachments {
+            documents: vec![NewDocument::Read {
+                name: "lease.pdf".into(),
+                pages: None,
+                text: "Rent".into(),
+            }],
+            ..Attachments::default()
+        };
+        assert_eq!(title_for(" ", &lease), "lease.pdf");
+        assert_eq!(title_for("How much?", &lease), "How much?");
     }
 }

@@ -47,6 +47,14 @@ pub(super) const PHRASES: super::Table = &[
         "Не удалось загрузить файл, который нужен llama.cpp. Обычно помогает установить llama.cpp заново.",
     ),
     (
+        "A message can carry {images} images and {documents} documents.",
+        "К сообщению можно приложить изображений: {images}, документов: {documents}.",
+    ),
+    (
+        "A message can carry {n} documents.",
+        "К сообщению можно приложить {n} документ.|К сообщению можно приложить {n} документа.|К сообщению можно приложить {n} документов.",
+    ),
+    (
         "A message can carry {n} images.",
         "К сообщению можно приложить {n} изображение.|К сообщению можно приложить {n} изображения.|К сообщению можно приложить {n} изображений.",
     ),
@@ -69,6 +77,10 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("A short look first: fast.", "Думает недолго: быстро."),
     ("About", "О программе"),
+    (
+        "Above this line the model sees only your messages, shortened and without documents.",
+        "Выше этой линии модель видит только ваши сообщения, сокращённые и без документов.",
+    ),
     ("Add a model file", "Добавить файл модели"),
     ("Add a server", "Добавить сервер"),
     ("Add a token", "Добавить токен"),
@@ -145,7 +157,14 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("At reading pace", "В темпе чтения"),
     ("Attach", "Приложить"),
-    ("Attach images", "Приложить изображения"),
+    (
+        "Attach documents: text, PDF or Word. This model does not read images.",
+        "Приложить документы: текст, PDF или Word. Изображения эта модель не читает.",
+    ),
+    (
+        "Attach images or documents: text, PDF or Word",
+        "Приложить изображения или документы: текст, PDF или Word",
+    ),
     ("Automatic", "Автоматически"),
     ("Automatic ({size})", "Автоматически ({size})"),
     (
@@ -747,7 +766,6 @@ pub(super) const PHRASES: super::Table = &[
         "Только процессор с помощником",
     ),
     ("Project name", "Название проекта"),
-    ("Reading", "Читаем"),
     (
         "Reading the conversation… {percent}%",
         "Модель читает переписку… {percent}%",
@@ -762,6 +780,10 @@ pub(super) const PHRASES: super::Table = &[
         "Узнаём у Windows об этом компьютере…",
     ),
     ("Reading your message…", "Модель читает сообщение…"),
+    (
+        "Reading {n} files",
+        "Читаем {n} файл|Читаем {n} файла|Читаем {n} файлов",
+    ),
     (
         "Reading {n} files…",
         "Читаем {n} файл…|Читаем {n} файла…|Читаем {n} файлов…",
@@ -782,6 +804,7 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("Remote servers", "Другие серверы"),
     ("Remove", "Убрать"),
+    ("Remove document", "Убрать документ"),
     (
         "Remove from list (the file stays)",
         "Убрать из списка (файл останется)",
@@ -847,6 +870,10 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("Settings for this model", "Настройки этой модели"),
     ("Shared memory", "Общая память"),
+    (
+        "Shorten it, attach less, or choose a model with a longer context.",
+        "Сократите его, приложите меньше или выберите модель с более длинным контекстом.",
+    ),
     ("Show", "Показать"),
     ("Show in folder", "Показать в папке"),
     ("Show more", "Показать ещё"),
@@ -878,6 +905,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Start a chat", "Начать чат"),
     ("Stop", "Остановить"),
     ("Stop (Esc)", "Остановить (Esc)"),
+    ("Stop reading", "Остановить чтение"),
     (
         "Stop the reply or wait for it to change the model",
         "Чтобы сменить модель, остановите ответ или дождитесь его конца",
@@ -916,6 +944,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "The Hugging Face token could not be read from Credential Manager ({error}), so gated models cannot be downloaded.",
         "Не удалось прочитать токен Hugging Face из диспетчера учётных данных ({error}), поэтому модели с ограниченным доступом скачать нельзя.",
+    ),
+    (
+        "The attached files are still being read.",
+        "Приложенные файлы ещё читаются.",
     ),
     (
         "The change was not saved: {e}.",
@@ -977,10 +1009,6 @@ pub(super) const PHRASES: super::Table = &[
         "Папка не перенесена: {error}.",
     ),
     (
-        "The images are still being read.",
-        "Изображения ещё читаются.",
-    ),
-    (
         "The instructions could not be saved: {error}.",
         "Не удалось сохранить указания: {error}.",
     ),
@@ -999,6 +1027,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "The local API could not start: {reason}.",
         "Не удалось запустить локальный API: {reason}.",
+    ),
+    (
+        "The local API is answering with this model. Try again when it is done.",
+        "Локальный API отвечает этой моделью. Попробуйте ещё раз, когда он закончит.",
     ),
     (
         "The local API is answering with {name}. Send again when it is done, or switch this chat to {name}.",
@@ -1247,12 +1279,8 @@ pub(super) const PHRASES: super::Table = &[
         "Это всё, что войдёт в обращение. «Открыть на GitHub» покажет его в форме, которую можно изменить; ничего не отправится, пока вы не отправите его там, а для этого нужна учётная запись GitHub.",
     ),
     (
-        "This message is too long for the model's context of {context} tokens, with room left for the reply. Shorten it, or choose a longer context in Settings > Models.",
-        "Сообщение слишком длинное для контекста модели в {context} токенов, ведь нужно место и для ответа. Сократите его или выберите контекст длиннее в разделе Настройки > Модели.",
-    ),
-    (
-        "This model does not read images. Models that do are marked Reads images in My models.",
-        "Эта модель не читает изображения. Те, что читают, помечены в разделе «Мои модели» словами «Читает изображения».",
+        "This message takes {tokens} tokens, and the model's context of {context} has room for {room} beside the reply.",
+        "Сообщение занимает {tokens} токенов, а в контексте модели на {context} есть место для {room}, не считая ответа.",
     ),
     (
         "This model needs a Hugging Face account and its author's approval. Add a token in Settings > Network to download it.",
@@ -1296,6 +1324,7 @@ pub(super) const PHRASES: super::Table = &[
         "Использовать CUDA на карте NVIDIA (экспериментально)",
     ),
     ("Use a 4K context", "Взять контекст 4K"),
+    ("Use a {context} context", "Взять контекст {context}"),
     (
         "Use https, or plain http to an IP address on your own network. Keys are kept in Windows Credential Manager and sent only to their server. Work offline stops all of it.",
         "Подойдёт адрес https или обычный http с IP-адресом в вашей сети. Ключи хранятся в диспетчере учётных данных Windows и отправляются только своему серверу. Работа без интернета отключает всё это.",
@@ -1416,6 +1445,7 @@ pub(super) const PHRASES: super::Table = &[
     ("no helper", "без помощника"),
     ("no key", "без ключа"),
     ("no thinking", "не думает"),
+    ("not included: {names}", "не включены: {names}"),
     ("of any size", "любого размера"),
     ("processor", "процессор"),
     ("processor with helper", "процессор с помощником"),
@@ -1532,6 +1562,42 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("{name} ready", "{name} готова"),
     (
+        "{name} was not attached: it could not be read in {seconds} seconds.",
+        "{name}: не удалось приложить. Его не удалось прочитать за {seconds} секунд.",
+    ),
+    (
+        "{name} was not attached: it has a password. Save a copy without one.",
+        "{name}: не удалось приложить. Он защищён паролем. Сохраните копию без пароля.",
+    ),
+    (
+        "{name} was not attached: it has more than {limit} MB of text.",
+        "{name}: не удалось приложить. В нём больше {limit} МБ текста.",
+    ),
+    (
+        "{name} was not attached: it is an old Office file or has a password. Save it as .docx without a password.",
+        "{name}: не удалось приложить. Это старый файл Office или файл с паролем. Сохраните его как .docx без пароля.",
+    ),
+    (
+        "{name} was not attached: it is damaged or cannot be read.",
+        "{name}: не удалось приложить. Он повреждён или не читается.",
+    ),
+    (
+        "{name} was not attached: it is larger than {limit} MB.",
+        "{name}: не удалось приложить. Он больше {limit} МБ.",
+    ),
+    (
+        "{name} was not attached: its pages are pictures, with no text in them.",
+        "{name}: не удалось приложить. Его страницы — картинки, текста в них нет.",
+    ),
+    (
+        "{name} was not attached: only text, PDF and Word (.docx) files can be read. An old text file may have to be saved as UTF-8 first.",
+        "{name}: не удалось приложить. Читаются только текст, PDF и Word (.docx). Старый текстовый файл, возможно, нужно сначала сохранить в UTF-8.",
+    ),
+    (
+        "{name} was not attached: there is no text in it.",
+        "{name}: не удалось приложить. В нём нет текста.",
+    ),
+    (
         "{name} was not attached: {error}.",
         "{name}: не удалось приложить. {error}.",
     ),
@@ -1539,6 +1605,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "{name}'s file is damaged or incomplete, so llama.cpp cannot read it. Delete it and download it again, or import a whole copy.",
         "Файл модели {name} повреждён или неполон, поэтому llama.cpp не может его прочитать. Удалите её и скачайте заново или добавьте целую копию.",
+    ),
+    (
+        "{name}: {missing} of {pages} pages are pictures, so the model will not see what they say.",
+        "{name}: страниц-картинок {missing} из {pages}, что на них написано, модель не увидит.",
     ),
     ("{n} bytes", "{n} байт|{n} байта|{n} байт"),
     (
@@ -1559,6 +1629,7 @@ pub(super) const PHRASES: super::Table = &[
         "{n} months ago",
         "{n} месяц назад|{n} месяца назад|{n} месяцев назад",
     ),
+    ("{n} pages", "{n} страница|{n} страницы|{n} страниц"),
     (
         "{n} results of another size are hidden.",
         "Скрыт {n} результат другого размера.|Скрыто {n} результата другого размера.|Скрыто {n} результатов другого размера.",
@@ -1571,6 +1642,7 @@ pub(super) const PHRASES: super::Table = &[
         "{pool}, estimated: {parts}.\nFor a {context}-token context.",
         "{pool}, оценка: {parts}.\nПри контексте {context} токенов.",
     ),
+    ("{size} of text", "{size} текста"),
     ("{speed} tok/s measured", "измерено {speed} ток/с"),
     (
         "{used} of {total} tokens. When it is full, the model no longer sees the oldest messages.",

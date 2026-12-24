@@ -4,6 +4,7 @@
 mod atomic;
 mod chats;
 mod db;
+mod documents;
 mod folder;
 mod images;
 mod lock;
@@ -20,13 +21,15 @@ mod usage;
 
 pub use atomic::write as write_file;
 pub use chats::{
-    Chat, Fork, Found, MATCH_END, MATCH_START, MAX_FOUND, Message, MessageUpdate, Role, Status,
+    Attachments, Chat, Fork, Found, MATCH_END, MATCH_START, MAX_FOUND, Message, MessageUpdate,
+    Role, Status,
 };
 pub use db::{Added, Db, DbError};
+pub use documents::{DocumentFile, MAX_DOCUMENTS, NewDocument};
 pub use folder::{DataFolder, Environment, FolderError, Source};
 pub use images::{
-    ImageError, ImageFile, MAX_IMAGE_BYTES, MAX_IMAGES, image_path, prepare_image, read_image_file,
-    sweep_images, thumbnail_path,
+    ImageError, ImageFile, MAX_IMAGE_BYTES, MAX_IMAGES, image_path, is_image_file, prepare_image,
+    read_image_file, sweep_images, thumbnail_path,
 };
 pub use lock::{FolderLock, LockError};
 pub use models::{

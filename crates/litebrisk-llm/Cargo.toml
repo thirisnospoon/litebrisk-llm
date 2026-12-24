@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 api.workspace = true
+documents.workspace = true
 domain.workspace = true
 futures.workspace = true
 gguf.workspace = true
@@ -25,6 +26,9 @@ store.workspace = true
 update.workspace = true
 # Already in the build through gpui; word and character boundaries for text editing.
 unicode-segmentation.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
 
 [build-dependencies]
 # The icon and version info in the executable; runs at build time only.

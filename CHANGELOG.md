@@ -5,6 +5,20 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+### Added
+
+- Documents in chats: attach or drop text files of any kind, PDF and Word (.docx) files, up to
+  four with a message, and ask about them. Any model can read them. The text is taken out in a
+  separate process with limits on memory and time, and stays on this computer unless the chat
+  runs on a remote server. The whole document goes to the model; when it does not fit, the app
+  says how much it takes and offers a longer context if this computer has the memory for it.
+  Scanned pages have no text and cannot be read.
+
+### Fixed
+
+- A message too long for the model's context was answered with a note about the reply having no
+  room. It now says how long the message is and how much fits.
+
 ## 0.3.0 - 2026-12-24
 
 ### Changed

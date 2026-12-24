@@ -4,12 +4,12 @@ The model may use gigabytes; the app around it should not. These limits apply to
 release build and are checked by `cargo xtask budget` in CI. A change that goes over one is
 a bug unless the pull request makes the case for raising it.
 
-| Measure | Limit | Measured 2026-12-23 |
+| Measure | Limit | Measured 2026-12-24 |
 |---|---|---|
-| `litebrisk-llm.exe` size | 20 MB | 13.7 MB |
-| Process start to visible window, median of 5 | 500 ms | 363 ms |
-| Idle private working set, 5 s after start | 80 MB | 21.8 MB |
-| Idle CPU over 10 s | 10 M cycles | 0.0 to 1.0 M cycles |
+| `litebrisk-llm.exe` size | 20 MB | 14.9 MB |
+| Process start to visible window, median of 5 | 500 ms | 421 ms |
+| Idle private working set, 5 s after start | 80 MB | 21.6 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.0 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.
@@ -21,7 +21,10 @@ for the change measured that day; later that day a build from before the updater
 measured 436 to 453 ms and the build with them 452 to 456 ms. Later that day, creating the
 Direct3D device once instead of twice took the start from 476 to 342 ms, and from 540 to 388
 ms in a second pair of runs. Most of what is left is that device (about 220 ms) and
-DirectWrite (about 50 ms). Compare builds on the same day, not across days.
+DirectWrite (about 50 ms). On 2026-12-24, with
+other builds running for most of the day, 0.3.0 and the build with documents both took about
+230 ms in the quiet minutes and 500 ms and more in the busy ones. Compare builds on the same
+day, not across days.
 
 The setup, `litebrisk-llm-<version>-setup.exe`, is 12.0 MB: the 5.6 MB installer with the
 6.4 MB release zip appended.
@@ -52,6 +55,7 @@ What each dependency added to the release binary when it came in:
 | `rusqlite` with SQLite bundled | 1.8 MB | The model list and chats (ADR 0006). The same SQLite on every machine. |
 | `pulldown-cmark` without its HTML writer | 0.4 MB | Replies as Markdown. The parser Litebrisk IDE already uses for long documents; the alternatives either render HTML or pull in a syntax highlighter. |
 | `reqwest`, `rustls` on `ring`, `zip` with Deflate only | 2.3 MB | Downloading and unpacking the runtime (ADR 0003, 0007). Tokio, hyper and ring were already in the build through GPUI; `aws-lc-rs` is left out. |
+| `pdf-extract` | about 1.2 MB with the rest of the change | The text of a PDF attached to a chat (ADR 0024). Nothing of it runs in the app's own process. |
 
 ## How
 

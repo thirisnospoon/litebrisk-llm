@@ -228,6 +228,13 @@ the other chats, whichever project it is in.
 box by typing `/`. They belong to no chat, and are cut like a chat's instructions. A prompt has
 no name of its own; the list shows its first line.
 
+### Schema 16
+
+`crates/store/src/schema/16.sql` adds `documents`: the name, the pages and the text of each
+document attached to a message (ADR 0024). They go with their message, move with it into a
+branch, and are copied when the message is edited. A chat is listed with the names and lengths
+only; the texts are read when the chat is sent.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

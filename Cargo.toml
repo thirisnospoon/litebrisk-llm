@@ -22,6 +22,7 @@ runtime = { path = "crates/runtime" }
 markdown = { path = "crates/markdown" }
 update = { path = "crates/update" }
 api = { path = "crates/api" }
+documents = { path = "crates/documents" }
 
 gpui = "=0.2.2"
 # Already in the build through gpui; the version must stay in step with it.
@@ -55,6 +56,9 @@ base64 = "0.22"
 ring = "0.17"
 # Runtime archives (ADR 0003): only Deflate, which is what llama.cpp's releases use.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Documents in chats (ADR 0024). The XML reader is already in the build through gpui.
+pdf-extract = "0.12"
+roxmltree = "0.20"
 # Markdown in replies; no HTML writer, so no extra dependencies.
 pulldown-cmark = { version = "0.13", default-features = false }
 

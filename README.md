@@ -111,6 +111,9 @@ are no layer counts to tune, which is a shame only if tuning layer counts was yo
 - The interface speaks English, Russian and Ukrainian, and follows the language of Windows
   unless told otherwise.
 - Search all chats with Ctrl+K, by title or by anything said in them.
+- Ask about a document: attach or drop a PDF, a Word file or any text file, from a contract to a
+  log. Any model can read them, and the file never leaves your computer unless you choose a
+  remote server. Scanned pages without text are not supported yet.
 - Attach, drop or paste images for models that can see, such as Gemma 3 and Qwen2.5-VL.
 - Thinking models such as Qwen3 and gpt-oss think as much as you choose (off, low, medium
   or high), and the thinking folds away under the answer.
