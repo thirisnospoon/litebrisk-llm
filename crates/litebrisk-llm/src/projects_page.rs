@@ -4,12 +4,12 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, SharedString,
+    Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use store::{Chat, Project};
 
+use crate::scrollbar::scroll_area;
 use crate::shell::{Shell, secondary};
 use crate::text::{count, tr};
 use crate::text_area::{Submitted, TextArea};
@@ -78,11 +78,51 @@ pub(crate) enum SideRow {
     Project(i64),
     /// A chat, and whether it is listed under its project.
     Chat(i64, bool),
+    /// When the chats below it were last used.
+    When(Age),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Age {
+    Today,
+    Yesterday,
+    Week,
+    Month,
+    Older,
+}
+
+impl Age {
+    /// `midnight` is when today began here; both in seconds since 1970.
+    fn of(used: i64, midnight: i64) -> Self {
+        const DAY: i64 = 86_400;
+        match midnight - used {
+            i64::MIN..=0 => Self::Today,
+            1..=DAY => Self::Yesterday,
+            86_401..=604_800 => Self::Week,
+            604_801..=2_592_000 => Self::Month,
+            _ => Self::Older,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Today => tr("Today"),
+            Self::Yesterday => tr("Yesterday"),
+            Self::Week => tr("Last 7 days"),
+            Self::Month => tr("Last 30 days"),
+            Self::Older => tr("Older"),
+        }
+    }
 }
 
 /// The side panel's rows: the pinned chats, each project with its chats when it is open, then
-/// the chats in no project. A chat whose project is gone is listed with the others.
-fn side_rows(projects: &[Project], expanded: &HashSet<i64>, chats: &[Chat]) -> Vec<SideRow> {
+/// the chats in no project, under the days they were last used. A chat whose project is gone is listed with the others.
+fn side_rows(
+    projects: &[Project],
+    expanded: &HashSet<i64>,
+    chats: &[Chat],
+    midnight: i64,
+) -> Vec<SideRow> {
     let mut rows = Vec::with_capacity(projects.len() + chats.len());
     rows.extend(
         chats
@@ -102,12 +142,17 @@ fn side_rows(projects: &[Project], expanded: &HashSet<i64>, chats: &[Chat]) -> V
         }
     }
     let known: HashSet<i64> = projects.iter().map(|p| p.id).collect();
-    rows.extend(
-        chats
-            .iter()
-            .filter(|c| !c.pinned && c.project_id.is_none_or(|p| !known.contains(&p)))
-            .map(|c| SideRow::Chat(c.id, false)),
-    );
+    let mut group = None;
+    for chat in chats
+        .iter()
+        .filter(|c| !c.pinned && c.project_id.is_none_or(|p| !known.contains(&p)))
+    {
+        let age = Age::of(chat.updated_at, midnight);
+        if group.replace(age) != Some(age) {
+            rows.push(SideRow::When(age));
+        }
+        rows.push(SideRow::Chat(chat.id, false));
+    }
     rows
 }
 
@@ -162,6 +207,7 @@ impl Shell {
             &self.projects.list,
             &self.projects.expanded,
             self.chats_listed(),
+            crate::format::now() - i64::from(platform::system::seconds_since_midnight()),
         )
     }
 
@@ -362,8 +408,14 @@ impl Shell {
         .detach();
     }
 
+    fn move_chats(&mut self, chats: &[i64], project: Option<i64>, cx: &mut Context<Self>) {
+        for chat in chats {
+            self.move_chat(*chat, project, cx);
+        }
+    }
+
     /// Puts chat `chat_id` in project `project`, or takes it out with `None`.
-    pub(crate) fn move_chat(&mut self, chat_id: i64, project: Option<i64>, cx: &mut Context<Self>) {
+    fn move_chat(&mut self, chat_id: i64, project: Option<i64>, cx: &mut Context<Self>) {
         self.set_listed_chat_project(chat_id, project);
         if let Some(project) = project {
             self.projects.expanded.insert(project);
@@ -384,17 +436,17 @@ impl Shell {
         cx.notify();
     }
 
-    /// Moves chat `chat_id` into a new project, and opens the project to name it.
-    pub(crate) fn move_chat_to_new_project(
+    /// Moves `chats` into a new project, and opens the project to name it.
+    fn move_chats_to_new_project(
         &mut self,
-        chat_id: i64,
+        chats: Vec<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let model = self
             .chats_listed()
             .iter()
-            .find(|c| c.id == chat_id)
+            .find(|c| chats.contains(&c.id))
             .and_then(|c| c.model_id);
         let created = self.db.create_project(tr("New project"), model);
         let window_handle = window.window_handle();
@@ -406,7 +458,7 @@ impl Shell {
                         let id = project.id;
                         this.projects.list.push(project);
                         sort(&mut this.projects.list);
-                        this.move_chat(chat_id, Some(id), cx);
+                        this.move_chats(&chats, Some(id), cx);
                         this.open_project(id, window, cx);
                         this.start_project_rename(window, cx);
                     }
@@ -421,18 +473,26 @@ impl Shell {
         .detach();
     }
 
-    /// The chat menu's items that move the shown chat between projects.
-    pub(crate) fn move_items(&self, chat: &Chat, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The menu items that move `chats` between projects.
+    pub(crate) fn move_items(&self, chats: &[i64], cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.theme;
-        let chat_id = chat.id;
+        // The projects they are in, each once.
+        let mut held: Vec<Option<i64>> = self
+            .chats_listed()
+            .iter()
+            .filter(|c| chats.contains(&c.id))
+            .map(|c| c.project_id.filter(|id| self.project(*id).is_some()))
+            .collect();
+        held.sort_unstable();
+        held.dedup();
         let mut items: Vec<AnyElement> = self
             .projects
             .list
             .iter()
-            .filter(|p| Some(p.id) != chat.project_id)
+            .filter(|p| held != [Some(p.id)])
             .take(MENU_PROJECTS)
             .map(|p| {
-                let to = p.id;
+                let (to, ids) = (p.id, chats.to_vec());
                 menu_item(
                     ("chat-move", to as u64),
                     Some("folder"),
@@ -440,12 +500,13 @@ impl Shell {
                     &t,
                     cx.listener(move |this, _, _, cx| {
                         this.close_chat_menu(cx);
-                        this.move_chat(chat_id, Some(to), cx);
+                        this.move_chats(&ids, Some(to), cx);
                     }),
                 )
                 .into_any_element()
             })
             .collect();
+        let ids = chats.to_vec();
         items.push(
             menu_item(
                 "chat-move-new",
@@ -454,21 +515,29 @@ impl Shell {
                 &t,
                 cx.listener(move |this, _, window, cx| {
                     this.close_chat_menu(cx);
-                    this.move_chat_to_new_project(chat_id, window, cx);
+                    this.move_chats_to_new_project(ids.clone(), window, cx);
                 }),
             )
             .into_any_element(),
         );
-        if let Some(project) = chat.project_id.and_then(|id| self.project(id)) {
+        let out: Option<SharedString> = match held.as_slice() {
+            [None] | [] => None,
+            [Some(id)] => self
+                .project(*id)
+                .map(|p| tr!("Remove from {name}", name = p.name).into()),
+            _ => Some(tr("Remove from projects").into()),
+        };
+        if let Some(label) = out {
+            let ids = chats.to_vec();
             items.push(
                 menu_item(
                     "chat-move-out",
                     Some("x"),
-                    tr!("Remove from {name}", name = project.name),
+                    label,
                     &t,
                     cx.listener(move |this, _, _, cx| {
                         this.close_chat_menu(cx);
-                        this.move_chat(chat_id, None, cx);
+                        this.move_chats(&ids, None, cx);
                     }),
                 )
                 .into_any_element(),
@@ -777,18 +846,16 @@ impl Shell {
                 }
             })
             .child(div().pt(px(16.)).child(delete));
-        div()
-            .id("project-page")
-            .size_full()
-            .bg(t.bg)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(24.))
-            .py(px(32.))
-            .child(column)
-            .into_any_element()
+        scroll_area("project-page", &self.theme, |d| {
+            d.bg(t.bg)
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(24.))
+                .py(px(32.))
+                .child(column)
+        })
+        .into_any_element()
     }
 }
 
@@ -841,15 +908,33 @@ mod tests {
         ];
         let open: HashSet<i64> = [1].into();
         assert_eq!(
-            side_rows(&projects, &open, &chats),
+            side_rows(&projects, &open, &chats, 0),
             [
                 SideRow::Project(1),
                 SideRow::Chat(11, true),
                 SideRow::Project(2),
+                SideRow::When(Age::Today),
                 SideRow::Chat(10, false),
                 SideRow::Chat(13, false),
             ]
         );
+    }
+
+    #[test]
+    fn chats_are_grouped_by_the_day_they_were_last_used() {
+        let day = 86_400;
+        let midnight = 100 * day;
+        let ages = [
+            (midnight + 5, Age::Today),
+            (midnight, Age::Today),
+            (midnight - 1, Age::Yesterday),
+            (midnight - day - 1, Age::Week),
+            (midnight - 8 * day, Age::Month),
+            (midnight - 40 * day, Age::Older),
+        ];
+        for (used, age) in ages {
+            assert_eq!(Age::of(used, midnight), age);
+        }
     }
 
     #[test]
@@ -858,11 +943,12 @@ mod tests {
         chats[1].pinned = true;
         let open: HashSet<i64> = [1].into();
         assert_eq!(
-            side_rows(&[project(1)], &open, &chats),
+            side_rows(&[project(1)], &open, &chats, 0),
             [
                 SideRow::Chat(11, false),
                 SideRow::Project(1),
                 SideRow::Chat(12, true),
+                SideRow::When(Age::Today),
                 SideRow::Chat(10, false),
             ]
         );

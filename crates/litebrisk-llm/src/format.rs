@@ -63,6 +63,13 @@ pub(crate) fn pace(tokens_per_second: f64) -> &'static str {
     }
 }
 
+/// Seconds since 1970.
+pub(crate) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// "today", "3 days ago", "2 months ago", "1 year ago": coarse on purpose.
 pub(crate) fn ago(now: i64, then: i64) -> String {
     let days = (now - then).max(0) / 86_400;

@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Image, ImageFormat, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, img, prelude::FluentBuilder, px,
+    AnyElement, App, ClickEvent, Context, FocusHandle, Image, ImageFormat, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, img, prelude::FluentBuilder, px,
 };
 use net::{Hosts, Net};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -24,11 +24,13 @@ use crate::models_page::ModelList;
 use crate::picks::Fetch;
 use crate::report_page::Report;
 use crate::runtime_page::RuntimeState;
+use crate::scrollbar::scroll_area;
 use crate::text::tr;
 use crate::theme::{Theme, UI_FONT};
 use crate::updates::Updates;
 use crate::widgets::{
-    ButtonKind, button, heading, icon_button, nav_item, segment, segments, tooltip,
+    ButtonKind, button, checkbox, focus_ring, heading, icon_button, keyboard_in_use, nav_item,
+    segment, segments, tooltip,
 };
 use crate::{
     Escape, FindChats, FocusNext, FocusPrevious, NewChat, OpenSettings, Rename, ShowChats,
@@ -143,12 +145,36 @@ pub(crate) struct Shell {
     focus: FocusHandle,
     /// Has the keyboard while a menu is open; only one is at a time.
     pub(crate) menu_focus: FocusHandle,
+    /// Where the press that last closed a popover was (see [`Shell::closed_by`]).
+    pub(crate) dismissed_by: Option<(Popup, gpui::Point<gpui::Pixels>)>,
+    /// Counts the changes of page, each of which fades in; the first page does not.
+    visit: u64,
+    /// The percentage the taskbar button shows.
+    taskbar: Option<u8>,
     _appearance: Subscription,
     _focus_lost: Subscription,
     _lock: FolderLock,
 }
 
+/// The popovers that open from a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Popup {
+    Model,
+    Answer,
+    Chat,
+    /// The order of the search results.
+    Sort,
+}
+
 impl Shell {
+    /// Whether `click`, on the control that opens `popup`, is the press that just closed it.
+    pub(crate) fn closed_by(&self, popup: Popup, click: &ClickEvent) -> bool {
+        match click {
+            ClickEvent::Mouse(m) => self.dismissed_by == Some((popup, m.down.position)),
+            ClickEvent::Keyboard(_) => false,
+        }
+    }
+
     pub(crate) fn new(started: Started, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Started {
             folder,
@@ -218,6 +244,9 @@ impl Shell {
             )),
             focus,
             menu_focus: cx.focus_handle(),
+            dismissed_by: None,
+            visit: 0,
+            taskbar: None,
             _appearance: appearance,
             _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             _lock: lock,
@@ -276,6 +305,10 @@ impl Shell {
         if self.place != place {
             if self.place == Place::Discover {
                 self.discover_closed();
+            }
+            let settings = |p| matches!(p, Place::Settings(_));
+            if !(settings(self.place) && settings(place)) {
+                self.visit += 1;
             }
             self.place = place;
             if place == Place::Discover {
@@ -423,7 +456,7 @@ impl Shell {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(press))
-            .focus(move |s| s.border_color(ring))
+            .focus(move |s| focus_ring(s, ring))
             .on_click(cx.listener(|this, _, window, cx| this.start_new_chat(window, cx)))
             .child(icon("plus", 16., t.text))
             .child(div().flex_1().child(tr("New chat")))
@@ -498,6 +531,8 @@ impl Shell {
                     d.child(self.chat_list(cx))
                 }
             })
+            .children(self.side_actions(cx))
+            .children(self.row_menu(cx))
             .child(nav_item(
                 "nav-settings",
                 Some("settings-2"),
@@ -603,18 +638,12 @@ impl Shell {
                     .child(heading(t, tr("Advanced")).px(px(8.)))
                     .children(advanced),
             )
-            .child(
-                div()
-                    .id(("settings-body", section as u64))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(32.))
+            .child(scroll_area(("settings-body", section as u64), t, |d| {
+                d.px(px(32.))
                     .py(px(24.))
                     // Lines of prose stay short enough to read.
-                    .child(div().max_w(px(720.)).child(body)),
-            )
+                    .child(div().max_w(px(720.)).child(body))
+            }))
             .into_any_element()
     }
 
@@ -673,6 +702,25 @@ impl Shell {
                         .child(language("lang-uk", "Українська", Language::Ukrainian, cx)),
                 ),
             )
+            .child(div().pt(px(8.)).flex().child(checkbox(
+                "animations",
+                tr("Animations"),
+                !self.settings.reduce_motion,
+                t,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.reduce_motion = !this.settings.reduce_motion;
+                    crate::motion::reduce(this.settings.reduce_motion);
+                    this.save_settings(cx);
+                    cx.notify();
+                }),
+            )))
+            .child(secondary(
+                t,
+                tr(
+                    "Menus and pages fade in and the text cursor moves smoothly. Off when \
+                    animation effects are off in Windows.",
+                ),
+            ))
             .into_any_element()
     }
 
@@ -718,6 +766,23 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The download in progress, on the taskbar button; the button flashes when it ends while
+    /// another window is in front. The status bar says the same, so a failure is dropped.
+    fn show_on_taskbar(&mut self, window: &Window) {
+        let percent = self.download_percent();
+        if percent == self.taskbar {
+            return;
+        }
+        self.taskbar = percent;
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        let _ = platform::taskbar::set_progress(hwnd, percent);
+        if percent.is_none() && !window.is_window_active() {
+            platform::taskbar::flash(hwnd);
+        }
+    }
+
     fn notice_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let t = &self.theme;
         let text = self.notice.clone()?;
@@ -752,8 +817,21 @@ impl Render for Shell {
         }
         let t = self.theme;
         let status = self.status_bar(cx);
+        self.show_on_taskbar(window);
+        let page = div().size_full().child(if self.moving.running() {
+            self.move_screen(cx)
+        } else {
+            self.page(cx)
+        });
+        let page = if self.visit == 0 {
+            page.into_any_element()
+        } else {
+            crate::motion::page_in(self.visit, page)
+        };
         div()
             .track_focus(&self.focus)
+            .capture_key_down(|_, _, _| keyboard_in_use(true))
+            .capture_any_mouse_down(|_, _, _| keyboard_in_use(false))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 if !matches!(this.place, Place::Settings(_)) {
                     this.go(Place::Settings(SettingsSection::General), cx);
@@ -786,7 +864,8 @@ impl Render for Shell {
                 if in_search && this.clear_chat_search(cx) {
                     return;
                 }
-                if !this.cancel_rename(cx)
+                if !this.side_escape(cx)
+                    && !this.cancel_rename(cx)
                     && !this.close_project_menu(window, cx)
                     && !this.discover_escape(cx)
                 {
@@ -823,11 +902,7 @@ impl Render for Shell {
                                 .bg(t.bg)
                                 .border_1()
                                 .border_color(t.divider.opacity(if t.is_dark { 0.4 } else { 1. }))
-                                .child(if self.moving.running() {
-                                    self.move_screen(cx)
-                                } else {
-                                    self.page(cx)
-                                }),
+                                .child(page),
                         ),
                 ),
             )
@@ -988,13 +1063,17 @@ pub(crate) fn secondary(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
+fn hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd),
+        _ => None,
+    }
+}
+
 /// The title bar is drawn by Windows; failing to color it leaves it in the system's color,
 /// which is cosmetic, so the error is dropped.
 fn set_title_bar(window: &Window, theme: &Theme) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-        let _ = platform::window::set_dark_title_bar(win32.hwnd, theme.is_dark);
+    if let Some(hwnd) = hwnd(window) {
+        let _ = platform::window::set_dark_title_bar(hwnd, theme.is_dark);
     }
 }

@@ -3,6 +3,7 @@
 
 mod own;
 mod prompts;
+mod side;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -16,10 +17,10 @@ use futures::StreamExt;
 use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared};
 use gpui::{
-    AnyElement, AppContext, ClickEvent, Context, Entity, ExternalPaths, FontWeight,
-    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Pixels,
-    RetainAllImageCache, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, canvas, div, list, prelude::FluentBuilder, px, relative, uniform_list,
+    AnyElement, AppContext, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
+    IntoElement, ListAlignment, ListState, ParentElement, Pixels, RetainAllImageCache,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div,
+    list, prelude::FluentBuilder, px, relative,
 };
 use net::{Cancel, LocalError, Progress};
 use runtime::{
@@ -36,14 +37,15 @@ use crate::icons::icon;
 use crate::markdown_view::{self, Heights, ReplyText, Strip};
 use crate::model_settings::CONTEXTS;
 use crate::models_page::FALLBACK_CONTEXT;
-use crate::projects_page::{SideRow, combined_instructions};
+use crate::projects_page::combined_instructions;
 use crate::runtime_page::RuntimeState;
-use crate::shell::{SettingsSection, Shell, secondary};
+use crate::scrollbar::{list_bar, scroll_area};
+use crate::shell::{Popup, SettingsSection, Shell, secondary};
 use crate::text::{count, decimal, tr};
 use crate::text_area::{Down, Edited, PastedImage, Submitted, TextArea, Up};
 use crate::theme::Theme;
 use crate::widgets::{
-    ButtonKind, Opens, button, floating, menu, menu_item, nav_item, popover, progress_line,
+    ButtonKind, Opens, button, floating, focus_ring, menu, menu_item, popover, progress_line,
     segment, segments, text_button, tooltip, unnamed_icon_button,
 };
 
@@ -59,7 +61,6 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// reply again, so redrawing on every frame would cost twice the processor for no visible
 /// gain.
 const STREAM_REDRAW: Duration = Duration::from_millis(33);
-const CHAT_ROW: f32 = 30.;
 const TITLE_CHARS: usize = 60;
 const PARSED_CAP: usize = 512;
 
@@ -94,13 +95,12 @@ pub(crate) struct Chats {
     idle_since: Instant,
     picking_model: bool,
     answer_menu_open: bool,
-    /// Where the press that last closed a popover was (see [`Shell::closed_by`]).
-    dismissed_by: Option<(Popup, gpui::Point<gpui::Pixels>)>,
     thinking_open: HashSet<i64>,
     problem: Option<SharedString>,
     confirm_delete: bool,
     renaming: Option<own::Renaming>,
     chat_menu_open: bool,
+    side: side::Side,
     /// Move focus to the message box at the next render, which has the window.
     pub(crate) focus_composer: bool,
     prompts: prompts::Prompts,
@@ -220,6 +220,20 @@ fn keep_at_end(view: &ListState, scrolled_up: &Cell<bool>) {
     }
 }
 
+/// Roughly how high a message with `text` is drawn in a conversation `width` wide.
+fn about_height(text: &str, width: Pixels) -> f32 {
+    const LINE: f32 = 22.;
+    /// The gaps around a message and the buttons under it.
+    const AROUND: f32 = 70.;
+    const LETTER: f32 = 7.;
+    let letters = (f32::from(width).clamp(240., 720.) / LETTER) as usize;
+    let lines: usize = text
+        .lines()
+        .map(|line| line.len().div_ceil(letters).max(1))
+        .sum();
+    AROUND + LINE * lines as f32
+}
+
 /// A finished reply's Markdown, with a hash of the text it was parsed from.
 struct Parsed {
     hash: u64,
@@ -231,14 +245,6 @@ fn text_hash(text: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
-}
-
-/// The popovers of the chat page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Popup {
-    Model,
-    Answer,
-    Chat,
 }
 
 /// What a reply answers.
@@ -418,12 +424,12 @@ impl Chats {
             idle_since: Instant::now(),
             picking_model: false,
             answer_menu_open: false,
-            dismissed_by: None,
             thinking_open: HashSet::new(),
             problem: None,
             confirm_delete: false,
             renaming: None,
             chat_menu_open: false,
+            side: side::Side::default(),
             focus_composer: false,
             prompts: prompts::Prompts::default(),
             asks_left_out: None,
@@ -745,6 +751,7 @@ impl Shell {
 
     pub(crate) fn close_chat_menu(&mut self, cx: &mut Context<Self>) {
         self.chats.chat_menu_open = false;
+        self.chats.side.close_menu();
         self.chats.focus_composer = true;
         cx.notify();
     }
@@ -1635,34 +1642,6 @@ impl Shell {
         cx.notify();
     }
 
-    fn delete_chat(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reply) = &self.chats.reply
-            && reply.chat_id == Some(id)
-        {
-            reply.cancel.cancel();
-        }
-        let deleted = self.db.delete_chat(id);
-        cx.spawn(async move |this, cx| {
-            let result = deleted.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.chats.list.retain(|c| c.id != id);
-                        this.sweep_images(false, cx);
-                        this.forget_readings(move |chat, _| chat == id, cx);
-                    }
-                    Err(error) => {
-                        this.chats.problem =
-                            Some(tr!("The chat could not be deleted: {error}.", error).into());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        self.new_chat(window, cx);
-    }
-
     /// Stops a reply a remote server is writing, if there is one.
     pub(crate) fn stop_remote_reply(&self) {
         if let Some(reply) = self.chats.reply.as_ref().filter(|r| r.server_id.is_some()) {
@@ -1747,18 +1726,15 @@ impl Shell {
         let t = self.theme;
         let no_models = self.showing_picks();
         let body: AnyElement = if no_models {
-            div()
-                .id("picks")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(px(24.))
-                .py(px(32.))
-                .child(self.picks_view(cx))
-                .into_any_element()
+            scroll_area("picks", &t, |d| {
+                d.flex()
+                    .flex_col()
+                    .items_center()
+                    .px(px(24.))
+                    .py(px(32.))
+                    .child(self.picks_view(cx))
+            })
+            .into_any_element()
         } else {
             let over = t.hover;
             div()
@@ -1787,53 +1763,6 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The chats in the side panel, newest first.
-    pub(crate) fn chat_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.side_rows();
-        uniform_list(
-            "chats",
-            rows.len(),
-            cx.processor(
-                move |this: &mut Shell, range: std::ops::Range<usize>, _, cx| {
-                    let t = this.theme;
-                    let here = this.showing_chats() && this.open_project_id().is_none();
-                    range
-                        .filter_map(|i| {
-                            let (id, nested) = match *rows.get(i)? {
-                                SideRow::Project(id) => {
-                                    return Some(this.project_row(id, cx)?.into_any_element());
-                                }
-                                SideRow::Chat(id, nested) => (id, nested),
-                            };
-                            let chat = this.chats.list.iter().find(|c| c.id == id)?;
-                            Some(
-                                nav_item(
-                                    ("chat", id as u64),
-                                    chat.pinned.then_some("pin"),
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .overflow_hidden()
-                                        .child(SharedString::from(chat.title.clone())),
-                                    here && this.chats.current == Some(id),
-                                    &t,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.show_chats(cx);
-                                        this.open_chat(id, window, cx)
-                                    }),
-                                )
-                                .h(px(CHAT_ROW))
-                                .when(nested, |d| d.pl(px(30.)))
-                                .into_any_element(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                },
-            ),
-        )
-        .flex_1()
-    }
-
     fn chat_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let chats = &self.chats;
@@ -1854,71 +1783,19 @@ impl Shell {
             cx.listener(|this, _, window, cx| this.open_instructions(window, cx)),
         )
         .into_any_element();
-        let rename_item = chats.current.map(|_| {
-            menu_item(
-                "chat-rename",
-                Some("pencil"),
-                tr("Rename chat"),
-                &t,
-                cx.listener(|this, _, window, cx| this.rename_chat(window, cx)),
-            )
-            .into_any_element()
-        });
-        let pinned = chats
-            .current
-            .and_then(|id| chats.list.iter().find(|c| c.id == id))
-            .is_some_and(|c| c.pinned);
-        let pin_item = chats.current.map(|_| {
-            menu_item(
-                "chat-pin",
-                Some("pin"),
-                if pinned {
-                    tr("Unpin chat")
-                } else {
-                    tr("Pin chat")
-                },
-                &t,
-                cx.listener(move |this, _, _, cx| this.pin_chat(!pinned, cx)),
-            )
-            .into_any_element()
-        });
-        let save_item = chats.current.map(|_| {
-            menu_item(
-                "chat-save",
-                Some("download"),
-                tr("Save as Markdown\u{2026}"),
-                &t,
-                cx.listener(|this, _, _, cx| this.save_chat_as_file(cx)),
-            )
-            .into_any_element()
-        });
-        let delete_item = chats.current.map(|_| {
-            menu_item(
-                "chat-delete",
-                Some("trash-2"),
-                tr("Delete chat"),
-                &t,
-                cx.listener(|this, _, _, cx| {
+        let items = match chats.current {
+            Some(id) => self.chat_items(
+                &[id],
+                Some(instructions_item),
+                |this, _, _, cx| {
                     this.chats.chat_menu_open = false;
                     this.chats.confirm_delete = true;
                     cx.notify();
-                }),
-            )
-            .into_any_element()
-        });
-        let move_items = chats
-            .current
-            .and_then(|id| chats.list.iter().find(|c| c.id == id))
-            .map(|chat| self.move_items(chat, cx))
-            .unwrap_or_default();
-        let items: Vec<AnyElement> = rename_item
-            .into_iter()
-            .chain(pin_item)
-            .chain([instructions_item])
-            .chain(save_item)
-            .chain(move_items)
-            .chain(delete_item)
-            .collect();
+                },
+                cx,
+            ),
+            None => vec![instructions_item],
+        };
         let badge = has_instructions.then(|| {
             text_button(
                 "instructions-badge",
@@ -1973,7 +1850,7 @@ impl Shell {
                     tr("Delete"),
                     ButtonKind::Danger,
                     &t,
-                    cx.listener(move |this, _, window, cx| this.delete_chat(id, window, cx)),
+                    cx.listener(move |this, _, _, cx| this.delete_chats(vec![id], cx)),
                 ))
                 .child(button(
                     "delete-cancel",
@@ -2363,18 +2240,10 @@ impl Shell {
         chats.picking_model = false;
         chats.answer_menu_open = false;
         chats.chat_menu_open = false;
-        chats.dismissed_by = Some((open, press.position));
+        self.dismissed_by = Some((open, press.position));
         // What was pressed takes the keyboard after this, if it wants it.
         window.focus(chats.composer.read(cx).focus_handle());
         cx.notify();
-    }
-
-    /// Whether `click`, on the control that opens `popup`, is the press that just closed it.
-    fn closed_by(&self, popup: Popup, click: &ClickEvent) -> bool {
-        match click {
-            ClickEvent::Mouse(m) => self.chats.dismissed_by == Some((popup, m.down.position)),
-            ClickEvent::Keyboard(_) => false,
-        }
     }
 
     fn chat_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2630,6 +2499,9 @@ impl Shell {
                 .into_any_element();
         }
         let width = self.chats.list_width.clone();
+        let heights = self.chats.messages.iter();
+        let heights = heights.map(|m| about_height(&m.content, width.get()));
+        let heights: Rc<[f32]> = heights.collect();
         div()
             .flex_1()
             .min_h_0()
@@ -2651,7 +2523,38 @@ impl Shell {
                 )
                 .flex_1(),
             )
+            .child(list_bar(
+                &self.chats.view,
+                &self.chats.scrolled_up,
+                heights,
+                &self.theme,
+            ))
+            .when(self.chats.scrolled_up.get(), |d| {
+                d.child(self.to_end_button(cx))
+            })
             .into_any_element()
+    }
+
+    /// Floats over a conversation scrolled away from its end.
+    fn to_end_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self.theme;
+        div()
+            .absolute()
+            .bottom(px(8.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                round_button("to-end", "arrow-down", tr("To the end"), t.text, t.bg, &t)
+                    .occlude()
+                    .shadow_md()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chats.scrolled_up.set(false);
+                        this.keep_at_end();
+                        cx.notify();
+                    })),
+            )
     }
 
     fn message_view(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3850,7 +3753,7 @@ fn round_button(
         .border_color(if bg == t.bg { t.divider } else { bg })
         .cursor_pointer()
         .hover(|s| s.opacity(0.88))
-        .focus(move |s| s.border_color(ring))
+        .focus(move |s| focus_ring(s, ring))
         .tooltip(tooltip(label, *t))
         .child(icon(icon_name, 16., fg))
 }

@@ -16,6 +16,7 @@ macro_rules! icons {
 }
 
 icons![
+    "arrow-down",
     "arrow-left",
     "arrow-up",
     "box",

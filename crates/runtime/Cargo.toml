@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 domain.workspace = true
+gguf.workspace = true
 futures-channel.workspace = true
 net.workspace = true
 platform.workspace = true

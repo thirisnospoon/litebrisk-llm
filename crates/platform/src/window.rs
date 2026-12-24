@@ -1,6 +1,31 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCaretBlinkTime, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
+};
 use windows::core::BOOL;
+
+/// Whether "Animation effects" are on in Windows; on when it does not say.
+pub fn animations_on() -> bool {
+    let mut on = BOOL::from(true);
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to `on`, which lives for the call.
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_err() || on.as_bool()
+}
+
+/// Whether the text cursor blinks: some people turn that off in Windows.
+pub fn cursor_blinks() -> bool {
+    // SAFETY: takes nothing and returns a number.
+    unsafe { GetCaretBlinkTime() != u32::MAX }
+}
 
 /// Draws the title bar of the top-level window `hwnd` dark or light.
 ///

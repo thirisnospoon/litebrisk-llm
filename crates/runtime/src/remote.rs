@@ -13,26 +13,52 @@ use crate::planner::{Plan, PlanError, Target, plan};
 /// The cache folder's cap (ADR 0005), all of it for headers, which are all it holds.
 const CACHE_CAP: u64 = 50 * 1024 * 1024;
 
-/// Plans `head`, the start of a model file of `size` bytes, as [`plan`] plans a whole one.
-/// The sparse copy goes in `scratch` and is deleted after, whatever happens. Blocks for
-/// seconds; call it off the UI thread.
+/// The start of a model file, and the length of the whole.
+#[derive(Debug)]
+pub struct Head {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
+/// Plans a model from the start of its file, or of each of its parts in order, as [`plan`]
+/// plans a whole one. The sparse copies go in `scratch` and are deleted after, whatever
+/// happens. Blocks for seconds; call it off the UI thread.
 pub fn plan_header(
     runtime: &Path,
     scratch: &Path,
-    head: &[u8],
-    size: u64,
+    heads: &[Head],
     target: Target,
 ) -> Result<Plan, PlanError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(scratch).map_err(PlanError::Scratch)?;
-    let file = scratch.join(format!(
-        "plan-{}-{}.gguf",
+    let stem = format!(
+        "plan-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    platform::disk::create_sparse(&file, head, size).map_err(PlanError::Scratch)?;
-    let planned = plan(runtime, &file, target);
-    let _ = fs::remove_file(&file);
+    );
+    // llama.cpp finds the other parts by the numbers in their names.
+    let of = u32::try_from(heads.len()).unwrap_or(u32::MAX);
+    let files: Vec<PathBuf> = match of {
+        1 => vec![scratch.join(format!("{stem}.gguf"))],
+        _ => (1..=of)
+            .map(|n| scratch.join(gguf::part_name(&stem, n, of)))
+            .collect(),
+    };
+    let planned = files
+        .iter()
+        .zip(heads)
+        .try_for_each(|(file, head)| {
+            platform::disk::create_sparse(file, &head.bytes, head.size).map_err(PlanError::Scratch)
+        })
+        .and_then(|()| {
+            let first = files.first().ok_or_else(|| {
+                PlanError::Scratch(io::Error::other("a model has at least one file"))
+            })?;
+            plan(runtime, first, target)
+        });
+    for file in &files {
+        let _ = fs::remove_file(file);
+    }
     planned
 }
 

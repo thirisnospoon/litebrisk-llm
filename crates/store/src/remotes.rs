@@ -240,7 +240,7 @@ mod tests {
         let chats = block_on(db.chats()).unwrap();
         assert_eq!(chats[0].remote_model_id, Some(b));
         assert_eq!(ids(&db).len(), 2);
-        block_on(db.delete_chat(chat.id)).unwrap();
+        block_on(db.delete_chats(vec![chat.id])).unwrap();
         block_on(db.set_remote_models(server.id, vec!["c".into()])).unwrap();
         assert_eq!(ids(&db).len(), 1);
     }

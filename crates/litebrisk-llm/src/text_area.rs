@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, Hsla,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Font, GlobalElementId, Hsla,
     InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
@@ -19,6 +19,7 @@ use gpui::{
 };
 
 use self::history::{By, History};
+use crate::motion::Caret;
 use crate::text::tr;
 use crate::theme::Theme;
 
@@ -128,6 +129,7 @@ pub(crate) struct TextArea {
     scroll: ScrollHandle,
     /// Scroll the cursor into view at the next paint.
     reveal: bool,
+    caret: Caret,
     theme: Theme,
 }
 
@@ -150,6 +152,7 @@ impl TextArea {
             painted: None,
             scroll: ScrollHandle::new(),
             reveal: false,
+            caret: Caret::default(),
             theme,
         }
     }
@@ -678,11 +681,10 @@ impl Shaped {
         colors: (Hsla, Hsla),
         marked: Option<Range<usize>>,
         width: Option<Pixels>,
+        look: &(Font, Pixels, Pixels),
         window: &mut Window,
     ) -> Self {
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line_height = window.line_height();
+        let (font, font_size, line_height) = look.clone();
         let is_placeholder = text.is_empty();
         let shown: SharedString = if is_placeholder {
             placeholder.clone()
@@ -691,7 +693,7 @@ impl Shaped {
         };
         let run = TextRun {
             len: shown.len(),
-            font: style.font(),
+            font,
             color: if is_placeholder { colors.1 } else { colors.0 },
             background_color: None,
             underline: None,
@@ -827,6 +829,13 @@ impl Element for TextAreaElement {
         let placeholder = SharedString::from(tr(&area.placeholder).to_owned());
         let colors = (area.theme.text, area.theme.text_muted);
         let marked = area.marked.clone();
+        // The measuring below runs outside the field, where the text has the window's style.
+        let style = window.text_style();
+        let look = (
+            style.font(),
+            style.font_size.to_pixels(window.rem_size()),
+            window.line_height(),
+        );
         let shaped = Rc::new(RefCell::new(None));
         let kept = shaped.clone();
         let mut style = Style::default();
@@ -838,7 +847,15 @@ impl Element for TextAreaElement {
                 gpui::AvailableSpace::Definite(w) => Some(w),
                 _ => None,
             });
-            let laid = Shaped::shape(&text, &placeholder, colors, marked.clone(), width, window);
+            let laid = Shaped::shape(
+                &text,
+                &placeholder,
+                colors,
+                marked.clone(),
+                width,
+                &look,
+                window,
+            );
             // Asked for its natural size, the text gives its widest line.
             let natural = laid
                 .lines
@@ -933,11 +950,18 @@ impl Element for TextAreaElement {
             );
         }
         let at = shaped.position(cursor);
-        if focus.is_focused(window) {
+        // As everywhere in Windows, only the window in front has a cursor.
+        if focus.is_focused(window) && window.is_window_active() {
+            let (at, alpha) = self.area.update(cx, |area, cx| {
+                let key = (cursor, area.text.len());
+                area.caret.look(key, at, window, cx)
+            });
             window.paint_quad(fill(
                 Bounds::new(bounds.origin + at, size(px(1.5), lh)),
-                theme.text,
+                theme.text.opacity(alpha),
             ));
+        } else {
+            self.area.update(cx, |area, _| area.caret.hide());
         }
 
         if reveal {

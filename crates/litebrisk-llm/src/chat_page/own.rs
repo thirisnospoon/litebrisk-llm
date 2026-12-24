@@ -2,12 +2,15 @@
 
 use std::fmt::Write as _;
 
-use gpui::{AppContext, Context, Entity, Subscription, Window};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, IntoElement, SharedString, Subscription, Window,
+};
 use store::{Message, Role};
 
 use crate::shell::Shell;
 use crate::text::{count, tr};
 use crate::text_area::{Submitted, TextArea};
+use crate::widgets::menu_item;
 
 /// Longer titles are cut everywhere they are shown.
 const MAX_TITLE: usize = 120;
@@ -70,17 +73,114 @@ fn to_markdown(title: &str, messages: &[Message]) -> String {
 }
 
 impl Shell {
-    fn title_of_current(&self) -> Option<(i64, String)> {
-        let id = self.chats.current?;
+    fn title_of(&self, id: i64) -> Option<String> {
         let chat = self.chats.list.iter().find(|c| c.id == id)?;
-        Some((id, chat.title.clone()))
+        Some(chat.title.clone())
+    }
+
+    /// The menu for `chats`, the one behind a chat's own button and the one under the right
+    /// mouse button in the side panel. `instructions` go to the chat on screen only.
+    pub(super) fn chat_items(
+        &self,
+        chats: &[i64],
+        instructions: Option<AnyElement>,
+        delete: fn(&mut Shell, Vec<i64>, &mut Window, &mut Context<Shell>),
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = self.theme;
+        let mut items = Vec::new();
+        let one = match chats {
+            [id] => Some(*id),
+            _ => None,
+        };
+        if let Some(id) = one {
+            items.push(
+                menu_item(
+                    "chat-rename",
+                    Some("pencil"),
+                    tr("Rename chat"),
+                    &t,
+                    cx.listener(move |this, _, window, cx| this.rename_listed(id, window, cx)),
+                )
+                .into_any_element(),
+            );
+        }
+        let pinned = self
+            .chats
+            .list
+            .iter()
+            .filter(|c| chats.contains(&c.id))
+            .all(|c| c.pinned);
+        let pin = match (one.is_some(), pinned) {
+            (true, true) => tr("Unpin chat"),
+            (true, false) => tr("Pin chat"),
+            (false, true) => tr("Unpin"),
+            (false, false) => tr("Pin"),
+        };
+        let ids = chats.to_vec();
+        items.push(
+            menu_item(
+                "chat-pin",
+                Some("pin"),
+                pin,
+                &t,
+                cx.listener(move |this, _, _, cx| {
+                    this.close_chat_menu(cx);
+                    for id in &ids {
+                        this.pin_chat(*id, !pinned, cx);
+                    }
+                }),
+            )
+            .into_any_element(),
+        );
+        items.extend(instructions);
+        if let Some(id) = one {
+            items.push(
+                menu_item(
+                    "chat-save",
+                    Some("download"),
+                    tr("Save as Markdown\u{2026}"),
+                    &t,
+                    cx.listener(move |this, _, _, cx| this.save_chat_as_file(id, cx)),
+                )
+                .into_any_element(),
+            );
+        }
+        items.extend(self.move_items(chats, cx));
+        let ids = chats.to_vec();
+        let label: SharedString = if one.is_some() {
+            tr("Delete chat").into()
+        } else {
+            count!(ids.len(), "Delete chat", "Delete {n} chats").into()
+        };
+        items.push(
+            menu_item(
+                "chat-delete",
+                Some("trash-2"),
+                label,
+                &t,
+                cx.listener(move |this, _, window, cx| delete(this, ids.clone(), window, cx)),
+            )
+            .into_any_element(),
+        );
+        items
+    }
+
+    /// Shows chat `id` with its title ready to be written.
+    fn rename_listed(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.chats.side.close_menu();
+        self.open_chat_from_project(id, window, cx);
+        self.rename_chat(window, cx);
     }
 
     pub(crate) fn rename_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_picks() {
             return;
         }
-        let Some((chat_id, title)) = self.title_of_current() else {
+        let Some(chat_id) = self.chats.current else {
+            return;
+        };
+        let Some(title) = self.title_of(chat_id) else {
             return;
         };
         self.chats.chat_menu_open = false;
@@ -134,12 +234,8 @@ impl Shell {
         .detach();
     }
 
-    /// Lists the chat on screen above the others, or back among them.
-    pub(super) fn pin_chat(&mut self, pinned: bool, cx: &mut Context<Self>) {
-        self.close_chat_menu(cx);
-        let Some(id) = self.chats.current else {
-            return;
-        };
+    /// Lists chat `id` above the others, or back among them.
+    fn pin_chat(&mut self, id: i64, pinned: bool, cx: &mut Context<Self>) {
         let saved = self.db.pin_chat(id, pinned);
         cx.spawn(async move |this, cx| {
             let result = saved.await;
@@ -161,25 +257,31 @@ impl Shell {
         .detach();
     }
 
-    /// Asks where to save the chat on screen, and writes it there as Markdown.
-    pub(super) fn save_chat_as_file(&mut self, cx: &mut Context<Self>) {
+    /// Asks where to save chat `id`, and writes it there as Markdown.
+    fn save_chat_as_file(&mut self, id: i64, cx: &mut Context<Self>) {
         self.close_chat_menu(cx);
-        let Some((_, title)) = self.title_of_current() else {
+        let Some(title) = self.title_of(id) else {
             return;
         };
-        let text = to_markdown(&title, &self.chats.messages);
+        let messages = self.db.messages(id);
         let folder = std::env::var_os("USERPROFILE")
             .map(|home| std::path::PathBuf::from(home).join("Documents"))
             .unwrap_or_default();
         let picked = cx.prompt_for_new_path(&folder, Some(&file_name(&title)));
         cx.spawn(async move |this, cx| {
             let problem = match picked.await {
-                Ok(Ok(Some(path))) => cx
-                    .background_executor()
-                    .spawn(async move { store::write_file(&path, text.as_bytes()) })
-                    .await
-                    .err()
-                    .map(|e| tr!("The chat could not be saved: {e}.", e)),
+                Ok(Ok(Some(path))) => match messages.await {
+                    Ok(messages) => cx
+                        .background_executor()
+                        .spawn(async move {
+                            let text = to_markdown(&title, &messages);
+                            store::write_file(&path, text.as_bytes())
+                        })
+                        .await
+                        .err()
+                        .map(|e| tr!("The chat could not be saved: {e}.", e)),
+                    Err(e) => Some(tr!("The chat could not be saved: {e}.", e)),
+                },
                 Ok(Err(error)) => Some(tr!("Windows could not ask where to save: {error}.", error)),
                 Ok(Ok(None)) | Err(_) => None,
             };

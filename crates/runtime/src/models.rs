@@ -2,7 +2,8 @@
 
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use domain::fit::{
     Assessment, ContextChoice, Device, DeviceUsage, Estimate, MIN_CONTEXT, Memory, PROBES,
@@ -291,8 +292,18 @@ impl Layout {
         Some(path)
     }
 
-    /// Bytes an earlier, unfinished download of `source` left.
+    /// Whether the whole of `source` is in `models\`.
+    pub fn model_here(&self, source: &Source) -> bool {
+        self.model_file(source)
+            .is_some_and(|file| is_whole(&file, source))
+    }
+
+    /// Bytes of `source` that are here already: all of it, or what an unfinished download
+    /// left.
     pub fn model_downloaded(&self, source: &Source) -> u64 {
+        if self.model_here(source) {
+            return source.size;
+        }
         self.model_part(source)
             .and_then(|part| std::fs::metadata(part).ok())
             .map_or(0, |m| m.len().min(source.size))
@@ -300,14 +311,15 @@ impl Layout {
 
     /// Deletes what an unfinished download of `source` left. Call it only while no
     /// download of it runs.
+    pub fn discard_partial(&self, source: &Source) -> io::Result<()> {
+        self.model_part(source).map_or(Ok(()), remove)
+    }
+
+    /// Deletes `source` whether it is whole or not. Call it only for a model that is not in
+    /// the list, while no download of it runs.
     pub fn discard_download(&self, source: &Source) -> io::Result<()> {
-        let Some(part) = self.model_part(source) else {
-            return Ok(());
-        };
-        match std::fs::remove_file(part) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
+        self.discard_partial(source)?;
+        self.model_file(source).map_or(Ok(()), remove)
     }
 
     fn model_part(&self, source: &Source) -> Option<PathBuf> {
@@ -318,20 +330,77 @@ impl Layout {
     }
 }
 
-/// Downloads and checks `source`, then moves it into `models\`, returning its path. An
-/// interrupted download resumes next time.
+fn is_whole(file: &Path, source: &Source) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == source.size)
+}
+
+fn remove(file: PathBuf) -> io::Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Downloads and checks `files` one after another, moves each into `models\`, and returns
+/// the path of the last. `progress` counts them all together. An interrupted download
+/// resumes next time.
 pub fn download_model<P>(
     net: &Net,
     layout: &Layout,
-    source: Source,
+    files: Vec<Source>,
     progress: P,
     cancel: &Cancel,
 ) -> impl Future<Output = Result<PathBuf, ModelDownloadError>> + use<P>
 where
     P: Fn(Progress) + Send + Sync + 'static,
 {
-    let url = source.url();
-    fetch(net, layout, source, url, progress, cancel)
+    let files = files.into_iter().map(|f| (f.url(), f)).collect();
+    fetch_all(net, layout, files, progress, cancel)
+}
+
+fn fetch_all<P>(
+    net: &Net,
+    layout: &Layout,
+    files: Vec<(String, Source)>,
+    progress: P,
+    cancel: &Cancel,
+) -> impl Future<Output = Result<PathBuf, ModelDownloadError>> + use<P>
+where
+    P: Fn(Progress) + Send + Sync + 'static,
+{
+    let net = net.clone();
+    let layout = layout.clone();
+    let cancel = cancel.clone();
+    let progress = Arc::new(progress);
+    async move {
+        // Room for all of them, or a large model would fail at its last part.
+        let needed = files
+            .iter()
+            .map(|(_, f)| f.size - layout.model_downloaded(f))
+            .sum();
+        std::fs::create_dir_all(&layout.downloads).map_err(ModelDownloadError::Disk)?;
+        let free =
+            platform::disk::free_space(&layout.downloads).map_err(ModelDownloadError::Disk)?;
+        if free < needed {
+            return Err(ModelDownloadError::NoSpace { needed, free });
+        }
+        let total = files.iter().map(|(_, f)| f.size).sum();
+        let mut before = 0;
+        let mut last = Err(ModelDownloadError::BadName);
+        for (url, source) in files {
+            let size = source.size;
+            let progress = progress.clone();
+            let report = move |p: Progress| {
+                progress(Progress {
+                    done: before + p.done,
+                    total,
+                });
+            };
+            last = Ok(fetch(&net, &layout, source, url, report, &cancel).await?);
+            before += size;
+        }
+        last
+    }
 }
 
 fn fetch<P>(
@@ -353,21 +422,13 @@ where
         else {
             return Err(ModelDownloadError::BadName);
         };
-        if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == source.size) {
+        if is_whole(&target, &source) {
             return Ok(target);
         }
         let folder = target
             .parent()
             .ok_or_else(|| ModelDownloadError::Disk(io::Error::other("no models folder")))?;
-        for dir in [folder, layout.downloads.as_path()] {
-            std::fs::create_dir_all(dir).map_err(ModelDownloadError::Disk)?;
-        }
-        let needed = source.size - layout.model_downloaded(&source);
-        let free =
-            platform::disk::free_space(&layout.downloads).map_err(ModelDownloadError::Disk)?;
-        if free < needed {
-            return Err(ModelDownloadError::NoSpace { needed, free });
-        }
+        std::fs::create_dir_all(folder).map_err(ModelDownloadError::Disk)?;
         net.download(
             Download {
                 url,
@@ -542,36 +603,31 @@ mod tests {
         };
         let net = Net::new("test", net::Hosts::LOCAL_TEST);
         let url = serve(bytes.clone());
-        let path = block_on(fetch(
-            &net,
-            &layout,
-            source.clone(),
-            url.clone(),
-            |_| {},
-            &Cancel::new(),
-        ))
-        .unwrap();
+        let get = |files: Vec<(String, Source)>| {
+            let done = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = done.clone();
+            let report = move |p: Progress| seen.lock().unwrap().push((p.done, p.total));
+            let result = block_on(fetch_all(&net, &layout, files, report, &Cancel::new()));
+            (result, Arc::try_unwrap(done).unwrap().into_inner().unwrap())
+        };
+        let path = get(vec![(url.clone(), source.clone())]).0.unwrap();
         assert_eq!(path, dir.0.join(r"models\a\r\m.gguf"));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(layout.model_downloaded(&source), 0, "no part file is left");
+        let part = layout.model_part(&source).unwrap();
+        assert!(!part.exists(), "no part file is left");
+        assert!(layout.model_here(&source));
         // A second request finds the file in place and does not fetch it again.
-        let again = block_on(fetch(
-            &net,
-            &layout,
-            source.clone(),
-            "http://127.0.0.1:9/x".into(),
-            |_| {},
-            &Cancel::new(),
-        ));
+        let nowhere = "http://127.0.0.1:9/x".to_owned();
+        let again = get(vec![(nowhere.clone(), source.clone())]).0;
         assert_eq!(again.unwrap(), path);
 
         // Bytes that are not the pinned file are refused and nothing reaches models\.
         let wrong = Source {
             path: "w.gguf".into(),
             sha256: [0; 32],
-            ..source
+            ..source.clone()
         };
-        let result = block_on(fetch(&net, &layout, wrong, url, |_| {}, &Cancel::new()));
+        let (result, _) = get(vec![(url.clone(), wrong)]);
         assert!(
             matches!(
                 result,
@@ -580,5 +636,21 @@ mod tests {
             "{result:?}"
         );
         assert!(!dir.0.join(r"models\a\r\w.gguf").exists());
+
+        // Parts count as one download, the ones here already included, and the last is the
+        // one to load.
+        let named = |path: &str| Source {
+            path: path.into(),
+            ..source.clone()
+        };
+        let first = named("p-00001-of-00002.gguf");
+        let (result, seen) = get(vec![(nowhere, source.clone()), (url, first.clone())]);
+        assert_eq!(result.unwrap(), layout.model_file(&first).unwrap());
+        let size = bytes.len() as u64;
+        assert_eq!(seen.last(), Some(&(2 * size, 2 * size)));
+        layout.discard_download(&first).unwrap();
+        assert_eq!(layout.model_downloaded(&first), 0);
+        layout.discard_partial(&source).unwrap();
+        assert!(layout.model_here(&source));
     }
 }

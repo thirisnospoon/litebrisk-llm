@@ -60,27 +60,14 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// `name-00001-of-00003.gguf`: one part of a model split into files.
-pub(crate) fn is_split(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".gguf") else {
-        return false;
-    };
-    let bytes = stem.as_bytes();
-    // "-NNNNN-of-NNNNN" is 15 bytes.
-    bytes.len() > 15 && {
-        let tail = &bytes[bytes.len() - 15..];
-        tail[0] == b'-'
-            && tail[1..6].iter().all(u8::is_ascii_digit)
-            && &tail[6..10] == b"-of-"
-            && tail[10..].iter().all(u8::is_ascii_digit)
-    }
-}
-
 /// The quantization named in a file name, such as `Q4_K_M` in `Qwen3-8B-Q4_K_M.gguf`.
 pub fn quant(name: &str) -> Option<&str> {
-    let stem = name
-        .strip_suffix(".gguf")
-        .or_else(|| name.strip_suffix(".GGUF"))?;
+    let stem = match gguf::Part::parse(name) {
+        Some(part) => part.stem,
+        None => name
+            .strip_suffix(".gguf")
+            .or_else(|| name.strip_suffix(".GGUF"))?,
+    };
     let last = stem.rsplit(['-', '.']).next()?;
     let upper = last.to_ascii_uppercase();
     let known = ["Q", "IQ", "F16", "F32", "BF16", "MXFP4", "TQ"]

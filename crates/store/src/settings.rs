@@ -111,6 +111,8 @@ pub struct DiscoverView {
 pub struct Settings {
     pub appearance: Appearance,
     pub language: Language,
+    /// Nothing fades or slides, whatever Windows is set to.
+    pub reduce_motion: bool,
     /// No network access at all (ADR 0007).
     pub work_offline: bool,
     pub run_on: RunOn,

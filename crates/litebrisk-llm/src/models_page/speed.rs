@@ -187,12 +187,6 @@ fn fastest(trials: &[SpeedTrial]) -> Option<Way> {
         .map(Way::of)
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
 fn trial_of(way: Way, speed: Speed, memory: Option<u64>) -> SpeedTrial {
     SpeedTrial {
         processor: way.processor,
@@ -404,7 +398,7 @@ impl Shell {
                                 model_id: id,
                                 runtime: String::new(),
                                 context,
-                                ran_at: now(),
+                                ran_at: crate::format::now(),
                                 trials,
                             },
                         );
@@ -465,7 +459,7 @@ impl Shell {
             }
         }
         if let Some(run) = last {
-            let when = format::ago(now(), run.ran_at);
+            let when = format::ago(crate::format::now(), run.ran_at);
             let mut note = if run.runtime.is_empty() {
                 tr!(
                     "Measured {when} at a context of {context} tokens.",
@@ -491,7 +485,7 @@ impl Shell {
         if !earlier.is_empty() {
             section = section.child(secondary(&t, tr("Earlier runs:")));
             for run in earlier {
-                section = section.child(secondary(&t, earlier_text(run, now())));
+                section = section.child(secondary(&t, earlier_text(run, crate::format::now())));
             }
         }
         let current = self.way_now(model);

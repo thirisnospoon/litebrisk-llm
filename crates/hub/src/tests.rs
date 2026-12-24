@@ -1,9 +1,11 @@
 use super::*;
-use crate::names::{encode, file_path_ok, is_split};
+use crate::names::{encode, file_path_ok};
 
 #[test]
 fn search_results_keep_valid_public_repositories() {
-    let hits = parse_search(include_bytes!("search-sample.json"), PAGE).unwrap();
+    let hits = parse_search(include_bytes!("search-sample.json"), PAGE)
+        .unwrap()
+        .hits;
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].id.to_string(), "unsloth/Qwen3.8-27B-GGUF");
     assert_eq!(hits[0].license.as_deref(), Some("apache-2.0"));
@@ -12,6 +14,7 @@ fn search_results_keep_valid_public_repositories() {
     let odd = br#"[{"id":"../etc/x","downloads":1},{"id":"a/b","private":true},{"id":"ok/fine"}]"#;
     let ids: Vec<_> = parse_search(odd, PAGE)
         .unwrap()
+        .hits
         .into_iter()
         .map(|h| h.id.to_string())
         .collect();
@@ -23,10 +26,9 @@ fn search_results_keep_valid_public_repositories() {
 }
 
 #[test]
-fn the_tree_lists_single_file_models_with_their_hashes() {
-    let Tree { files, split, .. } = parse_tree(include_bytes!("tree-sample.json")).unwrap();
-    assert_eq!(split, 0);
-    let names: Vec<_> = files.iter().map(RemoteFile::name).collect();
+fn the_tree_lists_models_with_their_hashes() {
+    let Tree { versions, .. } = parse_tree(include_bytes!("tree-sample.json")).unwrap();
+    let names: Vec<_> = versions.iter().map(Version::name).collect();
     assert_eq!(
         names,
         [
@@ -35,24 +37,31 @@ fn the_tree_lists_single_file_models_with_their_hashes() {
             "Qwen3.8-27B-Q4_0.gguf"
         ]
     );
-    assert_eq!(files[2].size, 16_056_478_688);
-    assert_eq!(files[2].sha256[..2], [0xed, 0xe1]);
+    let files = versions[2].files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].size, 16_056_478_688);
+    assert_eq!(files[0].sha256[..2], [0xed, 0xe1]);
     let repo = RepoId::parse("unsloth/Qwen3.8-27B-GGUF").unwrap();
     assert_eq!(
-        files[2].url(&repo, "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"),
+        files[0].url(&repo, "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"),
         "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/\
          4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-Q4_0.gguf"
     );
 }
 
 #[test]
-fn parts_projectors_small_files_and_odd_paths_are_left_out() {
+fn whole_models_are_told_from_everything_else() {
     let lfs = |size: u64| format!(r#"{{"oid":"{}","size":{size}}}"#, "ab".repeat(32));
     let big = 1u64 << 30;
     let tree = format!(
         r#"[
         {{"type":"file","path":"m-00001-of-00002.gguf","lfs":{a}}},
         {{"type":"file","path":"m-00002-of-00002.gguf","lfs":{a}}},
+        {{"type":"file","path":"Q8/b-00003-of-00003.gguf","lfs":{a}}},
+        {{"type":"file","path":"Q8/b-00001-of-00003.gguf","lfs":{small}}},
+        {{"type":"file","path":"Q8/b-00002-of-00003.gguf","lfs":{a}}},
+        {{"type":"file","path":"Q6/b-00001-of-00003.gguf","lfs":{a}}},
+        {{"type":"file","path":"MTP/mtp-m-Q8_0.gguf","lfs":{a}}},
         {{"type":"file","path":"mmproj-F16.gguf","lfs":{a}}},
         {{"type":"file","path":"Q4/imatrix_micro3.gguf","lfs":{a}}},
         {{"type":"file","path":"tiny.gguf","lfs":{small}}},
@@ -68,16 +77,26 @@ fn parts_projectors_small_files_and_odd_paths_are_left_out() {
         stars = "*".repeat(64)
     );
     let Tree {
-        files,
-        split,
+        versions,
         hidden,
         projectors,
     } = parse_tree(tree.as_bytes()).unwrap();
-    assert_eq!(split, 2);
     assert_eq!(hidden, 1);
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "Q4/model-Q4_K_M.gguf");
-    assert_eq!(files[0].name(), "model-Q4_K_M.gguf");
+    let listed: Vec<_> = versions
+        .iter()
+        .map(|m| (m.path(), m.files().len(), m.size()))
+        .collect();
+    // Q6 has one part of three. The first part of Q8 is small, as when it holds only the
+    // header.
+    assert_eq!(
+        listed,
+        [
+            ("Q8/b-00001-of-00003.gguf", 3, 2 * big + 1000),
+            ("m-00001-of-00002.gguf", 2, 2 * big),
+            ("Q4/model-Q4_K_M.gguf", 1, big),
+        ]
+    );
+    assert_eq!(versions[2].name(), "model-Q4_K_M.gguf");
     assert_eq!(projectors.len(), 1);
     assert_eq!(projectors[0].path, "mmproj-F16.gguf");
 }
@@ -95,8 +114,7 @@ fn the_projector_comes_from_the_models_folder() {
         license: None,
         downloads: 0,
         gated: false,
-        files: Vec::new(),
-        split: 0,
+        versions: Vec::new(),
         hidden: 0,
         projectors: vec![
             file("mmproj-Q8_0.gguf", 600),
@@ -105,17 +123,20 @@ fn the_projector_comes_from_the_models_folder() {
             file("sub/mmproj-Q8_0.gguf", 600),
         ],
     };
-    let at_root = file("model-Q4_K_M.gguf", 5000);
+    let at_root = Version::from(file("model-Q4_K_M.gguf", 5000));
     assert_eq!(
         repo.projector_for(&at_root).unwrap().path,
         "mmproj-model-f16.gguf"
     );
-    let in_sub = file("sub/model-Q4_K_M.gguf", 5000);
+    let in_sub = Version::from(file("sub/model-Q4_K_M.gguf", 5000));
     assert_eq!(
         repo.projector_for(&in_sub).unwrap().path,
         "sub/mmproj-Q8_0.gguf"
     );
-    assert!(repo.projector_for(&file("other/m.gguf", 5000)).is_none());
+    assert!(
+        repo.projector_for(&file("other/m.gguf", 5000).into())
+            .is_none()
+    );
 }
 
 #[test]
@@ -145,11 +166,10 @@ fn names_are_checked_before_they_reach_a_url_or_a_path() {
     assert!(!file_path_ok("x.bin"));
     assert!(!file_path_ok("C:/x.gguf"));
     assert!(!file_path_ok("a//x.gguf"));
-    assert!(is_split("model-00001-of-00003.gguf"));
-    assert!(!is_split("model-Q4_K_M.gguf"));
     assert_eq!(quant("Qwen3-8B-Q4_K_M.gguf"), Some("Q4_K_M"));
     assert_eq!(quant("gpt-oss-20b-MXFP4.gguf"), Some("MXFP4"));
     assert_eq!(quant("Qwen3.8-27B-UD-IQ2_XXS.gguf"), Some("IQ2_XXS"));
+    assert_eq!(quant("m-Q8_0-00001-of-00002.gguf"), Some("Q8_0"));
     assert_eq!(quant("model.gguf"), None);
     for (name, want) in [
         ("Q2_K", Some(Quality::Rough)),
@@ -172,15 +192,19 @@ fn search_results_carry_size_and_kinds() {
     let json = br#"[
         {"id":"a/Big-Uncensored-GGUF","downloads":5,"likes":1,"tags":["gguf","abliterated"],
          "pipeline_tag":"image-text-to-text","gguf":{"total":27000000000,"chat_template":"x"}},
-        {"id":"b/Proj-GGUF","downloads":9,"tags":["gguf","code","reasoning"],"gguf":{"total":26000000}},
+        {"id":"b/Proj-GGUF","downloads":9,"tags":["gguf","code","reasoning","base_model:Qwen/Q","base_model:quantized:Qwen/Q"],
+         "gguf":{"total":26000000,"architecture":"clip"}},
         {"id":"f/Named-8B-GGUF","downloads":7,"gguf":{"total":461000000}},
-        {"id":"c/Plain-GGUF","downloads":7},
+        {"id":"c/Plain-GGUF","downloads":7,
+         "tags":["base_model:quantized:a/one","base_model:quantized:a/two"]},
         {"id":"d/Image-GGUF","downloads":7,"pipeline_tag":"text-to-image"},
         {"id":"e/Voice-GGUF","downloads":7,"pipeline_tag":"text-to-speech"},
         {"id":"Qwen/Qwen3-Embedding-0.6B-GGUF","downloads":7},
         {"id":"g/bge-Reranker-v2-GGUF","downloads":7}
     ]"#;
-    let hits = parse_search(json, PAGE).unwrap();
+    let hits = parse_search(json, PAGE).unwrap().hits;
+    assert!(!parse_search(json, PAGE).unwrap().more);
+    assert!(parse_search(json, 8).unwrap().more, "dropped results count");
     // Models that do not answer in text are not offered.
     assert_eq!(hits.len(), 4);
     // The size in the name wins over Hugging Face's count of one file.
@@ -189,6 +213,10 @@ fn search_results_carry_size_and_kinds() {
     assert_eq!(hits[0].kinds, vec![Kind::Uncensored, Kind::Vision]);
     // A projector's count is not the model's.
     assert_eq!(hits[1].params, None);
+    assert_eq!(hits[1].architecture.as_deref(), Some("clip"));
+    assert_eq!(hits[1].original.as_deref(), Some("qwen/q"));
+    // A merge of two is a version of neither.
+    assert_eq!(hits[3].original, None);
     assert_eq!(hits[1].kinds, vec![Kind::Coding, Kind::Reasoning]);
     assert_eq!(hits[3].params, None);
     assert!(hits[3].kinds.is_empty());
@@ -216,6 +244,8 @@ fn a_kind_with_several_tags_asks_once_per_tag_and_merges() {
         likes,
         license: None,
         params: None,
+        architecture: None,
+        original: None,
         kinds,
         gated: false,
         created: None,
@@ -243,7 +273,8 @@ fn results_carry_dates_and_whether_an_account_is_needed() {
         {"id":"b/Old-GGUF","gated":false,"createdAt":"not a date"},
         {"id":"c/More-GGUF"}
     ]"#;
-    let hits = parse_search(json, 2).unwrap();
+    let Found { hits, more } = parse_search(json, 2).unwrap();
+    assert!(more);
     assert_eq!(hits.len(), 2, "no more than asked for");
     assert!(hits[0].gated && !hits[1].gated);
     assert_eq!(hits[0].updated, Some(1_797_255_387));

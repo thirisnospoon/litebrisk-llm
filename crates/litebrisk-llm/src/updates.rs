@@ -603,14 +603,7 @@ impl Shell {
 
     fn available(&self, m: &Manifest, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.theme;
-        let notes: Vec<SharedString> = m
-            .notes
-            .lines()
-            .map(|l| l.trim_start_matches('#').trim())
-            .filter(|l| !l.is_empty())
-            .take(40)
-            .map(|l| SharedString::from(l.to_owned()))
-            .collect();
+        let notes = note_lines(&m.notes);
         let can_update = self.updates.dir.is_some();
         div()
             .flex()
@@ -632,17 +625,6 @@ impl Shell {
                     size = format::bytes(m.zip_size)
                 ),
             ))
-            .when(!notes.is_empty(), |d| {
-                d.child(
-                    div()
-                        .pt(px(4.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .text_size(px(13.))
-                        .children(notes.into_iter().map(|l| div().child(l))),
-                )
-            })
             .when(!can_update, |d| {
                 d.child(secondary(
                     t,
@@ -683,8 +665,49 @@ impl Shell {
                         cx.listener(|this, _, _, cx| this.skip_update(cx)),
                     )),
             )
+            .when(!notes.is_empty(), |d| {
+                d.child(
+                    div()
+                        .pt(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .text_size(px(13.))
+                        .children(notes.into_iter().map(|(heading, line)| {
+                            div()
+                                .when(heading, |d| {
+                                    d.pt(px(4.)).font_weight(gpui::FontWeight::SEMIBOLD)
+                                })
+                                .child(SharedString::from(line))
+                        })),
+                )
+            })
             .into_any_element()
     }
+}
+
+/// The release notes a paragraph at a time, and which of them are headings. The changelog they
+/// come from is wrapped by hand.
+fn note_lines(notes: &str) -> Vec<(bool, String)> {
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let mut open = false;
+    for line in notes.lines().map(str::trim) {
+        if line.is_empty() {
+            open = false;
+        } else if line.starts_with('#') {
+            lines.push((true, line.trim_start_matches('#').trim().to_owned()));
+            open = false;
+        } else if let Some((_, last)) = lines.last_mut().filter(|_| open && !line.starts_with("- "))
+        {
+            last.push(' ');
+            last.push_str(line);
+        } else {
+            lines.push((false, line.to_owned()));
+            open = true;
+        }
+    }
+    lines.truncate(40);
+    lines
 }
 
 fn failed(e: &UpdateError) -> UpdateState {
@@ -712,5 +735,26 @@ fn failed(e: &UpdateError) -> UpdateState {
     UpdateState::Failed {
         message: message.into(),
         unverified: e.unverified(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_wrapped_by_hand_read_as_paragraphs() {
+        let notes =
+            "### Added\n\n- One change,\n  told in two lines.\n- Another.\n\n### Fixed\n- A bug.";
+        assert_eq!(
+            note_lines(notes),
+            [
+                (true, "Added".to_owned()),
+                (false, "- One change, told in two lines.".to_owned()),
+                (false, "- Another.".to_owned()),
+                (true, "Fixed".to_owned()),
+                (false, "- A bug.".to_owned()),
+            ]
+        );
     }
 }

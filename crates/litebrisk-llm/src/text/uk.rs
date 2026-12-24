@@ -101,6 +101,7 @@ pub(super) const PHRASES: super::Table = &[
         "An update is downloading. Wait for it to finish first.",
         "Завантажується оновлення. Спочатку дочекайтеся кінця.",
     ),
+    ("Animations", "Анімації"),
     (
         "Another copy of Litebrisk LLM is installing an update. Try again when it is done.",
         "Оновлення встановлює інша копія Litebrisk LLM. Спробуйте знову, коли вона закінчить.",
@@ -135,10 +136,6 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Ask anything, or / for saved prompts",
         "Запитайте будь-що або введіть / для заготовок",
-    ),
-    (
-        "Asking Hugging Face for more",
-        "Запитуємо в Hugging Face продовження списку",
     ),
     (
         "Asking Hugging Face whether the token works",
@@ -235,6 +232,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Clear", "Видалити"),
     ("Clear filters", "Скинути фільтри"),
     ("Clear readings", "Видалити збережене"),
+    ("Clear selection", "Зняти виділення"),
     ("Clear them below.", "Очищаються нижче."),
     ("Close", "Закрити"),
     ("Code", "Код"),
@@ -298,7 +296,19 @@ pub(super) const PHRASES: super::Table = &[
         "Delete this project? Its {n} chats stay, outside any project.",
         "Видалити цей проєкт? Його {n} чат залишиться поза проєктами.|Видалити цей проєкт? Його {n} чати залишаться поза проєктами.|Видалити цей проєкт? Його {n} чатів залишаться поза проєктами.",
     ),
+    (
+        "Delete {n} chats",
+        "Видалити {n} чат|Видалити {n} чати|Видалити {n} чатів",
+    ),
+    (
+        "Delete {n} chats and their messages?",
+        "Видалити {n} чат і його повідомлення?|Видалити {n} чати та їхні повідомлення?|Видалити {n} чатів та їхні повідомлення?",
+    ),
     ("Delete {size}?", "Видалити {size}?"),
+    (
+        "Delete “{title}” and its messages?",
+        "Видалити «{title}» і його повідомлення?",
+    ),
     ("Details", "Докладніше"),
     ("Discover", "Каталог"),
     (
@@ -365,6 +375,7 @@ pub(super) const PHRASES: super::Table = &[
         "Find the fastest settings",
         "Дібрати найшвидші налаштування",
     ),
+    ("Fits easily", "Вміщується із запасом"),
     (
         "Fits with a {context}-token context, so it keeps less of the chat in mind.",
         "Вміщується з контекстом {context} токенів, тому пам’ятає меншу частину чату.",
@@ -394,10 +405,6 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("Full quality", "Повна якість"),
     ("GB", "ГБ"),
-    (
-        "GGUF models on Hugging Face, the format llama.cpp runs. Each file shows whether it fits before you download it. Searching sends your words to huggingface.co.",
-        "Моделі GGUF з Hugging Face, у форматі для llama.cpp. Для кожного файлу видно, чи вміститься він, ще до завантаження. Слова пошуку надсилаються на huggingface.co.",
-    ),
     (
         "Gated models download with this account once you accept their terms on huggingface.co. The token is kept in Windows Credential Manager and sent only to huggingface.co.",
         "Моделі з обмеженим доступом завантажуються з цим обліковим записом, коли ви приймете їхні умови на huggingface.co. Токен зберігається в диспетчері облікових даних Windows і надсилається лише на huggingface.co.",
@@ -496,7 +503,13 @@ pub(super) const PHRASES: super::Table = &[
         "Largest. The best answers here, and the slowest.",
         "Найбільша. Найкращі відповіді з цих моделей і найповільніша.",
     ),
+    ("Last 30 days", "Останні 30 днів"),
+    ("Last 7 days", "Останні 7 днів"),
     ("Later", "Пізніше"),
+    (
+        "Left out because they will not run here · {reasons}",
+        "Приховано, бо тут не запустяться · {reasons}",
+    ),
     ("License not stated", "Ліцензію не вказано"),
     ("Light", "Світла"),
     (
@@ -554,7 +567,6 @@ pub(super) const PHRASES: super::Table = &[
         "Loading {name}… {percent}%",
         "Завантажуємо {name}… {percent}%",
     ),
-    ("Loading…", "Завантажуємо…"),
     (
         "Loads the model alone and with its helper, and times three short replies each way. Takes a few minutes.",
         "Завантажує модель окремо й разом із помічником і щоразу засікає час трьох коротких відповідей. Триватиме кілька хвилин.",
@@ -572,6 +584,10 @@ pub(super) const PHRASES: super::Table = &[
         "Завантажує модель на відеокарту, на процесор і разом із помічником і щоразу засікає час трьох коротких відповідей. Триватиме кілька хвилин.",
     ),
     ("Local API", "Локальний API"),
+    (
+        "Looking for models that run on this computer…",
+        "Шукаю моделі, які працюватимуть на цьому комп’ютері…",
+    ),
     ("Low", "Мало"),
     ("MB", "МБ"),
     (
@@ -590,9 +606,17 @@ pub(super) const PHRASES: super::Table = &[
     ("Medium", "Середньо"),
     ("Memory", "Пам’ять"),
     ("Memory for models", "Пам’ять для моделей"),
+    (
+        "Menus and pages fade in and the text cursor moves smoothly. Off when animation effects are off in Windows.",
+        "Меню й сторінки з’являються плавно, курсор у тексті рухається м’яко. Якщо ефекти анімації вимкнено у Windows, їх немає й тут.",
+    ),
     ("Model", "Модель"),
     ("Model for new chats", "Модель для нових чатів"),
     ("Models", "Моделі"),
+    (
+        "Models from Hugging Face that run on this computer. Searching sends your words to huggingface.co.",
+        "Моделі з Hugging Face, які працюватимуть на цьому комп’ютері. Слова пошуку надсилаються на huggingface.co.",
+    ),
     (
         "Models may use {limit} of this computer's {total} of memory; {free} is free now. Change it in Settings > Models.",
         "Моделям доступно {limit} із {total} пам’яті цього комп’ютера; зараз вільно {free}. Змінити можна в розділі Налаштування > Моделі.",
@@ -666,6 +690,7 @@ pub(super) const PHRASES: super::Table = &[
         "No connections at all. Models and llama.cpp already on this computer keep working.",
         "Жодних з’єднань. Моделі та llama.cpp, які вже є на комп’ютері, працюватимуть далі.",
     ),
+    ("No files to download", "Немає файлів для завантаження"),
     (
         "No graphics card was found, so models run on the processor.",
         "Відеокарту не знайдено, тому моделі працюють на процесорі.",
@@ -674,14 +699,16 @@ pub(super) const PHRASES: super::Table = &[
         "No helper: it takes a much smaller model of the same family, and none of yours is one.",
         "Помічника немає: ним може бути значно менша модель тієї ж родини, а серед ваших такої немає.",
     ),
-    (
-        "None of the first {count} results is {size}. Show more to look further.",
-        "Серед перших {count} результатів немає моделей цього розміру ({size}). Натисніть «Показати ще», щоб шукати далі.",
-    ),
     ("None saved", "Поки нічого"),
     (
         "None yet. New chat starts one here, and Move to in a chat's menu brings one in.",
         "Поки немає. Кнопка «Новий чат» почне чат тут, а «Перенести» в меню чату додасть уже розпочатий.",
+    ),
+    ("Not a chat model", "Не для чату"),
+    ("Not supported by llama.cpp", "Не підтримується llama.cpp"),
+    (
+        "Nothing found here runs on this computer. Try other words or a smaller size.",
+        "Зі знайденого на цьому комп’ютері нічого не запуститься. Спробуйте інші слова або менший розмір.",
     ),
     (
         "Nothing on Hugging Face matches. Try other words or fewer filters.",
@@ -704,6 +731,7 @@ pub(super) const PHRASES: super::Table = &[
         "Off: this model writes alone.",
         "Вимкнено: ця модель пише сама.",
     ),
+    ("Older", "Раніше"),
     ("On Hugging Face", "На Hugging Face"),
     (
         "Once a day at most, when Litebrisk LLM starts, it asks github.com for the latest version. Nothing is downloaded or installed until you click Update.",
@@ -757,6 +785,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Pause", "Пауза"),
     ("Pick a model to start", "Виберіть першу модель"),
     ("Picked for this computer", "Дібрано для цього комп’ютера"),
+    ("Pin", "Закріпити"),
     ("Pin chat", "Закріпити чат"),
     ("Port", "Порт"),
     ("Port 11434", "Порт 11434"),
@@ -824,6 +853,7 @@ pub(super) const PHRASES: super::Table = &[
         "Remove from list (the file stays)",
         "Прибрати зі списку (файл залишиться)",
     ),
+    ("Remove from projects", "Прибрати з проєктів"),
     ("Remove from {name}", "Прибрати з {name}"),
     ("Remove image", "Прибрати зображення"),
     ("Remove server", "Прибрати сервер"),
@@ -861,7 +891,6 @@ pub(super) const PHRASES: super::Table = &[
     ("Save token", "Зберегти токен"),
     ("Saved readings", "Прочитані довгі чати"),
     ("Saved readings of long chats", "Прочитані довгі чати"),
-    ("Search", "Знайти"),
     (
         "Search Hugging Face, for example qwen, llama or mistral",
         "Пошук на Hugging Face, наприклад qwen, llama або mistral",
@@ -897,6 +926,10 @@ pub(super) const PHRASES: super::Table = &[
     ("Show more", "Показати ще"),
     ("Show {hidden} more", "Показати ще {hidden}"),
     (
+        "Show {n} more versions",
+        "Показати ще {n} версію|Показати ще {n} версії|Показати ще {n} версій",
+    ),
+    (
         "Signed in to Hugging Face as {name}.",
         "Ви увійшли в Hugging Face як {name}.",
     ),
@@ -909,10 +942,6 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Some editor extensions and chat apps only know the /api/chat and /api/generate style on 127.0.0.1:11434 and send no key. The app can answer them too.",
         "Деякі розширення редакторів і чати знають лише запити виду /api/chat та /api/generate на 127.0.0.1:11434 і не надсилають ключ. Програма може відповідати і їм.",
-    ),
-    (
-        "Some files are split into parts; the app does not download those yet.",
-        "Деякі файли розбито на частини; такі програма поки не завантажує.",
     ),
     (
         "Some models, such as Llama and Gemma, download only for a Hugging Face account whose owner accepted their terms. To use them, create a token with read access on huggingface.co and paste it here. It is kept in Windows Credential Manager and sent only to huggingface.co.",
@@ -947,6 +976,7 @@ pub(super) const PHRASES: super::Table = &[
         "«Як у Windows» відповідає налаштуванню Windows і змінюється разом із ним.",
     ),
     ("TB", "ТБ"),
+    ("Takes most of the memory", "Займе майже всю пам’ять"),
     (
         "Text you send often. Type / in the empty message box to put it there; the list shows its first line.",
         "Текст, який ви часто надсилаєте. Введіть / у порожньому полі повідомлення, щоб його вставити; у списку видно перший рядок.",
@@ -994,6 +1024,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "The chat no longer fits the model's context. Start a new chat, or choose a longer context in Settings > Models.",
         "Чат більше не вміщується в контекст моделі. Почніть новий чат або виберіть довший контекст у розділі Налаштування > Моделі.",
+    ),
+    (
+        "The chats could not be deleted: {error}.",
+        "Не вдалося видалити чати: {error}.",
     ),
     (
         "The data folder is now {here}. The app did not write {files}, so they stayed in {old}.",
@@ -1305,8 +1339,8 @@ pub(super) const PHRASES: super::Table = &[
         "Для цієї моделі потрібні обліковий запис Hugging Face і згода автора. Щоб завантажити її, додайте токен у розділі Налаштування > Мережа.",
     ),
     (
-        "This repository has no single-file GGUF models the app can download.",
-        "Тут немає моделей GGUF одним файлом, які програма може завантажити.",
+        "This repository has no GGUF models the app can download.",
+        "У цьому репозиторії немає моделей GGUF, які програма може завантажити.",
     ),
     (
         "This version of llama.cpp cannot run {kind} models yet. A later version of Litebrisk LLM may.",
@@ -1316,10 +1350,16 @@ pub(super) const PHRASES: super::Table = &[
         "Thought for {n} words",
         "Роздуми: {n} слово|Роздуми: {n} слова|Роздуми: {n} слів",
     ),
+    ("To the end", "До кінця"),
     ("To {folder}", "У {folder}"),
+    ("Today", "Сьогодні"),
     (
         "Too large even with part of it on the processor.",
         "Завелика, навіть якщо частина працює на процесорі.",
+    ),
+    (
+        "Too large for this computer",
+        "Завелика для цього комп’ютера",
     ),
     ("Total", "Усього"),
     ("Trending", "Зараз популярні"),
@@ -1329,6 +1369,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Uncensored", "Без цензури"),
     ("Unfinished downloads", "Незавершені завантаження"),
     ("Unpacking llama.cpp…", "Розпаковуємо llama.cpp…"),
+    ("Unpin", "Відкріпити"),
     ("Unpin chat", "Відкріпити чат"),
     ("Up to 4B", "До 4B"),
     (
@@ -1404,6 +1445,7 @@ pub(super) const PHRASES: super::Table = &[
         "Швидкість відповіді: {tps} токенів (частин слів) за секунду",
     ),
     ("Wrong memory estimate", "Хибна оцінка пам’яті"),
+    ("Yesterday", "Учора"),
     ("You", "Ви"),
     ("You have the latest version.", "У вас остання версія."),
     ("You moved the folder here.", "Ви перенесли папку сюди."),
@@ -1466,8 +1508,12 @@ pub(super) const PHRASES: super::Table = &[
     ("no helper", "без помічника"),
     ("no key", "без ключа"),
     ("no thinking", "не думає"),
+    ("not chat models: {count}", "не для чату: {count}"),
     ("not included: {names}", "не включено: {names}"),
-    ("of any size", "будь-якого розміру"),
+    (
+        "not supported by llama.cpp: {count}",
+        "не підтримуються llama.cpp: {count}",
+    ),
     ("processor", "процесор"),
     ("processor with helper", "процесор із помічником"),
     (
@@ -1498,6 +1544,7 @@ pub(super) const PHRASES: super::Table = &[
     ("the model was unloaded.", "модель вивантажили."),
     ("this kind of", "такого виду"),
     ("today", "сьогодні"),
+    ("too large: {count}", "завеликі: {count}"),
     ("unknown", "невідомий"),
     ("updated {when}", "оновлено {when}"),
     (
@@ -1506,6 +1553,10 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("with a key", "з ключем"),
     ("with memory of its own", "з власною пам’яттю"),
+    (
+        "without files to download: {count}",
+        "без файлів для завантаження: {count}",
+    ),
     ("{card} on the graphics card", "{card} на відеокарті"),
     (
         "{card} on the graphics card and {memory} of memory",
@@ -1532,8 +1583,8 @@ pub(super) const PHRASES: super::Table = &[
     ("{gb} GB", "{gb} ГБ"),
     ("{license} license", "ліцензія {license}"),
     (
-        "{license} · {downloads} downloads in the last month · {files} files",
-        "{license} · завантажень за останній місяць: {downloads} · файлів: {files}",
+        "{license} · {downloads} downloads in the last month · {files} versions",
+        "{license} · завантажень за місяць: {downloads} · версій: {files}",
     ),
     ("{memory} of memory", "{memory} пам’яті"),
     (
@@ -1638,6 +1689,10 @@ pub(super) const PHRASES: super::Table = &[
         "{name}: сторінок-картинок {missing} з {pages}, що на них написано, модель не побачить.",
     ),
     ("{n} bytes", "{n} байт|{n} байти|{n} байтів"),
+    (
+        "{n} chats selected",
+        "Вибрано {n} чат|Вибрано {n} чати|Вибрано {n} чатів",
+    ),
     ("{n} days ago", "{n} день тому|{n} дні тому|{n} днів тому"),
     ("{n} files", "{n} файл|{n} файли|{n} файлів"),
     (
@@ -1653,11 +1708,11 @@ pub(super) const PHRASES: super::Table = &[
         "{n} months ago",
         "{n} місяць тому|{n} місяці тому|{n} місяців тому",
     ),
-    ("{n} pages", "{n} сторінка|{n} сторінки|{n} сторінок"),
     (
-        "{n} results of another size are hidden.",
-        "Приховано {n} результат іншого розміру.|Приховано {n} результати іншого розміру.|Приховано {n} результатів іншого розміру.",
+        "{n} more uploads of this model",
+        "Ще {n} варіант цієї моделі|Ще {n} варіанти цієї моделі|Ще {n} варіантів цієї моделі",
     ),
+    ("{n} pages", "{n} сторінка|{n} сторінки|{n} сторінок"),
     ("{n} years ago", "{n} рік тому|{n} роки тому|{n} років тому"),
     (
         "{pool}, estimated: {parts}.\nFor a {context}-token context.",

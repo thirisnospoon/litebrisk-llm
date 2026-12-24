@@ -1,11 +1,13 @@
 //! The few controls the app is built from, sized like Litebrisk IDE's: 28 px controls, 13 px
 //! text, 6 px corners. Each takes the theme it draws with.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{
     AnyElement, App, AppContext, BoxShadow, ClickEvent, Corner, Div, ElementId, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, hsla, point,
-    prelude::FluentBuilder, px, relative, transparent_black,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels,
+    Point, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window,
+    anchored, deferred, div, hsla, point, prelude::FluentBuilder, px, relative, transparent_black,
 };
 
 use crate::icons::icon;
@@ -14,6 +16,22 @@ use crate::theme::Theme;
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 pub(crate) const CONTROL_H: f32 = 28.;
+
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+/// Told of every key and mouse press: focus is shown to those who move it with the keyboard.
+pub(crate) fn keyboard_in_use(yes: bool) {
+    KEYBOARD.store(yes, Ordering::Relaxed);
+}
+
+/// The outline of the control that has the keyboard, for its `focus` style.
+pub(crate) fn focus_ring(style: StyleRefinement, color: Hsla) -> StyleRefinement {
+    if KEYBOARD.load(Ordering::Relaxed) {
+        style.border_color(color)
+    } else {
+        style
+    }
+}
 
 /// A focusable, clickable element: Enter and Space click it, a ring shows focus.
 fn pressable(id: impl Into<ElementId>, theme: &Theme, on_click: OnClick) -> Stateful<Div> {
@@ -26,7 +44,7 @@ fn pressable(id: impl Into<ElementId>, theme: &Theme, on_click: OnClick) -> Stat
         .rounded(px(6.))
         .border_1()
         .border_color(transparent_black())
-        .focus(move |s| s.border_color(ring))
+        .focus(move |s| focus_ring(s, ring))
         .cursor_pointer()
         .on_click(on_click)
 }
@@ -95,7 +113,7 @@ pub(crate) fn button(
                 .text_color(theme.on_fill)
                 .hover(move |s| s.bg(fill.opacity(0.88)))
                 .active(move |s| s.bg(fill.opacity(0.76)))
-                .focus(move |s| s.border_color(ring))
+                .focus(move |s| focus_ring(s, ring))
         }
         ButtonKind::Secondary => {
             let (hover, press) = (theme.hover, theme.press);
@@ -103,7 +121,7 @@ pub(crate) fn button(
                 .text_color(theme.text)
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(press))
-                .focus(move |s| s.border_color(ring))
+                .focus(move |s| focus_ring(s, ring))
         }
     }
 }
@@ -254,41 +272,67 @@ pub(crate) fn popover(
         Opens::Up => (div().absolute().top_0().left_0(), Corner::BottomLeft),
         Opens::DownLeftward => (div().absolute().bottom_0().right_0(), Corner::TopRight),
     };
-    let focus = focus.clone();
-    let gap = |d: Div| match opens {
-        Opens::Up => d.mb(px(6.)),
-        Opens::DownLeftward => d.mt(px(6.)),
+    let held = match opens {
+        Opens::Up => div().mb(px(6.)),
+        Opens::DownLeftward => div().mt(px(6.)),
     };
     pin.child(
         deferred(
             anchored()
                 .anchor(corner)
                 .snap_to_window_with_margin(px(8.))
-                .child(
-                    gap(div())
-                        .occlude()
-                        .track_focus(&focus)
-                        .on_key_down(move |event, window, cx| {
-                            let before = window.focused(cx);
-                            match event.keystroke.key.as_str() {
-                                "down" | "right" => window.focus_next(),
-                                "up" | "left" => window.focus_prev(),
-                                _ => return,
-                            }
-                            cx.stop_propagation();
-                            // At either end the focus stays where it was.
-                            if let Some(before) = before
-                                && !focus.contains_focused(window, cx)
-                            {
-                                window.focus(&before);
-                            }
-                        })
-                        .on_mouse_down_out(dismiss)
-                        .child(content),
-                ),
+                .child(dismissable(held, focus, content, dismiss)),
         )
         .with_priority(1),
     )
+}
+
+/// A menu at `at`, where the right mouse button was pressed. It behaves like a [`popover`].
+pub(crate) fn context_menu(
+    at: Point<Pixels>,
+    focus: &FocusHandle,
+    content: impl IntoElement,
+    dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    deferred(
+        anchored()
+            .position(at)
+            .snap_to_window_with_margin(px(8.))
+            .child(dismissable(div(), focus, content, dismiss)),
+    )
+    .with_priority(1)
+}
+
+/// `content` in `holder`, with the arrow keys moving between its controls until a press
+/// outside dismisses it.
+fn dismissable(
+    holder: Div,
+    focus: &FocusHandle,
+    content: impl IntoElement,
+    dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let focus = focus.clone();
+    let holder = holder
+        .occlude()
+        .track_focus(&focus)
+        .on_key_down(move |event, window, cx| {
+            let before = window.focused(cx);
+            match event.keystroke.key.as_str() {
+                "down" | "right" => window.focus_next(),
+                "up" | "left" => window.focus_prev(),
+                _ => return,
+            }
+            cx.stop_propagation();
+            // At either end the focus stays where it was.
+            if let Some(before) = before
+                && !focus.contains_focused(window, cx)
+            {
+                window.focus(&before);
+            }
+        })
+        .on_mouse_down_out(dismiss)
+        .child(content);
+    crate::motion::menu_in(holder)
 }
 
 /// A thin line filled to `percent`, under text that says the same.
@@ -428,6 +472,34 @@ pub(crate) fn segment(
             .child(icon("check", 14., theme.text))
     } else {
         item.hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press))
+    }
+}
+
+/// An on/off filter: a pill, with a check mark when on.
+pub(crate) fn chip(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (hover, press, ring) = (theme.hover, theme.press, theme.focus_ring);
+    let pill = pressable(id, theme, Box::new(on_click))
+        .h(px(26.))
+        .px(px(10.))
+        .gap(px(6.))
+        .flex_none()
+        .rounded(px(13.))
+        .border_color(theme.divider)
+        .text_size(px(12.))
+        .focus(move |s| focus_ring(s, ring))
+        .when(on, |d| d.child(icon("check", 12., theme.text)))
+        .child(label);
+    if on {
+        pill.bg(theme.selected)
+    } else {
+        pill.hover(move |s| s.bg(hover))
             .active(move |s| s.bg(press))
     }
 }

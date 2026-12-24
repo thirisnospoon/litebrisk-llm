@@ -7,11 +7,13 @@
 //! [`MAX_HEADER_BYTES`]. Large metadata arrays (the tokenizer's vocabulary) are skipped,
 //! not stored.
 
+mod parts;
 mod projector;
 mod types;
 
 use std::io::{self, Read};
 
+pub use parts::{MAX_PARTS, Part, is_addon_name, model_files, part_name};
 pub use projector::{is_projector_name, projector_preference};
 pub use types::FileType;
 

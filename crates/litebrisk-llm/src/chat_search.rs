@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
-    Subscription, Window, div, prelude::FluentBuilder, px,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use store::{Found, MATCH_END, MATCH_START};
 
 use crate::icons::icon;
+use crate::scrollbar::scroll_area;
 use crate::shell::{Shell, secondary};
 use crate::text::tr;
 use crate::text_area::{Edited, Submitted, TextArea};
@@ -55,6 +57,13 @@ impl ChatSearch {
             typed: 0,
             generation: 0,
             _field: [edited, submitted],
+        }
+    }
+
+    /// Deleted chats leave the results.
+    pub(crate) fn forget(&mut self, gone: &[i64]) {
+        if let Results::Found(found) = &mut self.results {
+            found.retain(|f| !gone.contains(&f.chat_id));
         }
     }
 
@@ -192,13 +201,7 @@ impl Shell {
                     .map(|(ix, f)| self.found_row(ix, f, &t, cx)),
             ),
         };
-        div()
-            .id("chat-search-results")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(body)
-            .into_any_element()
+        scroll_area("chat-search-results", &self.theme, |d| d.child(body)).into_any_element()
     }
 
     fn found_row(&self, ix: usize, found: &Found, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -236,6 +239,12 @@ impl Shell {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_chat_at(chat, message, window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.open_row_menu(chat, e.position, window, cx)
+                }),
+            )
             .child(
                 div()
                     .text_size(px(13.))

@@ -33,7 +33,7 @@ pub use images::{
 };
 pub use lock::{FolderLock, LockError};
 pub use models::{
-    ImportError, MAX_LABEL, Model, NewModel, Overrides, Ownership, Thinking, inspect,
+    ImportError, MAX_LABEL, Model, NewModel, Overrides, Ownership, Thinking, inspect, model_size,
 };
 pub use projector::{Projector, find_projector};
 pub use projects::{MAX_PROJECT_NAME, Project};

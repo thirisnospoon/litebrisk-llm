@@ -35,34 +35,54 @@ pub(crate) struct Fetch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Pick(usize),
-    /// A file found in Discover; `name` is what the status bar calls it. A projector from
-    /// the same folder comes first, when the repository has one (ADR 0014).
-    File {
-        source: Box<Source>,
+    /// A model found in Discover; `name` is what the status bar calls it.
+    Found {
+        /// The file llama.cpp is given: the only one, or the first part.
+        first: Box<Source>,
+        /// The other parts of a model split into several files (ADR 0025).
+        rest: Vec<Source>,
         name: String,
+        /// The file for reading images, when the repository has one (ADR 0014).
         projector: Option<Box<Source>>,
     },
 }
 
 impl Wanted {
-    fn source(&self) -> Option<Source> {
+    /// The file the list knows the model by.
+    fn first(&self) -> Option<Source> {
         match self {
             Wanted::Pick(ix) => PICKS.get(*ix).map(Pick::source),
-            Wanted::File { source, .. } => Some((**source).clone()),
+            Wanted::Found { first, .. } => Some((**first).clone()),
         }
+    }
+
+    /// The model's files in the order they are downloaded. The first part comes last, so
+    /// once it is in `models\` the model is whole.
+    fn model(&self) -> Vec<Source> {
+        let mut files = match self {
+            Wanted::Pick(_) => Vec::new(),
+            Wanted::Found { rest, .. } => rest.clone(),
+        };
+        files.extend(self.first());
+        files
     }
 
     fn projector(&self) -> Option<Source> {
         match self {
             Wanted::Pick(_) => None,
-            Wanted::File { projector, .. } => projector.as_deref().cloned(),
+            Wanted::Found { projector, .. } => projector.as_deref().cloned(),
         }
+    }
+
+    /// Everything to download, the projector first.
+    fn files(&self) -> Vec<Source> {
+        self.projector().into_iter().chain(self.model()).collect()
     }
 
     fn name(&self) -> &str {
         match self {
             Wanted::Pick(ix) => PICKS.get(*ix).map_or(tr("the model"), |p| p.name),
-            Wanted::File { name, .. } => name,
+            Wanted::Found { name, .. } => name,
         }
     }
 }
@@ -92,10 +112,8 @@ impl Shell {
     }
 
     pub(crate) fn start_download(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
-        let Some(source) = wanted.source() else {
-            return;
-        };
-        if self.fetch.active.is_some() {
+        let files = wanted.files();
+        if files.is_empty() || self.fetch.active.is_some() {
             return;
         }
         // A chat needs the runtime too; it is small next to a model, so it comes along.
@@ -104,58 +122,17 @@ impl Shell {
         }
         let cancel = Cancel::new();
         let (report, mut reports) = futures::channel::mpsc::unbounded();
-        let projector = wanted.projector();
-        // One figure for both files: the projector, then the model.
-        let offset = projector.as_ref().map_or(0, |p| p.size);
-        let total = source.size.saturating_add(offset);
-        let downloaded =
-            self.layout
-                .model_downloaded(&source)
-                .saturating_add(projector.as_ref().map_or(0, |p| {
-                    let done = self
-                        .layout
-                        .model_file(p)
-                        .and_then(|f| std::fs::metadata(f).ok())
-                        .is_some_and(|m| m.len() == p.size);
-                    if done {
-                        p.size
-                    } else {
-                        self.layout.model_downloaded(p)
-                    }
-                }));
-        let first = projector.map(|p| {
-            let report = report.clone();
-            runtime::download_model(
-                &self.net,
-                &self.layout,
-                p,
-                move |p: Progress| {
-                    let _ = report.unbounded_send(Progress {
-                        done: p.done,
-                        total,
-                    });
-                },
-                &cancel,
-            )
-        });
-        let model = runtime::download_model(
+        let total = files.iter().map(|f| f.size).sum();
+        let downloaded = files.iter().map(|f| self.layout.model_downloaded(f)).sum();
+        let download = cx.background_executor().spawn(runtime::download_model(
             &self.net,
             &self.layout,
-            source,
+            files,
             move |p: Progress| {
-                let _ = report.unbounded_send(Progress {
-                    done: p.done.saturating_add(offset),
-                    total,
-                });
+                let _ = report.unbounded_send(p);
             },
             &cancel,
-        );
-        let download = cx.background_executor().spawn(async move {
-            if let Some(first) = first {
-                first.await?;
-            }
-            model.await
-        });
+        ));
         self.fetch.failed = None;
         self.fetch.active = Some(Active {
             wanted: wanted.clone(),
@@ -276,10 +253,7 @@ impl Shell {
     /// The download in progress, for the status bar.
     pub(crate) fn download_status(&self) -> Option<SharedString> {
         let active = self.fetch.active.as_ref()?;
-        let p = active.progress;
-        let percent = (p.done.saturating_mul(100))
-            .checked_div(p.total)
-            .unwrap_or(0);
+        let percent = self.download_percent()?;
         Some(
             tr!(
                 "Downloading {name}: {percent}%",
@@ -288,6 +262,12 @@ impl Shell {
             )
             .into(),
         )
+    }
+
+    pub(crate) fn download_percent(&self) -> Option<u8> {
+        let p = self.fetch.active.as_ref()?.progress;
+        let percent = p.done.saturating_mul(100).checked_div(p.total);
+        Some(percent.unwrap_or(0).min(100) as u8)
     }
 
     /// Stops the download; what arrived stays, to resume or to delete.
@@ -300,9 +280,6 @@ impl Shell {
 
     /// Deletes what an unfinished download left.
     fn discard(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
-        let Some(source) = wanted.source() else {
-            return;
-        };
         if self
             .fetch
             .active
@@ -312,12 +289,13 @@ impl Shell {
             return;
         }
         let layout = self.layout.clone();
-        let projector = wanted.projector();
+        let (projector, files) = (wanted.projector(), wanted.model());
         let removed = cx.background_executor().spawn(async move {
+            // A whole projector stays: another model in the folder may use it.
             if let Some(projector) = &projector {
-                layout.discard_download(projector)?;
+                layout.discard_partial(projector)?;
             }
-            layout.discard_download(&source)
+            files.iter().try_for_each(|f| layout.discard_download(f))
         });
         cx.spawn(async move |this, cx| {
             let result = removed.await;
@@ -543,7 +521,7 @@ impl Shell {
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(source) = wanted.source() else {
+        let Some(first) = wanted.first() else {
             return div().into_any_element();
         };
         let active = self.fetch.active.as_ref().filter(|a| a.wanted == *wanted);
@@ -606,7 +584,7 @@ impl Shell {
                 )
                 .into_any_element();
         }
-        if let Some(id) = self.source_listed(&source) {
+        if let Some(id) = self.source_listed(&first) {
             return button(
                 ("download-use", key),
                 tr("Start a chat"),
@@ -616,15 +594,15 @@ impl Shell {
             )
             .into_any_element();
         }
-        // A model that reads images starts with the file for them.
-        let have = self.layout.model_downloaded(&source)
-            + wanted
-                .projector()
-                .map_or(0, |p| self.layout.model_downloaded(&p));
+        let here = |f: &Source| self.layout.model_downloaded(f);
+        // A whole projector may be another model's; alone it is no download to resume.
+        let partial_projector = wanted
+            .projector()
+            .filter(|p| !self.layout.model_here(p))
+            .map_or(0, |p| here(&p));
+        let have = partial_projector + wanted.model().iter().map(here).sum::<u64>();
         let resumes = have > 0;
-        let size = source
-            .size
-            .saturating_add(wanted.projector().map_or(0, |p| p.size));
+        let size = wanted.files().iter().map(|f| f.size).sum();
         let label = if resumes {
             tr!("Resume download ({size})", size = format::bytes(size))
         } else {

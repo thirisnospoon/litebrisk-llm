@@ -1,6 +1,6 @@
 # 0010. Discover: finding models on Hugging Face
 
-Accepted, 2026-12-11.
+Accepted, 2026-12-11. Split models and what the search lists: changed by ADR 0025.
 
 ## Decision
 

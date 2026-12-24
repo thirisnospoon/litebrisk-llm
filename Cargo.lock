@@ -4731,6 +4731,7 @@ dependencies = [
  "base64 0.22.1",
  "domain",
  "futures-channel",
+ "gguf",
  "net",
  "platform",
  "serde",

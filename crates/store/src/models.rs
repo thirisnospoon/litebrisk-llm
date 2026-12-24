@@ -153,43 +153,55 @@ pub enum ImportError {
     PathNotUnicode(PathBuf),
     #[error("cannot read {}: {error}", path.display())]
     Unreadable { path: PathBuf, error: io::Error },
+    #[error(
+        "{} is missing. This model is split into several files, and all of them have to be in \
+         one folder",
+        .0.display()
+    )]
+    PartMissing(PathBuf),
     #[error("{} cannot be used: {error}", path.display())]
     NotAModel { path: PathBuf, error: gguf::Error },
 }
 
-/// Reads what the list needs from a GGUF file the user picked, without changing it.
+/// The size of the model at `path`, with all its parts, or an error if one is missing.
+pub fn model_size(path: &Path) -> io::Result<u64> {
+    let mut size = 0;
+    for file in gguf::model_files(path) {
+        let meta = fs::metadata(file)?;
+        if !meta.is_file() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        size += meta.len();
+    }
+    Ok(size)
+}
+
+/// Reads what the list needs from a GGUF file the user picked, without changing it. Any part
+/// of a model split into several stands for the whole; the list keeps the first.
 ///
 /// Reads only the header (at most [`gguf::MAX_HEADER_BYTES`]) and checks that the file is
 /// long enough to hold the tensors it describes, so a partial download is caught here
 /// rather than when the model loads.
 pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
-    let unreadable = |error| ImportError::Unreadable {
-        path: path.to_path_buf(),
-        error,
-    };
     let path = match fs::canonicalize(path) {
         Ok(p) => plain_path(p),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(ImportError::NotFound(path.to_path_buf()));
         }
-        Err(error) => return Err(unreadable(error)),
+        Err(error) => {
+            return Err(ImportError::Unreadable {
+                path: path.to_path_buf(),
+                error,
+            });
+        }
     };
-    let unreadable = |error| ImportError::Unreadable {
-        path: path.clone(),
-        error,
-    };
-    // Windows refuses to open a folder as a file, so ask first to say what is wrong.
-    if fs::metadata(&path).map_err(unreadable)?.is_dir() {
-        return Err(ImportError::NotAFile(path));
+    let mut files = gguf::model_files(&path).into_iter();
+    let path = files.next().unwrap_or(path);
+    let (header, meta) = read_header(&path)?;
+    let mut size_bytes = meta.len();
+    for part in files {
+        size_bytes += read_header(&part)?.1.len();
     }
-    let file = fs::File::open(&path).map_err(unreadable)?;
-    let meta = file.metadata().map_err(unreadable)?;
-    let not_a_model = |error| ImportError::NotAModel {
-        path: path.clone(),
-        error,
-    };
-    let header = gguf::Header::read(BufReader::new(file)).map_err(not_a_model)?;
-    header.check_len(meta.len()).map_err(not_a_model)?;
 
     let modified_at = meta
         .modified()
@@ -197,9 +209,14 @@ pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     let name = header.name().map(str::to_owned).unwrap_or_else(|| {
-        path.file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        match gguf::Part::parse(&file) {
+            Some(part) => part.stem.to_owned(),
+            None => path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
     });
     let Some(path_text) = path.to_str().map(str::to_owned) else {
         return Err(ImportError::PathNotUnicode(path));
@@ -207,7 +224,7 @@ pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
     Ok(NewModel {
         path: path_text,
         ownership: Ownership::Imported,
-        size_bytes: meta.len(),
+        size_bytes,
         modified_at,
         header_bytes: header.data_offset,
         name,
@@ -225,6 +242,33 @@ pub fn inspect(path: &Path) -> Result<NewModel, ImportError> {
         ),
         vocab: Some(header.vocab().unwrap_or_default()),
     })
+}
+
+/// The header of one file, checked against the file's length.
+fn read_header(path: &Path) -> Result<(gguf::Header, fs::Metadata), ImportError> {
+    let unreadable = |error: io::Error| {
+        let path = path.to_path_buf();
+        let missing = error.kind() == io::ErrorKind::NotFound;
+        // The picked file was there a moment ago; one that is not is another part.
+        if missing {
+            ImportError::PartMissing(path)
+        } else {
+            ImportError::Unreadable { path, error }
+        }
+    };
+    // Windows refuses to open a folder as a file, so ask first to say what is wrong.
+    if fs::metadata(path).map_err(unreadable)?.is_dir() {
+        return Err(ImportError::NotAFile(path.to_path_buf()));
+    }
+    let file = fs::File::open(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    let not_a_model = |error| ImportError::NotAModel {
+        path: path.to_path_buf(),
+        error,
+    };
+    let header = gguf::Header::read(BufReader::new(file)).map_err(not_a_model)?;
+    header.check_len(meta.len()).map_err(not_a_model)?;
+    Ok((header, meta))
 }
 
 /// `canonicalize` returns `\\?\C:\...`; people know the path as `C:\...`. UNC paths keep
@@ -321,6 +365,36 @@ mod tests {
         let path = dir.path().join("mystery-7b.gguf");
         fs::write(&path, gguf_bytes(None)).unwrap();
         assert_eq!(inspect(&path).unwrap().name, "mystery-7b");
+    }
+
+    #[test]
+    fn any_part_stands_for_the_whole_model() {
+        let dir = TestDir::new();
+        let part = |n: u32| dir.path().join(gguf::part_name("big-Q4_K_M", n, 2));
+        let bytes = gguf_bytes(None);
+        fs::write(part(2), &bytes).unwrap();
+        let missing = inspect(&part(2));
+        assert!(
+            matches!(&missing, Err(ImportError::PartMissing(p)) if p.ends_with("big-Q4_K_M-00001-of-00002.gguf")),
+            "{missing:?}"
+        );
+        assert!(model_size(&part(1)).is_err());
+        fs::write(part(1), &bytes).unwrap();
+        let m = inspect(&part(2)).unwrap();
+        assert!(
+            m.path.ends_with("big-Q4_K_M-00001-of-00002.gguf"),
+            "{}",
+            m.path
+        );
+        assert_eq!(m.name, "big-Q4_K_M");
+        assert_eq!(m.size_bytes, 2 * bytes.len() as u64);
+        assert_eq!(model_size(Path::new(&m.path)).unwrap(), m.size_bytes);
+        // A part that is cut short is refused like a whole file.
+        fs::write(part(2), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(
+            inspect(&part(1)),
+            Err(ImportError::NotAModel { .. })
+        ));
     }
 
     #[test]

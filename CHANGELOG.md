@@ -13,9 +13,29 @@ All notable changes are listed here. The project follows
   runs on a remote server. The whole document goes to the model; when it does not fit, the app
   says how much it takes and offers a longer context if this computer has the memory for it.
   Scanned pages have no text and cannot be read.
+- A menu under the right mouse button for chats. Ctrl and Shift pick several, to move or
+  delete them at once.
+- Models split into several files (`-00001-of-00003.gguf`): download, add and delete them as
+  one model.
+- Scrollbars, and a button back to the end of a conversation.
+- Menus and pages fade in and the text cursor moves smoothly. Settings > General > Animations
+  turns this off, and so does turning animation effects off in Windows.
+- The taskbar button shows the progress of a download and flashes when it ends while another
+  window is in front.
+
+### Changed
+
+- Discover lists only models that can run on this computer, each with the size of the version
+  to take. What was left out is counted under the list with the reason and can be shown.
+  Uploads of the same model are one row. The filters take two lines instead of half a page.
+- Chats in the side panel are grouped by when they were last used.
+- The outline of the control in focus shows only when the keyboard moves it.
+- Settings > General > Updates has the Update button above the release notes, not below them.
 
 ### Fixed
 
+- Text in input fields was larger than the text around it.
+- Show more in Discover could be missing although there were more results.
 - A message too long for the model's context was answered with a note about the reply having no
   room. It now says how long the message is and how much fits.
 

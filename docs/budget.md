@@ -6,10 +6,10 @@ a bug unless the pull request makes the case for raising it.
 
 | Measure | Limit | Measured 2026-12-24 |
 |---|---|---|
-| `litebrisk-llm.exe` size | 20 MB | 14.9 MB |
-| Process start to visible window, median of 5 | 500 ms | 421 ms |
-| Idle private working set, 5 s after start | 80 MB | 21.6 MB |
-| Idle CPU over 10 s | 10 M cycles | 0.0 M cycles |
+| `litebrisk-llm.exe` size | 20 MB | 15.1 MB |
+| Process start to visible window, median of 5 | 500 ms | 327 ms |
+| Idle private working set, 5 s after start | 80 MB | 24.2 MB |
+| Idle CPU over 10 s | 10 M cycles | 1.4 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.
@@ -41,6 +41,12 @@ Chats, measured on 2026-12-23 with a chat of 1,000 messages and a server that st
 Other builds were running during these, so read them as a comparison, not as absolute
 numbers. Replies are drawn in strips (a list item, a table row, 32 lines of code), and
 only the strips on screen are laid out.
+
+The scrollbar of a conversation goes by estimated heights. Measuring every message to know
+them exactly took a chat of 1,000 messages from 25 to 98 MB.
+
+The text cursor blinks for four seconds after the last key and then stays on, so an idle window
+draws nothing.
 
 The measured window opens in front and takes the keyboard. Moving the mouse over it or
 typing during the 10 idle seconds makes it draw, and the idle CPU line then reads in the

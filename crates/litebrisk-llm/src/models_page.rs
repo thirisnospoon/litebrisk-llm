@@ -6,7 +6,7 @@ mod tune;
 
 pub(crate) use fit::{FALLBACK_CONTEXT, fit_summary};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use std::time::Duration;
@@ -14,14 +14,15 @@ use std::time::Duration;
 use domain::helper::{Candidate, pick_helper};
 use gpui::{
     AnyElement, AppContext, Context, Entity, ExternalPaths, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    IntoElement, ParentElement, PathPromptOptions, SharedString, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use store::{Added, Db, MAX_LABEL, Model, Ownership, Projector};
 
 use self::fit::Fit;
 use crate::format;
 use crate::icons::icon;
+use crate::scrollbar::scroll_area;
 use crate::shell::{Shell, secondary};
 use crate::text::{count, tr};
 use crate::text_area::{Submitted, TextArea};
@@ -276,7 +277,12 @@ impl Shell {
     /// the list changes as each one finishes.
     pub(crate) fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.models.messages.clear();
-        for path in paths {
+        // The parts of one model, picked together, are one model.
+        let mut seen = HashSet::new();
+        let models = paths
+            .into_iter()
+            .filter(|path| seen.insert(gguf::model_files(path).swap_remove(0)));
+        for path in models.collect::<Vec<_>>() {
             self.models.importing += 1;
             let db = self.db.clone();
             cx.spawn(async move |this, cx| {
@@ -512,19 +518,13 @@ impl Shell {
             let (gone, message) = match removed.await {
                 Ok(()) => {
                     // The runtime may take a moment to let go of the file after it is told
-                    // to stop, so a file in use is tried again for two seconds.
-                    let (file, timers) = (path.clone(), background.clone());
+                    // to stop.
+                    let (files, timers) = (gguf::model_files(&path), background.clone());
                     let outcome = background
                         .spawn(async move {
-                            let mut outcome = std::fs::remove_file(&file);
-                            for _ in 0..20 {
-                                match &outcome {
-                                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                        timers.timer(Duration::from_millis(100)).await;
-                                        outcome = std::fs::remove_file(&file);
-                                    }
-                                    _ => break,
-                                }
+                            let mut outcome = Ok(());
+                            for file in &files {
+                                outcome = outcome.and(delete_file(file, &timers).await);
                             }
                             // By now the runtime has let go of the projector too. One left
                             // behind is small, and is used again only by a model in the
@@ -536,13 +536,13 @@ impl Shell {
                         })
                         .await;
                     let message = match outcome {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(tr!(
+                        Err(e) => Some(tr!(
                             "The model was taken off the list, but its file could not be deleted \
                              ({e}). Delete it in File Explorer: {path}",
                             e,
                             path = path.display()
                         )),
-                        _ => None,
+                        Ok(()) => None,
                     };
                     (true, message)
                 }
@@ -703,33 +703,31 @@ impl Shell {
                 .min_w_0())
         });
 
-        div()
-            .id("models-page")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(32.))
-            .py(px(24.))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(t.selected))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.import(paths.paths().to_vec(), cx);
-            }))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(820.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(header)
-                    .children(messages)
-                    .children(dismiss)
-                    .children(rows)
-                    .children(more),
-            )
-            .into_any_element()
+        scroll_area("models-page", &self.theme, |d| {
+            d.flex()
+                .flex_col()
+                .items_center()
+                .px(px(32.))
+                .py(px(24.))
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(t.selected))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.import(paths.paths().to_vec(), cx);
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(820.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .child(header)
+                        .children(messages)
+                        .children(dismiss)
+                        .children(rows)
+                        .children(more),
+                )
+        })
+        .into_any_element()
     }
 
     /// The model's name, the user's if they gave one with the file's own beside it, and
@@ -1023,11 +1021,24 @@ async fn import_one(
     Ok((added, projector))
 }
 
+/// Deletes `file`, trying again for two seconds while something holds it open.
+async fn delete_file(file: &Path, timers: &gpui::BackgroundExecutor) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if tries < 20 => tries += 1,
+            outcome => return outcome,
+        }
+        timers.timer(Duration::from_millis(100)).await;
+    }
+}
+
 fn check_file(model: Model) -> Row {
-    let file = match std::fs::metadata(&model.new.path) {
-        Ok(meta) if meta.is_file() && meta.len() == model.new.size_bytes => FileState::Present,
-        Ok(meta) if meta.is_file() => FileState::Changed,
-        _ => FileState::Missing,
+    let file = match store::model_size(Path::new(&model.new.path)) {
+        Ok(size) if size == model.new.size_bytes => FileState::Present,
+        Ok(_) => FileState::Changed,
+        Err(_) => FileState::Missing,
     };
     let projector = (file == FileState::Present)
         .then(|| store::find_projector(Path::new(&model.new.path)))

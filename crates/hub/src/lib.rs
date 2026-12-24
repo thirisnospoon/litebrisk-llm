@@ -6,6 +6,7 @@
 mod names;
 mod time;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use net::{Cancel, Fetch, FetchError, Net};
@@ -33,6 +34,7 @@ const MAX_PROJECTORS: usize = 16;
 const MIN_MODEL_BYTES: u64 = 16 * 1024 * 1024;
 /// Most headers fit; long vocabularies need more, up to the reader's own limit.
 const HEADER_FIRST: usize = 8 * 1024 * 1024;
+const HEADER_LATER_PART: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {
@@ -56,6 +58,10 @@ pub struct Hit {
     /// Parameters, as the repository's name gives them or else as Hugging Face counts them;
     /// for the size shown and the size filter, never for the verdict.
     pub params: Option<u64>,
+    /// The architecture of the file Hugging Face read, such as `qwen3`.
+    pub architecture: Option<String>,
+    /// The model this is another version of, as its author states it.
+    pub original: Option<String>,
     /// What the model is marked as.
     pub kinds: Vec<Kind>,
     /// Needs a Hugging Face account and the author's approval.
@@ -63,6 +69,14 @@ pub struct Hit {
     /// When the repository was created and last changed, in seconds since 1970.
     pub created: Option<i64>,
     pub updated: Option<i64>,
+}
+
+/// The answer to a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// Hugging Face has more than was asked for.
+    pub more: bool,
 }
 
 /// The order of results.
@@ -201,10 +215,8 @@ pub struct Repo {
     pub downloads: u64,
     /// Needs a Hugging Face account, which the app does not use.
     pub gated: bool,
-    /// Single-file GGUF models, largest first.
-    pub files: Vec<RemoteFile>,
-    /// Models split into parts, which the app cannot download yet.
-    pub split: usize,
+    /// The versions of the model it holds, largest first.
+    pub versions: Vec<Version>,
     /// Model files whose hash Hugging Face hides, as it does in a gated repository from an
     /// account that may not download it: without the hash a download cannot be pinned.
     pub hidden: usize,
@@ -213,11 +225,11 @@ pub struct Repo {
 }
 
 impl Repo {
-    /// The projector to download with `file`: one in the same folder, as the app looks for
+    /// The projector to download with `version`: one in the same folder, as the app looks for
     /// it there, F16 first (see [`gguf::projector_preference`]).
-    pub fn projector_for(&self, file: &RemoteFile) -> Option<&RemoteFile> {
+    pub fn projector_for(&self, version: &Version) -> Option<&RemoteFile> {
         let folder = |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        let here = folder(&file.path);
+        let here = folder(version.path());
         self.projectors
             .iter()
             .filter(|p| folder(&p.path) == here)
@@ -231,7 +243,41 @@ impl Repo {
     }
 }
 
-/// A model file at one commit, with the size and SHA-256 Hugging Face lists for it.
+/// One version of a model, usually compressed: one file, or the parts it is split into
+/// (ADR 0025).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// Never empty; the first part first.
+    files: Vec<RemoteFile>,
+}
+
+impl Version {
+    pub fn files(&self) -> &[RemoteFile] {
+        &self.files
+    }
+
+    /// The path of the file llama.cpp is given: the only one, or the first part.
+    pub fn path(&self) -> &str {
+        &self.files[0].path
+    }
+
+    pub fn name(&self) -> &str {
+        self.files[0].name()
+    }
+
+    /// All the parts together.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+impl From<RemoteFile> for Version {
+    fn from(file: RemoteFile) -> Self {
+        Self { files: vec![file] }
+    }
+}
+
+/// A file at one commit, with the size and SHA-256 Hugging Face lists for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFile {
     /// The path inside the repository, checked by [`names::file_path_ok`].
@@ -257,7 +303,7 @@ pub fn search(
     net: &Net,
     query: &Query,
     cancel: &Cancel,
-) -> impl Future<Output = Result<Vec<Hit>, HubError>> + use<> {
+) -> impl Future<Output = Result<Found, HubError>> + use<> {
     let urls = search_urls(query);
     let answers: Vec<_> = urls
         .into_iter()
@@ -266,10 +312,16 @@ pub fn search(
     let query = query.clone();
     async move {
         let mut hits = Vec::new();
+        let mut more = false;
         for answer in answers {
-            hits.extend(parse_search(&answer.await?, query.limit())?);
+            let page = parse_search(&answer.await?, query.limit())?;
+            more |= page.more;
+            hits.extend(page.hits);
         }
-        Ok(merge(hits, &query))
+        Ok(Found {
+            hits: merge(hits, &query),
+            more: more && query.limit() < MAX_RESULTS,
+        })
     }
 }
 
@@ -340,8 +392,7 @@ pub fn repo(
         let tree_url = format!("{API}/{id}/tree/{}?recursive=true", info.sha);
         let tree = fetch(&net, tree_url, TREE_MAX, &cancel).await?;
         let Tree {
-            files,
-            split,
+            versions,
             hidden,
             projectors,
         } = parse_tree(&tree)?;
@@ -351,12 +402,23 @@ pub fn repo(
             license: info.license,
             downloads: info.downloads,
             gated: info.gated,
-            files,
-            split,
+            versions,
             hidden,
             projectors,
         })
     }
+}
+
+/// The versions a repository holds now, largest first: what a search result needs to
+/// say whether it fits. A download is pinned by [`repo`] instead.
+pub fn versions(
+    net: &Net,
+    id: &RepoId,
+    cancel: &Cancel,
+) -> impl Future<Output = Result<Vec<Version>, HubError>> + use<> {
+    let url = format!("{API}/{id}/tree/main?recursive=true");
+    let tree = fetch(net, url, TREE_MAX, cancel);
+    async move { Ok(parse_tree(&tree.await?)?.versions) }
 }
 
 /// The start of `file`: its whole GGUF header, which is all the memory planner reads.
@@ -371,10 +433,15 @@ pub fn header(
     let net = net.clone();
     let url = file.url(repo, sha);
     let size = file.size;
+    // The tokenizer, which is most of a header, is in the first part only.
+    let first = match gguf::Part::parse(file.name()) {
+        Some(part) if part.number > 1 => HEADER_LATER_PART,
+        _ => HEADER_FIRST,
+    };
     let cancel = cancel.clone();
     async move {
         let max = usize::try_from(gguf::MAX_HEADER_BYTES).unwrap_or(usize::MAX);
-        let mut want = HEADER_FIRST.min(max);
+        let mut want = first.min(max);
         loop {
             let bytes = net
                 .fetch(
@@ -480,10 +547,21 @@ fn license(tags: &[String]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn parse_search(bytes: &[u8], limit: usize) -> Result<Vec<Hit>, HubError> {
+/// The model a repository says it holds other versions of. A merge names several, and is a
+/// version of none.
+fn original(tags: &[String]) -> Option<String> {
+    let mut named = tags
+        .iter()
+        .filter_map(|t| t.strip_prefix("base_model:quantized:"));
+    let first = named.next()?;
+    (named.next().is_none() && RepoId::parse(first).is_some()).then(|| first.to_ascii_lowercase())
+}
+
+fn parse_search(bytes: &[u8], limit: usize) -> Result<Found, HubError> {
     #[derive(Deserialize)]
     struct Gguf {
         total: Option<u64>,
+        architecture: Option<String>,
     }
     #[derive(Deserialize)]
     struct Entry {
@@ -506,7 +584,9 @@ fn parse_search(bytes: &[u8], limit: usize) -> Result<Vec<Hit>, HubError> {
         last_modified: Option<String>,
     }
     let entries: Vec<Entry> = serde_json::from_slice(bytes).map_err(|_| HubError::Unreadable)?;
-    Ok(entries
+    // Counted before the ones below are dropped.
+    let more = entries.len() >= limit;
+    let hits = entries
         .into_iter()
         .take(limit)
         .filter(|e| !e.private && chats(e.pipeline_tag.as_deref()) && !retrieval_only(&e.id))
@@ -514,21 +594,25 @@ fn parse_search(bytes: &[u8], limit: usize) -> Result<Vec<Hit>, HubError> {
             let id = RepoId::parse(&e.id)?;
             // Hugging Face counts one file of the repository, at times the vision
             // projector: the size the author put in the name is the better guide.
-            let params = params_in_name(id.name())
-                .or_else(|| e.gguf.and_then(|g| g.total).filter(|n| *n >= MIN_PARAMS));
+            let (counted, architecture) =
+                e.gguf.map_or((None, None), |g| (g.total, g.architecture));
+            let params = params_in_name(id.name()).or_else(|| counted.filter(|n| *n >= MIN_PARAMS));
             Some(Hit {
                 id,
                 downloads: e.downloads,
                 likes: e.likes,
                 license: license(&e.tags),
                 params,
+                architecture: architecture.filter(|a| a.len() <= NAME_MAX),
+                original: original(&e.tags),
                 kinds: Kind::of(&e.tags, e.pipeline_tag.as_deref()),
                 gated: is_gated(&e.gated),
                 created: e.created_at.as_deref().and_then(time::parse),
                 updated: e.last_modified.as_deref().and_then(time::parse),
             })
         })
-        .collect())
+        .collect();
+    Ok(Found { hits, more })
 }
 
 /// Whether a model of this kind answers in text, which is what the app runs. Image,
@@ -597,8 +681,7 @@ fn parse_info(bytes: &[u8]) -> Result<Info, HubError> {
 }
 
 struct Tree {
-    files: Vec<RemoteFile>,
-    split: usize,
+    versions: Vec<Version>,
     hidden: usize,
     projectors: Vec<RemoteFile>,
 }
@@ -619,7 +702,6 @@ fn parse_tree(bytes: &[u8]) -> Result<Tree, HubError> {
     }
     let entries: Vec<Entry> = serde_json::from_slice(bytes).map_err(|_| HubError::Unreadable)?;
     let mut files = Vec::new();
-    let mut split = 0;
     let mut hidden = 0;
     let mut projectors = Vec::new();
     for entry in entries.into_iter().take(TREE_ENTRIES) {
@@ -628,46 +710,66 @@ fn parse_tree(bytes: &[u8]) -> Result<Tree, HubError> {
         }
         let Some(lfs) = entry.lfs else { continue };
         let name = file_name(&entry.path).to_ascii_lowercase();
-        if gguf::is_projector_name(&name) {
-            if let Some(sha256) = names::sha256(&lfs.oid)
-                && lfs.size > 0
-                && projectors.len() < MAX_PROJECTORS
-            {
-                projectors.push(RemoteFile {
-                    path: entry.path,
-                    size: lfs.size,
-                    sha256,
-                });
-            }
-            continue;
-        }
-        // Vision projectors and importance matrices are GGUF files too, but not models.
-        if name.contains("mmproj") || name.contains("imatrix") || lfs.size < MIN_MODEL_BYTES {
-            continue;
-        }
-        if names::is_split(&name) {
-            split += 1;
+        let projector = gguf::is_projector_name(&name);
+        // Other projectors, importance matrices, helpers and adapters are GGUF files too,
+        // but not models.
+        if !projector
+            && (name.contains("mmproj")
+                || name.contains("imatrix")
+                || gguf::is_addon_name(&entry.path))
+        {
             continue;
         }
         let Some(sha256) = names::sha256(&lfs.oid) else {
-            if !lfs.oid.is_empty() && lfs.oid.bytes().all(|b| b == b'*') {
+            if !projector && !lfs.oid.is_empty() && lfs.oid.bytes().all(|b| b == b'*') {
                 hidden += 1;
             }
             continue;
         };
-        files.push(RemoteFile {
+        let file = RemoteFile {
             path: entry.path,
             size: lfs.size,
             sha256,
-        });
+        };
+        if !projector {
+            files.push(file);
+        } else if file.size > 0 && projectors.len() < MAX_PROJECTORS {
+            projectors.push(file);
+        }
     }
-    files.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
     Ok(Tree {
-        files,
-        split,
+        versions: whole_versions(files),
         hidden,
         projectors,
     })
+}
+
+/// `files` as versions, largest first. A set of parts with one missing cannot run and is left
+/// out, and so is anything too small to be a model.
+fn whole_versions(files: Vec<RemoteFile>) -> Vec<Version> {
+    let mut versions = Vec::new();
+    // By the path of the first part; a path is listed once.
+    let mut sets: BTreeMap<String, Vec<RemoteFile>> = BTreeMap::new();
+    for file in files {
+        let first = gguf::Part::parse(file.name()).map(|part| {
+            let folder = &file.path[..file.path.len() - file.name().len()];
+            folder.to_owned() + &gguf::part_name(part.stem, 1, part.of)
+        });
+        match first {
+            Some(first) => sets.entry(first).or_default().push(file),
+            None => versions.push(Version::from(file)),
+        }
+    }
+    for mut files in sets.into_values() {
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let of = gguf::Part::parse(files[0].name()).map_or(0, |p| p.of);
+        if files.len() as u32 == of {
+            versions.push(Version { files });
+        }
+    }
+    versions.retain(|m| m.size() >= MIN_MODEL_BYTES);
+    versions.sort_by(|a, b| b.size().cmp(&a.size()).then_with(|| a.path().cmp(b.path())));
+    versions
 }
 
 #[cfg(test)]

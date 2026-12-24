@@ -770,8 +770,11 @@ mod tests {
         let model = std::env::var_os("LITEBRISK_TEST_GGUF").expect("model");
         let e = estimate(Path::new(&runtime), Path::new(&model), 4096, true).unwrap();
         assert_eq!(e.placement, Placement::Whole);
-        // The weights are about the size of the file, repacked or not.
-        let size = std::fs::metadata(&model).unwrap().len();
+        // The weights are about the size of the file or of all its parts, repacked or not.
+        let size: u64 = gguf::model_files(Path::new(&model))
+            .iter()
+            .map(|part| std::fs::metadata(part).unwrap().len())
+            .sum();
         let weights = e.host().weights;
         assert!(
             weights > size * 8 / 10 && weights < size * 11 / 10,

@@ -14,12 +14,14 @@ mod local_api;
 mod markdown_view;
 mod model_settings;
 mod models_page;
+mod motion;
 mod picks;
 mod projects_page;
 mod readings;
 mod remote_page;
 mod report_page;
 mod runtime_page;
+mod scrollbar;
 mod shell;
 mod text;
 mod text_area;
@@ -82,6 +84,7 @@ fn start() -> Result<Started, Failure> {
     let loaded =
         Settings::load(&folder.settings_file()).map_err(|e| folder_failure(e.to_string()))?;
     text::use_language(loaded.settings.language);
+    motion::reduce(loaded.settings.reduce_motion);
     let db = Db::open(&folder.database_file()).map_err(|e| Failure {
         title: tr("Litebrisk LLM cannot open its database"),
         message: format!("{}.", format::sentence(&e.to_string())).into(),

@@ -166,7 +166,7 @@ mod tests {
         assert!(ask("x", with(vec![NewDocument::CopyOf(999)])).is_err());
         assert_eq!(block_on(db.messages(chat)).unwrap().len(), 1);
 
-        block_on(db.delete_chat(chat)).unwrap();
+        block_on(db.delete_chats(vec![chat])).unwrap();
         assert_eq!(rows(&db), 0);
     }
 }

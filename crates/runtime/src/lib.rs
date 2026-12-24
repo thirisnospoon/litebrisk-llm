@@ -3,6 +3,7 @@
 //! asking its planner what a model needs (ADR 0004); starting the server and streaming replies
 //! from it (ADR 0002).
 
+mod architectures;
 mod bench;
 mod buffers;
 mod chat;
@@ -23,6 +24,7 @@ use std::path::PathBuf;
 
 use net::{Cancel, Download, DownloadError, Net, Progress};
 
+pub use architectures::{Support, support};
 pub use bench::{Speed, measure_speed};
 pub use chat::{ChatError, Delta, Finished, Message, Role, Sampling, ThinkingArg, reply};
 pub use context::{
@@ -32,7 +34,7 @@ pub use diagnose::{Diagnosis, diagnose};
 pub use models::{ModelDownloadError, PICKS, Pick, Source, download_model};
 pub use package::{Archive, Backend, CPU, CUDA, CUDA_MIN_DRIVER, Package, VULKAN, for_machine};
 pub use planner::{Gpu, HelperTarget, Plan, PlanError, Target, estimate, plan, plan_with_helper};
-pub use remote::{HeaderCache, plan_header};
+pub use remote::{Head, HeaderCache, plan_header};
 pub use remote_chat::{MAX_REMOTE_MODELS, RemoteModel, remote_models, remote_reply};
 pub use server::{Exited, Launch, LoadProgress, Server, StartError, start};
 pub use slots::{restore_reading, save_reading};

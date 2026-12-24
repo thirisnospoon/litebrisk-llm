@@ -382,10 +382,14 @@ impl Db {
         })
     }
 
-    /// Deletes a chat and its messages.
-    pub fn delete_chat(&self, id: i64) -> impl Future<Output = Result<(), DbError>> + use<> {
+    /// Deletes chats and their messages: all of them, or none if it fails.
+    pub fn delete_chats(&self, ids: Vec<i64>) -> impl Future<Output = Result<(), DbError>> + use<> {
         self.call(move |conn| {
-            conn.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+            let tx = conn.transaction()?;
+            for id in ids {
+                tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+            }
+            tx.commit()?;
             Ok(())
         })
     }
@@ -907,7 +911,7 @@ mod tests {
         assert!(!block_on(db.switch_branch(other.id, first)).unwrap());
 
         // Deleting the chat deletes its branches.
-        block_on(db.delete_chat(chat.id)).unwrap();
+        block_on(db.delete_chats(vec![chat.id])).unwrap();
         let left: i64 =
             block_on(db.call(|c| Ok(c.query_row("SELECT count(*) FROM chats", [], |r| r.get(0))?)))
                 .unwrap();
@@ -953,7 +957,7 @@ mod tests {
         let chat = block_on(db.create_chat("c".into(), None, None)).unwrap();
         let m = block_on(db.add_message(chat.id, Role::Assistant, "x".into(), Status::Streaming))
             .unwrap();
-        block_on(db.delete_chat(chat.id)).unwrap();
+        block_on(db.delete_chats(vec![chat.id])).unwrap();
         assert!(block_on(db.messages(chat.id)).unwrap().is_empty());
         let update = MessageUpdate {
             content: "late".into(),
@@ -1108,7 +1112,7 @@ mod tests {
         .unwrap();
         assert_eq!(m.images.len(), MAX_IMAGES);
 
-        block_on(db.delete_chat(chat.id)).unwrap();
+        block_on(db.delete_chats(vec![chat.id])).unwrap();
         assert!(block_on(db.image_files()).unwrap().is_empty());
     }
 
@@ -1171,7 +1175,7 @@ mod tests {
             assert!(block_on(db.search_chats(odd.into())).is_ok(), "{odd}");
         }
         // A deleted chat is no longer found.
-        block_on(db.delete_chat(sql.id)).unwrap();
+        block_on(db.delete_chats(vec![sql.id])).unwrap();
         assert!(
             block_on(db.search_chats("postgres".into()))
                 .unwrap()

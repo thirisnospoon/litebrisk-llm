@@ -26,4 +26,5 @@ pub mod memory;
 pub mod process;
 pub mod secret;
 pub mod system;
+pub mod taskbar;
 pub mod window;

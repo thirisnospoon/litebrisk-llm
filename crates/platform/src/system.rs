@@ -2,6 +2,7 @@
 
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::install::{get_dword, get_string};
 
@@ -41,6 +42,13 @@ pub fn processor() -> Option<String> {
     let name = get_string(HKEY_LOCAL_MACHINE, PROCESSOR, "ProcessorNameString")?;
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     (!name.is_empty()).then_some(name)
+}
+
+/// How far into today it is on the user's clock.
+pub fn seconds_since_midnight() -> u32 {
+    // SAFETY: takes nothing and returns a struct.
+    let now = unsafe { GetLocalTime() };
+    u32::from(now.wHour) * 3600 + u32::from(now.wMinute) * 60 + u32::from(now.wSecond)
 }
 
 /// The display language of Windows, as far as the app tells them apart.
