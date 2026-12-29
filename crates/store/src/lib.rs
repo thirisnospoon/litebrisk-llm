@@ -17,6 +17,7 @@ pub mod relocate;
 mod remotes;
 mod settings;
 mod speeds;
+mod stars;
 mod usage;
 
 pub use atomic::write as write_file;
@@ -48,6 +49,7 @@ pub use settings::{
     SettingsProblem, SettingsWriter, Style,
 };
 pub use speeds::{MAX_SPEED_RUNS, SpeedRun, SpeedTrial};
+pub use stars::{MAX_STARRED, Starred, StarredReply};
 pub use usage::{Usage, usage};
 
 #[cfg(test)]

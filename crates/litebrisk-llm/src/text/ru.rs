@@ -690,6 +690,14 @@ pub(super) const PHRASES: super::Table = &[
         "No helper: it takes a much smaller model of the same family, and none of yours is one.",
         "Помощника нет: им может быть гораздо меньшая модель того же семейства, а среди ваших такой нет.",
     ),
+    (
+        "No starred replies. Click the star under a reply to keep it here.",
+        "Избранных ответов нет. Нажмите звёздочку под ответом, и он останется здесь.",
+    ),
+    (
+        "No starred reply contains “{query}”.",
+        "Ни в одном избранном ответе нет «{query}».",
+    ),
     ("None saved", "Пока ничего"),
     (
         "None yet. New chat starts one here, and Move to in a chat's menu brings one in.",
@@ -732,6 +740,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Only programs on this computer can connect, and only with the key; web pages cannot. New key stops the old one from working.",
         "Подключиться могут только программы на этом компьютере и только с ключом; веб-страницы не могут. После кнопки «Новый ключ» старый перестаёт работать.",
+    ),
+    (
+        "Only the last {limit} are listed. Type words to find the others.",
+        "Показаны только последние {limit}. Чтобы найти остальные, введите слова из них.",
     ),
     (
         "Only this model. Changes apply the next time it loads; the memory bar above shows the new estimate.",
@@ -850,6 +862,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Remove from {name}", "Убрать из {name}"),
     ("Remove image", "Убрать изображение"),
     ("Remove server", "Убрать сервер"),
+    ("Remove the star", "Убрать из избранного"),
     ("Remove token", "Удалить токен"),
     (
         "Removing a server removes its key and models. Its chats stay, with no model until you pick one.",
@@ -912,8 +925,10 @@ pub(super) const PHRASES: super::Table = &[
         "Сократите его, приложите меньше или выберите модель с более длинным контекстом.",
     ),
     ("Show", "Показать"),
+    ("Show all chats", "Показать все чаты"),
     ("Show in folder", "Показать в папке"),
     ("Show more", "Показать ещё"),
+    ("Show starred replies", "Показать избранные ответы"),
     ("Show {hidden} more", "Показать ещё {hidden}"),
     (
         "Show {n} more versions",
@@ -939,6 +954,8 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("Something else", "Другое"),
     ("Speed", "Скорость"),
+    ("Star this reply", "В избранное"),
+    ("Starred reply", "Избранный ответ"),
     ("Start a chat", "Начать чат"),
     ("Stop", "Остановить"),
     ("Stop (Esc)", "Остановить (Esc)"),
@@ -1267,6 +1284,10 @@ pub(super) const PHRASES: super::Table = &[
         "Не удалось получить список моделей сервера: {error}.",
     ),
     (
+        "The star could not be saved: {error}.",
+        "Не удалось сохранить отметку: {error}.",
+    ),
+    (
         "The title could not be saved: {error}.",
         "Не удалось сохранить название: {error}.",
     ),
@@ -1331,6 +1352,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "This model needs a Hugging Face account and its author's approval. Add a token in Settings > Network to download it.",
         "Для этой модели нужны учётная запись Hugging Face и согласие автора. Чтобы скачать её, добавьте токен в разделе Настройки > Сеть.",
+    ),
+    (
+        "This reply is in another version of the chat, which cannot be shown while a reply is being written or a message is edited.",
+        "Этот ответ в другой версии чата. Её нельзя показать, пока пишется ответ или правится сообщение.",
     ),
     (
         "This repository has no GGUF models the app can download.",

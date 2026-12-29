@@ -235,6 +235,12 @@ document attached to a message (ADR 0024). They go with their message, move with
 branch, and are copied when the message is edited. A chat is listed with the names and lengths
 only; the texts are read when the chat is sent.
 
+### Schema 17
+
+`crates/store/src/schema/17.sql` adds `starred_at` to `messages`: when the user starred a reply
+(ADR 0028), and a partial index over the starred ones. The star moves with its message into a
+branch and back.
+
 ## Why
 
 A chat history is many small rows written as they arrive and read in pages. SQLite does

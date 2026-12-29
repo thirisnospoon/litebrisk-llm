@@ -472,6 +472,7 @@ mod tests {
             created_at: 0,
             images: Vec::new(),
             documents: Vec::new(),
+            starred: false,
         };
         let messages: Vec<Message> = (10..14).map(message).collect();
         let hits: Vec<Hit> = [10, 12, 12]

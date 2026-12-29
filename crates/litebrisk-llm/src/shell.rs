@@ -256,6 +256,7 @@ impl Shell {
         window.focus(shell.chats.composer.read(cx).focus_handle());
         shell.load_models(cx);
         shell.load_chats(cx);
+        shell.stars_changed(cx);
         shell.load_projects(cx);
         shell.load_prompts(cx);
         shell.load_remotes(cx);
@@ -521,8 +522,10 @@ impl Shell {
                     ))),
             )
             .when(
-                !self.chats_listed().is_empty() || !self.projects_listed().is_empty(),
-                |d| d.child(self.chat_search_field()),
+                !self.chats_listed().is_empty()
+                    || !self.projects_listed().is_empty()
+                    || self.chat_search.active(),
+                |d| d.child(self.chat_search_field(cx)),
             )
             .map(|d| {
                 if self.chat_search.active() {

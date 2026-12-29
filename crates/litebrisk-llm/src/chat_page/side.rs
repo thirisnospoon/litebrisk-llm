@@ -459,6 +459,7 @@ impl Shell {
                         this.chats.list.retain(|c| !ids.contains(&c.id));
                         this.chats.side.forget(&ids);
                         this.chat_search.forget(&ids);
+                        this.stars_changed(cx);
                         this.sweep_images(false, cx);
                         this.forget_readings(move |chat, _| ids.contains(&chat), cx);
                     }

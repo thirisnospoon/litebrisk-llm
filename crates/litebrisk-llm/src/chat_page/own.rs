@@ -322,6 +322,7 @@ mod tests {
                 images
             ],
             documents: Vec::new(),
+            starred: false,
         }
     }
 
