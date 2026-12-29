@@ -5,6 +5,8 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-29
+
 ### Added
 
 - Documents in chats: attach or drop text files of any kind, PDF and Word (.docx) files, up to
@@ -34,6 +36,9 @@ All notable changes are listed here. The project follows
 
 ### Fixed
 
+- Saved chats could not be read once the last model was deleted.
+- Deleting a model left its empty folders behind.
+- The answer button said "low thinking" for models that cannot think.
 - Text in input fields was larger than the text around it.
 - Show more in Discover could be missing although there were more results.
 - A message too long for the model's context was answered with a note about the reply having no

@@ -134,11 +134,12 @@ are no layer counts to tune, which is a shame only if tuning layer counts was yo
 
 Nine models are built in, and Discover searches all of Hugging Face for the rest:
 fine-tunes, coding models, vision models, uncensored and distilled variants. Search as you
-type, sort by downloads, trending, likes or newest, filter by size. For every file the
+type, sort by downloads, trending, likes or newest, filter by size. The list shows the models
+that can run on your computer and says what it left out and why. For every file the
 app reads only its header, a few megabytes, and tells you whether it fits before you
-download the other 18 GB. Gated models such as Llama and Gemma download with your Hugging
-Face token. A `.gguf` file you already have can be imported, or simply dropped on the
-window.
+download the other 18 GB. Models split into several files download as one. Gated models such
+as Llama and Gemma download with your Hugging Face token. A `.gguf` file you already have can
+be imported, or simply dropped on the window.
 
 ### Downloads that behave
 
@@ -244,7 +245,7 @@ The files are not code-signed yet, so Windows SmartScreen may look worried. Choo
 info, then Run anyway. To check a file, compare its hash with the release's `SHA256SUMS`:
 
 ```powershell
-Get-FileHash .\litebrisk-llm-0.3.0-setup.exe
+Get-FileHash .\litebrisk-llm-0.4.0-setup.exe
 ```
 
 Updates are off until you turn on Settings > General > Check for updates. The app then

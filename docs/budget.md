@@ -4,12 +4,12 @@ The model may use gigabytes; the app around it should not. These limits apply to
 release build and are checked by `cargo xtask budget` in CI. A change that goes over one is
 a bug unless the pull request makes the case for raising it.
 
-| Measure | Limit | Measured 2026-12-24 |
+| Measure | Limit | Measured 2026-12-29 |
 |---|---|---|
 | `litebrisk-llm.exe` size | 20 MB | 15.1 MB |
-| Process start to visible window, median of 5 | 500 ms | 327 ms |
-| Idle private working set, 5 s after start | 80 MB | 24.2 MB |
-| Idle CPU over 10 s | 10 M cycles | 1.4 M cycles |
+| Process start to visible window, median of 5 | 500 ms | 424 ms |
+| Idle private working set, 5 s after start | 80 MB | 23.8 MB |
+| Idle CPU over 10 s | 10 M cycles | 0.2 M cycles |
 
 Measured on the reference laptop: Ryzen 7 7735HS, Radeon 680M, 28 GB RAM usable, Windows
 11, NVMe SSD, with an empty data folder, so the window shows the models to download.
@@ -26,8 +26,8 @@ other builds running for most of the day, 0.3.0 and the build with documents bot
 230 ms in the quiet minutes and 500 ms and more in the busy ones. Compare builds on the same
 day, not across days.
 
-The setup, `litebrisk-llm-<version>-setup.exe`, is 12.0 MB: the 5.6 MB installer with the
-6.4 MB release zip appended.
+The setup, `litebrisk-llm-<version>-setup.exe`, is 12.6 MB: the 5.6 MB installer with the
+7.0 MB release zip appended.
 
 Chats, measured on 2026-12-23 with a chat of 1,000 messages and a server that streams a
 36 KB reply (prose, 250 lines of code, a table of 250 rows) at 200 tokens a second:
