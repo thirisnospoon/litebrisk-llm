@@ -45,8 +45,8 @@ pub use readings::{
 };
 pub use remotes::{MAX_SERVER_NAME, RemoteModel, RemoteServer};
 pub use settings::{
-    Appearance, DiscoverView, Effort, Language, Loaded, RunOn, Settings, SettingsError,
-    SettingsProblem, SettingsWriter, Style,
+    Appearance, DiscoverView, Effort, GlobalShortcut, Language, Loaded, RunOn, Settings,
+    SettingsError, SettingsProblem, SettingsWriter, Style,
 };
 pub use speeds::{MAX_SPEED_RUNS, SpeedRun, SpeedTrial};
 pub use stars::{MAX_STARRED, Starred, StarredReply};

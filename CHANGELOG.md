@@ -10,6 +10,17 @@ All notable changes are listed here. The project follows
 - Find text in the open chat with Ctrl+F.
 - Star replies, and see all starred ones in Search chats.
 - Save a chat as a Word file.
+- Several models can be downloaded in a queue. Each can be paused, resumed or taken out, and free
+  space is checked for all of them.
+- F1 opens a searchable list of commands and shortcuts.
+- An optional notification when a long reply is done while you work in another program
+  (Settings > General, off by default).
+- An optional shortcut that brings the window up from any program (Settings > General, off by
+  default).
+
+### Changed
+
+- Deleting chats no longer asks. For ten seconds they can be brought back with Undo.
 
 ### Fixed
 

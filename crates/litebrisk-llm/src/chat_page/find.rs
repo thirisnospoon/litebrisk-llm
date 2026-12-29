@@ -179,10 +179,13 @@ impl Shell {
             .shared()
     }
 
+    pub(crate) fn can_find_in_chat(&self) -> bool {
+        self.showing_chats() && self.open_project_id().is_none() && !self.chats.messages.is_empty()
+    }
+
     /// Ctrl+F: opens find, or goes back to its field with the text ready to be replaced.
     pub(crate) fn find_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let reading = self.showing_chats() && self.open_project_id().is_none();
-        if !reading || self.chats.messages.is_empty() {
+        if !self.can_find_in_chat() {
             return;
         }
         self.chats.chat_menu_open = false;

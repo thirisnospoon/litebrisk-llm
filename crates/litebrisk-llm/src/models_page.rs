@@ -421,7 +421,6 @@ impl Shell {
             .any(|r| r.model.new.path.to_lowercase().contains(&part))
     }
 
-    /// Models whose file is where it was and as it was.
     /// The memory estimate for a model, once the planner gave one.
     pub(crate) fn estimate_for(&self, id: i64) -> Option<&domain::fit::Estimate> {
         let row = self.models.rows.iter().find(|r| r.model.id == id)?;
@@ -440,6 +439,7 @@ impl Shell {
             .find(|m| m.id == id)
     }
 
+    /// Models whose file is where it was and as it was.
     pub(crate) fn usable_models(&self) -> impl Iterator<Item = &Model> {
         self.models
             .rows
@@ -516,7 +516,7 @@ impl Shell {
         let projector = row
             .projector
             .as_ref()
-            .filter(|p| p.path.parent() == path.parent())
+            .filter(|p| p.path.parent() == path.parent() && !self.download_needs(&p.path))
             .filter(|p| {
                 !self.models.rows.iter().any(|r| {
                     r.model.id != id && Path::new(&r.model.new.path).parent() == p.path.parent()

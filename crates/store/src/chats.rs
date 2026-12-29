@@ -988,6 +988,10 @@ mod tests {
             model_id: None,
         };
         assert!(!block_on(db.update_message(m.id, update)).unwrap());
+        // Closing the app asks again for what a deletion on its way may not have reached.
+        let other = block_on(db.create_chat("o".into(), None, None)).unwrap();
+        block_on(db.delete_chats(vec![chat.id, other.id])).unwrap();
+        assert!(block_on(db.chats()).unwrap().is_empty());
     }
 
     #[test]

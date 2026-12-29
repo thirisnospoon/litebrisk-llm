@@ -30,8 +30,15 @@ planner's numbers at 4,096 and 8,192 tokens, from which ADR 0009 finds the longe
 context that fits, and are labelled as estimates; once the file is here the planner runs
 on it as on any other.
 
-One download runs at a time. If the runtime is missing, downloading a model installs it
-too, since a chat needs both.
+One download runs at a time; the others wait in a queue, in the order they were asked for,
+and each can be paused or taken out. If the runtime is missing, downloading a model installs
+it too, since a chat needs both.
+
+- Space is checked when a model joins the queue, for everything still to come of all of it,
+  and again before each download starts. A projector that two models share counts once.
+- What would stop the next download as well (no network, Work offline, a full disk) pauses the
+  queue. What concerns one model (wrong bytes, no access) fails that one, and the next starts.
+- The queue lasts until the app closes. The `.part` files stay and resume.
 
 Deleting a managed model takes it off the list, stops the runtime if it has the model
 loaded, and deletes the file, retrying for two seconds while the runtime lets go of it. The

@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCaretBlinkTime, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    GetCaretBlinkTime, GetForegroundWindow, IsIconic, SPI_GETCLIENTAREAANIMATION, SW_RESTORE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
 };
 use windows::core::BOOL;
 
@@ -44,6 +44,29 @@ pub fn set_dark_title_bar(hwnd: std::num::NonZeroIsize, dark: bool) -> std::io::
         )
     }?;
     Ok(())
+}
+
+/// Whether the user is working in the window `hwnd` right now.
+pub fn is_in_front(hwnd: std::num::NonZeroIsize) -> bool {
+    // SAFETY: takes nothing and returns a handle, null when no window is in front.
+    unsafe { GetForegroundWindow() }.0 as isize == hwnd.get()
+}
+
+/// Brings the window `hwnd` in front of other programs, out of the taskbar if it is there.
+///
+/// Windows allows it to a program the user has just turned to, by a shortcut or a
+/// notification, and otherwise flashes the taskbar button. The window handles messages before
+/// this returns, so the caller must not be in the middle of changing it.
+pub fn bring_to_front(hwnd: std::num::NonZeroIsize) {
+    let window = HWND(hwnd.get() as *mut _);
+    // SAFETY: only looks; a window that is gone is not minimized.
+    if unsafe { IsIconic(window) }.as_bool() {
+        // SAFETY: a window that is gone makes it do nothing. The result is whether the window
+        // was visible before, not an error.
+        let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+    }
+    // SAFETY: a window that is gone makes it do nothing.
+    let _ = unsafe { SetForegroundWindow(window) };
 }
 
 #[cfg(test)]

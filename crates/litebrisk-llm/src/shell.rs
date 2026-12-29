@@ -21,7 +21,7 @@ use crate::hf_account::HfAccount;
 use crate::icons::icon;
 use crate::local_api::LocalApi;
 use crate::models_page::ModelList;
-use crate::picks::Fetch;
+use crate::picks::Queue;
 use crate::report_page::Report;
 use crate::runtime_page::RuntimeState;
 use crate::scrollbar::scroll_area;
@@ -34,7 +34,7 @@ use crate::widgets::{
 };
 use crate::{
     Escape, FindChats, FocusNext, FocusPrevious, NewChat, OpenSettings, Rename, ShowChats,
-    ShowDiscover, ShowModels,
+    ShowCommands, ShowDiscover, ShowModels,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,11 @@ impl SettingsSection {
     /// Only for those who connect other programs or servers.
     const ADVANCED: [Self; 2] = [Self::LocalApi, Self::Remote];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        Self::COMMON.into_iter().chain(Self::ADVANCED)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::General => tr("General"),
             Self::Models => tr("Models"),
@@ -83,10 +87,7 @@ impl SettingsSection {
     /// The section a message sends the user to, as in "Raise it in Settings > Models."
     fn named_in(message: &str) -> Option<Self> {
         let (_, rest) = message.split_once(&format!("{} > ", tr("Settings")))?;
-        Self::COMMON
-            .into_iter()
-            .chain(Self::ADVANCED)
-            .find(|s| rest.starts_with(s.name()))
+        Self::all().find(|s| rest.starts_with(s.name()))
     }
 }
 
@@ -128,9 +129,12 @@ pub(crate) struct Shell {
     pub(crate) remotes: crate::remote_page::Remotes,
     pub(crate) discover: Discover,
     pub(crate) chat_search: ChatSearch,
+    /// The list of commands, while it is open.
+    pub(crate) commands: Option<crate::commands::Commands>,
+    pub(crate) outside: crate::outside::Outside,
     pub(crate) hf: HfAccount,
     pub(crate) attached: crate::attachments::Attached,
-    pub(crate) fetch: Fetch,
+    pub(crate) fetch: Queue,
     pub(crate) updates: Updates,
     pub(crate) api: LocalApi,
     pub(crate) report: Report,
@@ -164,6 +168,8 @@ pub(crate) enum Popup {
     Chat,
     /// The order of the search results.
     Sort,
+    /// The download queue.
+    Downloads,
 }
 
 impl Shell {
@@ -228,9 +234,11 @@ impl Shell {
             remotes,
             discover,
             chat_search,
+            commands: None,
+            outside: crate::outside::Outside::new(window, cx),
             hf,
             attached: Default::default(),
-            fetch: Fetch::default(),
+            fetch: Queue::default(),
             updates: Updates::new(),
             api,
             report: Report::default(),
@@ -251,6 +259,7 @@ impl Shell {
             _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             _lock: lock,
         };
+        cx.on_release(|this, cx| this.delete_at_close(cx)).detach();
         shell.apply_theme(window, cx);
         // The app opens on Chats, ready to type.
         window.focus(shell.chats.composer.read(cx).focus_handle());
@@ -267,6 +276,7 @@ impl Shell {
         shell.sweep_images(true, cx);
         shell.sweep_readings(cx);
         shell.finish_move(cx);
+        shell.shortcut_at_start(cx);
         shell
     }
 
@@ -290,6 +300,7 @@ impl Shell {
             .field
             .update(cx, |area, cx| area.set_theme(theme, cx));
         self.chats.set_theme(theme, cx);
+        self.set_commands_theme(theme, cx);
         self.api.set_theme(theme, cx);
         self.projects.set_theme(theme, cx);
         self.remotes.set_theme(theme, cx);
@@ -356,7 +367,7 @@ impl Shell {
         self.place == Place::Chats
     }
 
-    fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.go(Place::Chats, cx);
         self.new_chat(window, cx);
     }
@@ -535,6 +546,7 @@ impl Shell {
                 }
             })
             .children(self.side_actions(cx))
+            .children(self.undo_bar(cx))
             .children(self.row_menu(cx))
             .child(nav_item(
                 "nav-settings",
@@ -554,7 +566,7 @@ impl Shell {
     fn status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = &self.theme;
         let runtime = self.runtime_status();
-        let download = self.download_status();
+        let download = self.download_status(cx);
         let update = self.update_status(cx);
         if runtime.is_none() && download.is_none() && update.is_none() {
             return None;
@@ -613,6 +625,7 @@ impl Shell {
                 .flex_col()
                 .gap(px(24.))
                 .child(self.appearance(cx))
+                .child(self.outside_section(cx))
                 .child(self.updates_section(cx))
                 .into_any_element(),
             SettingsSection::Models => self.models_section(cx),
@@ -840,6 +853,9 @@ impl Render for Shell {
                     this.go(Place::Settings(SettingsSection::General), cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowCommands, window, cx| {
+                this.toggle_commands(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.start_new_chat(window, cx)))
             .on_action(
                 cx.listener(|this, _: &FindChats, window, cx| this.focus_chat_search(window, cx)),
@@ -863,6 +879,9 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &ShowDiscover, _, cx| this.go(Place::Discover, cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.close_commands(cx) {
+                    return;
+                }
                 let in_search = this
                     .chat_search
                     .field
@@ -872,7 +891,8 @@ impl Render for Shell {
                 if in_search && this.clear_chat_search(cx) {
                     return;
                 }
-                if !this.side_escape(cx)
+                if !this.close_queue(cx)
+                    && !this.side_escape(cx)
                     && !this.cancel_rename(cx)
                     && !this.close_project_menu(window, cx)
                     && !this.discover_escape(cx)
@@ -922,6 +942,7 @@ impl Render for Shell {
                 ),
             )
             .children(status)
+            .children(self.commands_view(cx))
     }
 }
 
@@ -1074,7 +1095,7 @@ pub(crate) fn secondary(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
-fn hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
+pub(crate) fn hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd),
         _ => None,

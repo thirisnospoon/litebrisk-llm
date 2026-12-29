@@ -5,6 +5,7 @@
 mod attachments;
 mod chat_page;
 mod chat_search;
+mod commands;
 mod discover;
 mod folder_move;
 mod format;
@@ -16,6 +17,7 @@ mod marks;
 mod model_settings;
 mod models_page;
 mod motion;
+mod outside;
 mod picks;
 mod projects_page;
 mod readings;
@@ -51,9 +53,29 @@ actions!(
         ShowDiscover,
         FocusNext,
         FocusPrevious,
-        Escape
+        Escape,
+        ShowCommands
     ]
 );
+
+fn bindings() -> Vec<KeyBinding> {
+    let mut all = vec![
+        KeyBinding::new("f1", ShowCommands, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-n", NewChat, None),
+        KeyBinding::new("f2", Rename, None),
+        KeyBinding::new("ctrl-k", FindChats, None),
+        KeyBinding::new("ctrl-1", ShowChats, None),
+        KeyBinding::new("ctrl-2", ShowModels, None),
+        KeyBinding::new("ctrl-3", ShowDiscover, None),
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
+        KeyBinding::new("escape", Escape, None),
+    ];
+    all.extend(text_area::bindings());
+    all.extend(chat_page::bindings());
+    all
+}
 
 /// Finds the data folder, takes it for this copy of the app, reads the settings and opens
 /// the database. All of it is local and quick, and the window cannot be drawn in the right
@@ -138,20 +160,7 @@ fn main() {
     Application::new()
         .with_assets(icons::Assets)
         .run(move |cx: &mut App| {
-            cx.bind_keys([
-                KeyBinding::new("ctrl-,", OpenSettings, None),
-                KeyBinding::new("ctrl-n", NewChat, None),
-                KeyBinding::new("f2", Rename, None),
-                KeyBinding::new("ctrl-k", FindChats, None),
-                KeyBinding::new("ctrl-1", ShowChats, None),
-                KeyBinding::new("ctrl-2", ShowModels, None),
-                KeyBinding::new("ctrl-3", ShowDiscover, None),
-                KeyBinding::new("tab", FocusNext, None),
-                KeyBinding::new("shift-tab", FocusPrevious, None),
-                KeyBinding::new("escape", Escape, None),
-            ]);
-            cx.bind_keys(text_area::bindings());
-            cx.bind_keys(chat_page::bindings());
+            cx.bind_keys(bindings());
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

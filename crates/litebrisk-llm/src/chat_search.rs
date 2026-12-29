@@ -50,6 +50,17 @@ enum Results {
     Failed(SharedString),
 }
 
+impl Results {
+    /// Leaves what is in the chats that `kept` accepts.
+    fn keep(&mut self, kept: impl Fn(i64) -> bool) {
+        match self {
+            Results::Found(found) => found.retain(|f| kept(f.chat_id)),
+            Results::Starred(starred) => starred.replies.retain(|r| kept(r.found.chat_id)),
+            Results::None | Results::Searching | Results::Failed(_) => {}
+        }
+    }
+}
+
 impl ChatSearch {
     pub(crate) fn new(theme: Theme, cx: &mut Context<Shell>) -> Self {
         let field = cx.new(|cx| TextArea::new("Search chats".into(), theme, cx));
@@ -71,13 +82,7 @@ impl ChatSearch {
 
     /// Deleted chats leave the results.
     pub(crate) fn forget(&mut self, gone: &[i64]) {
-        match &mut self.results {
-            Results::Found(found) => found.retain(|f| !gone.contains(&f.chat_id)),
-            Results::Starred(starred) => {
-                starred.replies.retain(|r| !gone.contains(&r.found.chat_id))
-            }
-            Results::None | Results::Searching | Results::Failed(_) => {}
-        }
+        self.results.keep(|chat| !gone.contains(&chat));
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -183,7 +188,10 @@ impl Shell {
                     return;
                 }
                 this.chat_search.results = match result {
-                    Ok(results) => results,
+                    Ok(mut results) => {
+                        results.keep(|chat| !this.chat_removed(chat));
+                        results
+                    }
                     Err(error) => Results::Failed(tr!("Search failed: {error}.", error).into()),
                 };
                 cx.notify();
@@ -191,6 +199,14 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Runs the search on screen once more, after chats came back.
+    pub(crate) fn search_chats_again(&mut self, cx: &mut Context<Self>) {
+        if self.chat_search.active() {
+            self.chat_search.results = Results::None;
+            self.run_chat_search(cx);
+        }
     }
 
     /// The field above the chats in the side panel.

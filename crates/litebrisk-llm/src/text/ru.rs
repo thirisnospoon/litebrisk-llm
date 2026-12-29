@@ -114,12 +114,16 @@ pub(super) const PHRASES: super::Table = &[
         "Сейчас измеряется другая модель. Только по одной.",
     ),
     (
-        "Another model is downloading. One at a time.",
-        "Сейчас скачивается другая модель. Только по одной.",
+        "Another model is downloading. This one goes into the queue.",
+        "Сейчас скачивается другая модель. Эта встанет в очередь.",
     ),
     (
         "Another program took the port llama.cpp was given. Send your message again.",
         "Порт, выданный llama.cpp, заняла другая программа. Отправьте сообщение ещё раз.",
+    ),
+    (
+        "Another program uses {keys}. Choose other keys in Settings > General.",
+        "Сочетание {keys} занято другой программой. Выберите другое в Настройки > Общие.",
     ),
     (
         "Another window of Litebrisk LLM is using the data folder {folder}.",
@@ -181,6 +185,11 @@ pub(super) const PHRASES: super::Table = &[
         "Better answers than the small ones, and slower.",
         "Отвечает лучше маленьких, но медленнее.",
     ),
+    ("Bring back the deleted chat", "Вернуть удалённый чат"),
+    (
+        "Bring this window up from any program",
+        "Открыть это окно из любой программы",
+    ),
     (
         "CUDA could not start. It needs NVIDIA driver {driver} or newer and a GeForce 16, RTX 20 or newer card. Update the driver from nvidia.com, or turn CUDA off.",
         "CUDA не запустилась. Ей нужны драйвер NVIDIA {driver} или новее и карта GeForce 16, RTX 20 или новее. Обновите драйвер с nvidia.com или выключите CUDA.",
@@ -232,6 +241,7 @@ pub(super) const PHRASES: super::Table = &[
         "Choose a model for this chat first.",
         "Сначала выберите модель для этого чата.",
     ),
+    ("Choose several chats", "Выбрать несколько чатов"),
     ("Clear", "Удалить"),
     ("Clear filters", "Сбросить фильтры"),
     ("Clear readings", "Удалить сохранённое"),
@@ -239,6 +249,10 @@ pub(super) const PHRASES: super::Table = &[
     ("Clear them below.", "Очищаются ниже."),
     ("Close", "Закрыть"),
     ("Close (Esc)", "Закрыть (Esc)"),
+    (
+        "Close what is open, or stop the reply",
+        "Закрыть открытое или остановить ответ",
+    ),
     ("Code", "Код"),
     ("Coding", "Для кода"),
     (
@@ -283,15 +297,12 @@ pub(super) const PHRASES: super::Table = &[
     ("Delete model", "Удалить модель"),
     ("Delete project", "Удалить проект"),
     ("Delete prompt", "Удалить заготовку"),
+    ("Delete the chosen chats", "Удалить выбранные чаты"),
     (
         "Delete the ones you do not use in My models.",
         "Ненужные удаляются в разделе «Мои модели».",
     ),
     ("Delete the {size} downloaded", "Удалить скачанное ({size})"),
-    (
-        "Delete this chat and its messages?",
-        "Удалить этот чат и его сообщения?",
-    ),
     ("Delete this project?", "Удалить этот проект?"),
     (
         "Delete this project? Its {n} chats stay, outside any project.",
@@ -301,15 +312,7 @@ pub(super) const PHRASES: super::Table = &[
         "Delete {n} chats",
         "Удалить {n} чат|Удалить {n} чата|Удалить {n} чатов",
     ),
-    (
-        "Delete {n} chats and their messages?",
-        "Удалить {n} чат и его сообщения?|Удалить {n} чата и их сообщения?|Удалить {n} чатов и их сообщения?",
-    ),
     ("Delete {size}?", "Удалить {size}?"),
-    (
-        "Delete “{title}” and its messages?",
-        "Удалить «{title}» и его сообщения?",
-    ),
     ("Details", "Подробнее"),
     ("Discover", "Каталог"),
     (
@@ -340,6 +343,7 @@ pub(super) const PHRASES: super::Table = &[
         "Downloading {name}: {percent}%",
         "Скачиваем {name}: {percent}%",
     ),
+    ("Downloads", "Загрузки"),
     ("Earlier runs:", "Прошлые измерения:"),
     ("Edit", "Изменить"),
     ("Edit instructions", "Изменить указания"),
@@ -400,6 +404,10 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("For most chats.", "Для большинства чатов."),
     ("For most questions.", "Для большинства вопросов."),
+    (
+        "For replies that take 15 seconds or more. The notification shows nothing of the chat.",
+        "Для ответов, которые занимают 15 секунд и больше. Из самого чата в уведомлении ничего не видно.",
+    ),
     ("Found by search", "Найдено поиском"),
     (
         "Free software under the GNU General Public License v3.0, with the additional term in NOTICE. Inference by llama.cpp.",
@@ -671,12 +679,15 @@ pub(super) const PHRASES: super::Table = &[
     ("New project", "Новый проект"),
     ("New prompt", "Новая заготовка"),
     ("Newest", "Сначала новые"),
+    ("Next control", "К следующему элементу"),
+    ("Next match", "Следующее совпадение"),
     ("Next match (Enter)", "Следующее совпадение (Enter)"),
     ("Next version", "Следующий вариант"),
     (
         "No chat contains “{query}”.",
         "Ни в одном чате нет «{query}».",
     ),
+    ("No command matches.", "Такой команды нет."),
     (
         "No connections at all. Models and llama.cpp already on this computer keep working.",
         "Никаких соединений. Модели и llama.cpp, которые уже есть на компьютере, продолжат работать.",
@@ -704,6 +715,10 @@ pub(super) const PHRASES: super::Table = &[
         "Пока нет. Кнопка «Новый чат» начнёт чат здесь, а «Перенести» в меню чата добавит уже начатый.",
     ),
     ("Not a chat model", "Не для чата"),
+    (
+        "Not enough free space: the queue needs {needed} more and the drive has {free} free.",
+        "Не хватает места: всей очереди нужно ещё {needed}, а на диске свободно {free}.",
+    ),
     ("Not found", "Не найдено"),
     ("Not supported by llama.cpp", "Не поддерживается llama.cpp"),
     (
@@ -725,6 +740,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Nothing was changed. The database is app.sqlite3 in the data folder.",
         "Ничего не изменилось. База данных хранится в файле app.sqlite3 в папке данных.",
+    ),
+    (
+        "Notify me when a long reply is done",
+        "Уведомлять, когда долгий ответ готов",
     ),
     ("Off", "Выкл."),
     (
@@ -768,6 +787,7 @@ pub(super) const PHRASES: super::Table = &[
         "Opens an issue on GitHub with a description of this computer that you see first. It holds no file paths, no user name and nothing from your chats.",
         "Открывает обращение на GitHub с описанием этого компьютера, которое вы сначала увидите. В нём нет путей к файлам, имени пользователя и ничего из ваших чатов.",
     ),
+    ("Other keys", "Другие клавиши"),
     (
         "Other programs on this computer, such as editors, scripts and chat apps, can use your models through an OpenAI-compatible API. What they send and receive is not saved in your chats.",
         "Другие программы на этом компьютере, например редакторы, скрипты и чаты, могут пользоваться вашими моделями через API как у OpenAI. То, что они отправляют и получают, не сохраняется в ваших чатах.",
@@ -780,7 +800,10 @@ pub(super) const PHRASES: super::Table = &[
         "Part of it runs on the processor, which is slower.",
         "Часть работает на процессоре, а он медленнее.",
     ),
+    ("Paste text or a picture", "Вставить текст или картинку"),
     ("Pause", "Пауза"),
+    ("Pause all", "Приостановить все"),
+    ("Paused, {amount}", "Пауза, {amount}"),
     ("Pick a model to start", "Выберите первую модель"),
     ("Picked for this computer", "Подобрано для этого компьютера"),
     ("Pin", "Закрепить"),
@@ -804,6 +827,8 @@ pub(super) const PHRASES: super::Table = &[
         "Переносная копия: папка лежит рядом с программой.",
     ),
     ("Precise", "Точно"),
+    ("Previous control", "К предыдущему элементу"),
+    ("Previous match", "Предыдущее совпадение"),
     (
         "Previous match (Shift+Enter)",
         "Предыдущее совпадение (Shift+Enter)",
@@ -844,6 +869,7 @@ pub(super) const PHRASES: super::Table = &[
         "Recommended for this computer",
         "Советуем для этого компьютера",
     ),
+    ("Redo typing", "Повторить ввод"),
     ("Refresh models", "Обновить список моделей"),
     ("Refreshing…", "Обновляем…"),
     ("Regenerate", "Ответить заново"),
@@ -874,6 +900,8 @@ pub(super) const PHRASES: super::Table = &[
     ("Report", "Сообщить"),
     ("Report a problem", "Сообщить о проблеме"),
     ("Restart now", "Перезапустить"),
+    ("Resume", "Продолжить"),
+    ("Resume all", "Продолжить все"),
     ("Resume download", "Продолжить скачивание"),
     ("Resume download ({size})", "Продолжить скачивание ({size})"),
     ("Roleplay", "Ролевые игры"),
@@ -900,10 +928,12 @@ pub(super) const PHRASES: super::Table = &[
         "Поиск на Hugging Face, например qwen, llama или mistral",
     ),
     ("Search chats", "Поиск в чатах"),
+    ("Search commands", "Поиск команд"),
     ("Search failed: {error}.", "Поиск не удался: {error}."),
     ("Searching Hugging Face…", "Ищем на Hugging Face…"),
     ("Searching…", "Ищем…"),
     ("Send (Enter)", "Отправить (Enter)"),
+    ("Send the message", "Отправить сообщение"),
     (
         "Sent before each chat's own instructions. Use them for what the chats share: a role, a language, background the model should know.",
         "Отправляются перед указаниями самого чата. Подходят для общего: роль, язык, что модели нужно знать.",
@@ -921,6 +951,10 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("Settings for this model", "Настройки этой модели"),
     ("Shared memory", "Общая память"),
+    (
+        "Shortcut that brings this window up",
+        "Сочетание клавиш, которое открывает это окно",
+    ),
     (
         "Shorten it, attach less, or choose a model with a longer context.",
         "Сократите его, приложите меньше или выберите модель с более длинным контекстом.",
@@ -958,9 +992,11 @@ pub(super) const PHRASES: super::Table = &[
     ("Star this reply", "В избранное"),
     ("Starred reply", "Избранный ответ"),
     ("Start a chat", "Начать чат"),
+    ("Start a new line", "Новая строка"),
     ("Stop", "Остановить"),
     ("Stop (Esc)", "Остановить (Esc)"),
     ("Stop reading", "Остановить чтение"),
+    ("Stop the reply", "Остановить ответ"),
     (
         "Stop the reply or wait for it to change the model",
         "Чтобы сменить модель, остановите ответ или дождитесь его конца",
@@ -987,6 +1023,11 @@ pub(super) const PHRASES: super::Table = &[
         "«Как в Windows» следует настройке Windows и меняется вместе с ней.",
     ),
     ("TB", "ТБ"),
+    ("Take out of the queue", "Убрать из очереди"),
+    (
+        "Take out of the queue and delete what arrived",
+        "Убрать из очереди и удалить скачанное",
+    ),
     ("Takes most of the memory", "Займёт почти всю память"),
     (
         "Text you send often. Type / in the empty message box to put it there; the list shows its first line.",
@@ -1223,6 +1264,7 @@ pub(super) const PHRASES: super::Table = &[
         "The reply could not be saved: {error}.",
         "Не удалось сохранить ответ: {error}.",
     ),
+    ("The reply is ready.", "Ответ готов."),
     (
         "The reply stopped at the model's context limit of {context} tokens. Continue makes room by leaving out the oldest messages. A longer context is in Settings > Models.",
         "Ответ дошёл до предела контекста модели, {context} токенов. Кнопка «Продолжить» освободит место: самые старые сообщения модель больше не увидит. Контекст длиннее выбирается в разделе Настройки > Модели.",
@@ -1230,6 +1272,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "The reply stopped at the model's context limit of {context} tokens. Start a new chat, or choose a longer context in Settings > Models.",
         "Ответ дошёл до предела контекста модели, {context} токенов. Начните новый чат или выберите контекст длиннее в разделе Настройки > Модели.",
+    ),
+    (
+        "The reply stopped before its end.",
+        "Ответ прервался, не дойдя до конца.",
     ),
     (
         "The saved Hugging Face token is not one; add it again.",
@@ -1350,6 +1396,7 @@ pub(super) const PHRASES: super::Table = &[
         "This is everything the report includes. Open on GitHub shows it in an issue you can edit; nothing is sent until you submit it there, which needs a GitHub account.",
         "Это всё, что войдёт в обращение. «Открыть на GitHub» покажет его в форме, которую можно изменить; ничего не отправится, пока вы не отправите его там, а для этого нужна учётная запись GitHub.",
     ),
+    ("This list", "Этот список"),
     (
         "This message takes {tokens} tokens, and the model's context of {context} has room for {room} beside the reply.",
         "Сообщение занимает {tokens} токенов, а в контексте модели на {context} есть место для {room}, не считая ответа.",
@@ -1391,6 +1438,8 @@ pub(super) const PHRASES: super::Table = &[
     ("Turn CUDA off", "Выключить CUDA"),
     ("Turn on the local API", "Включить локальный API"),
     ("Uncensored", "Без цензуры"),
+    ("Undo", "Вернуть"),
+    ("Undo typing", "Отменить ввод"),
     ("Unfinished downloads", "Незаконченные загрузки"),
     ("Unpacking llama.cpp…", "Распаковываем llama.cpp…"),
     ("Unpin", "Открепить"),
@@ -1418,6 +1467,10 @@ pub(super) const PHRASES: super::Table = &[
         "Переключить на вариант «{way}»: здесь он пишет быстрее",
     ),
     ("Waiting for the server…", "Ждём сервер…"),
+    (
+        "Waits for {n} downloads",
+        "Ждёт {n} загрузку|Ждёт {n} загрузки|Ждёт {n} загрузок",
+    ),
     ("Weights", "Веса"),
     ("What can I help with?", "Чем помочь?"),
     (
@@ -1429,6 +1482,10 @@ pub(super) const PHRASES: super::Table = &[
         "Поместится ли файл, станет известно, когда установится llama.cpp. Она скачается вместе с первой моделью.",
     ),
     ("Which model should answer?", "Какая модель будет отвечать?"),
+    (
+        "While you work in other programs",
+        "Когда вы в других программах",
+    ),
     ("Will it fit?", "Поместится?"),
     (
         "Windows could not ask where to save: {error}.",
@@ -1455,6 +1512,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Work offline is on. Turn it off in Settings > Network to search Hugging Face.",
         "Включена работа без интернета. Чтобы искать на Hugging Face, выключите её в разделе Настройки > Сеть.",
+    ),
+    (
+        "Works in every program while Litebrisk LLM is running.",
+        "Работает в любой программе, пока запущен Litebrisk LLM.",
     ),
     (
         "Writes faster with {helper}",
@@ -1596,6 +1657,10 @@ pub(super) const PHRASES: super::Table = &[
         "{error}. Попробуйте кнопку «Новый ключ».",
     ),
     ("{gb} GB", "{gb} ГБ"),
+    (
+        "{keys} could not be turned on: {error}.",
+        "Не удалось включить {keys}: {error}.",
+    ),
     ("{license} license", "лицензия {license}"),
     (
         "{license} · {downloads} downloads in the last month · {files} versions",
@@ -1702,12 +1767,20 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("{n} bytes", "{n} байт|{n} байта|{n} байт"),
     (
+        "{n} chats deleted",
+        "{n} чат удалён|{n} чата удалено|{n} чатов удалено",
+    ),
+    (
         "{n} chats selected",
         "Выбран {n} чат|Выбрано {n} чата|Выбрано {n} чатов",
     ),
     (
         "{n} days ago",
         "{n} день назад|{n} дня назад|{n} дней назад",
+    ),
+    (
+        "{n} downloads stopped",
+        "{n} загрузка остановлена|{n} загрузки остановлены|{n} загрузок остановлено",
     ),
     ("{n} files", "{n} файл|{n} файла|{n} файлов"),
     (
@@ -1726,6 +1799,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "{n} more uploads of this model",
         "Ещё {n} вариант этой модели|Ещё {n} варианта этой модели|Ещё {n} вариантов этой модели",
+    ),
+    (
+        "{n} more waiting",
+        "ещё {n} в очереди|ещё {n} в очереди|ещё {n} в очереди",
     ),
     ("{n} pages", "{n} страница|{n} страницы|{n} страниц"),
     (

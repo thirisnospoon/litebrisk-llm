@@ -291,7 +291,7 @@ mod tests {
                 let Some((_, rest)) = english.split_once("Settings > ") else {
                     continue;
                 };
-                let page = ["Models", "Network", "About", "Remote servers"]
+                let page = ["General", "Models", "Network", "About", "Remote servers"]
                     .into_iter()
                     .find(|page| rest.starts_with(page))
                     .unwrap();

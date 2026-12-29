@@ -13,7 +13,7 @@ file alone and gone a moment later (ADR 0024).
 | Crate | Owns | Depends on |
 |---|---|---|
 | `litebrisk-llm` | The window and the UI. Thin: it wires library crates to views. | everything below, `gpui` |
-| `platform` | Windows API calls: process memory and windows, the title bar, the taskbar button, free disk space, job objects, system memory, graphics adapters, random keys, owner-only files and Credential Manager. All `unsafe` code. | `windows` |
+| `platform` | Windows API calls: process memory and windows, the title bar, the taskbar button, notifications and the shortcut that works in every program (ADR 0029), free disk space, job objects, system memory, graphics adapters, random keys, owner-only files and Credential Manager. All `unsafe` code. | `windows` |
 | `domain` | Types and rules with no I/O: memory estimates and the verdicts drawn from them (ADR 0004). | nothing |
 | `gguf` | Reading GGUF headers with a limit on every count and length, and the names of models in several files (ADR 0025). No I/O of its own. | `thiserror` |
 | `documents` | Documents attached to chats (ADR 0024): the text of text files, PDF and Word files, read in a second process of the app's own executable with a memory and a time limit. Chats written as Word files: only links to the web and to mail addresses act in them. | `markdown`, `platform`, `pdf-extract`, `roxmltree`, `zip` |
