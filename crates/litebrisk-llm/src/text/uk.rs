@@ -907,6 +907,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Same as app ({value})", "Як у програмі ({value})"),
     ("Save", "Зберегти"),
     ("Save as Markdown…", "Зберегти як Markdown…"),
+    ("Save as Word…", "Зберегти як Word…"),
     ("Save instructions", "Зберегти вказівки"),
     ("Save key", "Зберегти ключ"),
     ("Save token", "Зберегти токен"),

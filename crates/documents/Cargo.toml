@@ -6,9 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Documents attached to chats: the text taken out of text files, PDF and Word files, in a process of its own with a memory and a time limit"
+description = "Documents attached to chats: the text taken out of text files, PDF and Word files, in a process of its own with a memory and a time limit; and chats written as Word files"
 
 [dependencies]
+markdown.workspace = true
 pdf-extract.workspace = true
 platform.workspace = true
 roxmltree.workspace = true

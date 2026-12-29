@@ -3,16 +3,20 @@
 //!
 //! [`read`] runs parsers on a file from anywhere, so the app calls it only through
 //! [`read_apart`], in a process that may crash, stall or run out of memory.
+//!
+//! [`write_docx`] goes the other way: it makes a Word file of a chat.
 
 mod apart;
 mod docx;
 mod pdf;
+mod word;
 
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
 pub use apart::{CHILD_ARG, READ_TIMEOUT, child_main, read_apart};
+pub use word::{Section, Text, write_docx};
 
 /// The largest file that is read.
 pub const MAX_FILE: u64 = 50_000_000;
