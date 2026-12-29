@@ -66,7 +66,11 @@ impl Shell {
         )
     }
 
-    fn open_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn queue_shown(&self) -> bool {
+        self.downloading() || self.fetch.paused_or_failed() > 0
+    }
+
+    pub(crate) fn open_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fetch.listed = true;
         window.focus(&self.menu_focus);
         cx.notify();

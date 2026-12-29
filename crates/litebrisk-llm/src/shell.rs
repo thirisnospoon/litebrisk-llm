@@ -34,7 +34,7 @@ use crate::widgets::{
 };
 use crate::{
     Escape, FindChats, FocusNext, FocusPrevious, NewChat, OpenSettings, Rename, ShowChats,
-    ShowDiscover, ShowModels,
+    ShowCommands, ShowDiscover, ShowModels,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,11 @@ impl SettingsSection {
     /// Only for those who connect other programs or servers.
     const ADVANCED: [Self; 2] = [Self::LocalApi, Self::Remote];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        Self::COMMON.into_iter().chain(Self::ADVANCED)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::General => tr("General"),
             Self::Models => tr("Models"),
@@ -83,10 +87,7 @@ impl SettingsSection {
     /// The section a message sends the user to, as in "Raise it in Settings > Models."
     fn named_in(message: &str) -> Option<Self> {
         let (_, rest) = message.split_once(&format!("{} > ", tr("Settings")))?;
-        Self::COMMON
-            .into_iter()
-            .chain(Self::ADVANCED)
-            .find(|s| rest.starts_with(s.name()))
+        Self::all().find(|s| rest.starts_with(s.name()))
     }
 }
 
@@ -128,6 +129,8 @@ pub(crate) struct Shell {
     pub(crate) remotes: crate::remote_page::Remotes,
     pub(crate) discover: Discover,
     pub(crate) chat_search: ChatSearch,
+    /// The list of commands, while it is open.
+    pub(crate) commands: Option<crate::commands::Commands>,
     pub(crate) hf: HfAccount,
     pub(crate) attached: crate::attachments::Attached,
     pub(crate) fetch: Queue,
@@ -230,6 +233,7 @@ impl Shell {
             remotes,
             discover,
             chat_search,
+            commands: None,
             hf,
             attached: Default::default(),
             fetch: Queue::default(),
@@ -292,6 +296,7 @@ impl Shell {
             .field
             .update(cx, |area, cx| area.set_theme(theme, cx));
         self.chats.set_theme(theme, cx);
+        self.set_commands_theme(theme, cx);
         self.api.set_theme(theme, cx);
         self.projects.set_theme(theme, cx);
         self.remotes.set_theme(theme, cx);
@@ -358,7 +363,7 @@ impl Shell {
         self.place == Place::Chats
     }
 
-    fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.go(Place::Chats, cx);
         self.new_chat(window, cx);
     }
@@ -841,6 +846,9 @@ impl Render for Shell {
                     this.go(Place::Settings(SettingsSection::General), cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowCommands, window, cx| {
+                this.toggle_commands(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.start_new_chat(window, cx)))
             .on_action(
                 cx.listener(|this, _: &FindChats, window, cx| this.focus_chat_search(window, cx)),
@@ -859,6 +867,9 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &ShowDiscover, _, cx| this.go(Place::Discover, cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.close_commands(cx) {
+                    return;
+                }
                 let in_search = this
                     .chat_search
                     .field
@@ -912,6 +923,7 @@ impl Render for Shell {
                 ),
             )
             .children(status)
+            .children(self.commands_view(cx))
     }
 }
 

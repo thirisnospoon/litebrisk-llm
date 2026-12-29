@@ -1700,7 +1700,8 @@ impl Shell {
     ) -> bool {
         self.focus_prompt_if_asked(window, cx);
         let shown = self.showing_chats() && !self.showing_picks();
-        if std::mem::take(&mut self.chats.focus_composer) && shown {
+        // The list of commands keeps the keyboard, and asks for this again when it closes.
+        if std::mem::take(&mut self.chats.focus_composer) && shown && self.commands.is_none() {
             window.focus(self.chats.composer.read(cx).focus_handle());
         }
         !shown

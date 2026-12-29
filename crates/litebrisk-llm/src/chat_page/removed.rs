@@ -125,7 +125,7 @@ impl Shell {
     }
 
     /// Brings back the chats deleted last, if there is still time.
-    fn undo_delete(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn undo_delete(&mut self, cx: &mut Context<Self>) {
         let chats = self.chats.removed.undo();
         if !chats.is_empty() {
             self.list_again(chats, cx);
@@ -135,6 +135,10 @@ impl Shell {
     /// Whether the user deleted chat `id`, though the database may still have it.
     pub(crate) fn chat_removed(&self, id: i64) -> bool {
         self.chats.removed.holds(id)
+    }
+
+    pub(crate) fn can_undo_delete(&self) -> bool {
+        self.chats.removed.undoable().is_some()
     }
 
     fn list_again(&mut self, chats: Vec<Chat>, cx: &mut Context<Self>) {
