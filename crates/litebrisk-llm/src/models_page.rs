@@ -513,6 +513,7 @@ impl Shell {
             .map(|p| p.path.clone());
         self.unload_model(id, cx);
         let removed = self.db.remove_model(id);
+        let layout = self.layout.clone();
         let background = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let (gone, message) = match removed.await {
@@ -520,6 +521,7 @@ impl Shell {
                     // The runtime may take a moment to let go of the file after it is told
                     // to stop.
                     let (files, timers) = (gguf::model_files(&path), background.clone());
+                    let model = path.clone();
                     let outcome = background
                         .spawn(async move {
                             let mut outcome = Ok(());
@@ -532,6 +534,7 @@ impl Shell {
                             if let Some(projector) = &projector {
                                 let _ = std::fs::remove_file(projector);
                             }
+                            layout.drop_empty_folders(&model);
                             outcome
                         })
                         .await;

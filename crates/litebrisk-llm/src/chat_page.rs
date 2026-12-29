@@ -181,11 +181,11 @@ fn answer_label(thinking: Option<Thinking>, settings: &store::Settings) -> Share
         Style::Creative => tr("Creative"),
     };
     let think = match (thinking, settings.effort) {
+        (None | Some(Thinking::None), _) => None,
         (Some(Thinking::Switch), Effort::Off) => Some(tr("no thinking")),
-        (Some(_), Effort::Off | Effort::Low) => Some(tr("low thinking")),
+        (Some(Thinking::Levels), Effort::Off) | (Some(_), Effort::Low) => Some(tr("low thinking")),
         (Some(_), Effort::Normal) => Some(tr("medium thinking")),
         (Some(_), Effort::Deep) => Some(tr("high thinking")),
-        _ => None,
     };
     match think {
         Some(think) => format!("{style}, {think}").into(),
@@ -1714,8 +1714,12 @@ impl Shell {
                 .is_focused(window)
     }
 
-    /// The three models to download take the place of the conversation.
+    /// The models to download take the place of a new chat; a saved one can still be read.
     pub(super) fn showing_picks(&self) -> bool {
+        self.chats.current.is_none() && self.without_models()
+    }
+
+    fn without_models(&self) -> bool {
         !self.has_models() && (self.models_loaded() || self.downloading())
     }
 
@@ -2964,13 +2968,27 @@ impl Shell {
 
     fn composer_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let remote = self.chat_remote_label();
+        if remote.is_none() && self.without_models() {
+            let get = button(
+                "get-model",
+                tr("Choose a model"),
+                ButtonKind::Primary,
+                &t,
+                cx.listener(|this, _, window, cx| this.new_chat(window, cx)),
+            );
+            return centered_note(
+                &t,
+                tr("There are no models on this computer. Download one to go on with this chat."),
+                Some(get.into_any_element()),
+            );
+        }
         if let Some(note) = self.runtime_note(cx) {
             return note;
         }
         let busy = self.chats.reply.is_some();
         let empty =
             self.chats.composer.read(cx).text().trim().is_empty() && self.attached.is_empty();
-        let remote = self.chat_remote_label();
         let ready = !busy
             && !empty
             && !self.attached.busy()
@@ -4956,6 +4974,27 @@ mod tests {
         );
         let text: Vec<&str> = sent.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(text, ["Hi", "Again", "Half a rep"]);
+    }
+
+    #[test]
+    fn the_answer_button_speaks_of_thinking_only_when_there_is_a_choice() {
+        let mut settings = store::Settings::default();
+        settings.effort = Effort::Low;
+        assert_eq!(answer_label(None, &settings), "Balanced");
+        assert_eq!(answer_label(Some(Thinking::None), &settings), "Balanced");
+        assert_eq!(
+            answer_label(Some(Thinking::Switch), &settings),
+            "Balanced, low thinking"
+        );
+        settings.effort = Effort::Off;
+        assert_eq!(
+            answer_label(Some(Thinking::Switch), &settings),
+            "Balanced, no thinking"
+        );
+        assert_eq!(
+            answer_label(Some(Thinking::Levels), &settings),
+            "Balanced, low thinking"
+        );
     }
 
     #[test]

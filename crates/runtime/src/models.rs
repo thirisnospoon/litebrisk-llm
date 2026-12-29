@@ -312,14 +312,34 @@ impl Layout {
     /// Deletes what an unfinished download of `source` left. Call it only while no
     /// download of it runs.
     pub fn discard_partial(&self, source: &Source) -> io::Result<()> {
-        self.model_part(source).map_or(Ok(()), remove)
+        self.model_part(source).map_or(Ok(()), |part| remove(&part))
     }
 
     /// Deletes `source` whether it is whole or not. Call it only for a model that is not in
     /// the list, while no download of it runs.
     pub fn discard_download(&self, source: &Source) -> io::Result<()> {
         self.discard_partial(source)?;
-        self.model_file(source).map_or(Ok(()), remove)
+        let Some(file) = self.model_file(source) else {
+            return Ok(());
+        };
+        remove(&file)?;
+        self.drop_empty_folders(&file);
+        Ok(())
+    }
+
+    /// Deletes the folders inside `models\` that `file` was the last thing in.
+    pub fn drop_empty_folders(&self, file: &Path) {
+        let canonical = self.models.canonicalize().ok();
+        let roots = [Some(self.models.as_path()), canonical.as_deref()];
+        let Some(root) = roots.into_iter().flatten().find(|r| file.starts_with(r)) else {
+            return;
+        };
+        for folder in file.ancestors().skip(1).take_while(|f| *f != root) {
+            // Windows refuses to delete a folder with anything in it.
+            if std::fs::remove_dir(folder).is_err() {
+                return;
+            }
+        }
     }
 
     fn model_part(&self, source: &Source) -> Option<PathBuf> {
@@ -334,7 +354,7 @@ fn is_whole(file: &Path, source: &Source) -> bool {
     std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == source.size)
 }
 
-fn remove(file: PathBuf) -> io::Result<()> {
+fn remove(file: &Path) -> io::Result<()> {
     match std::fs::remove_file(file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
@@ -425,10 +445,6 @@ where
         if is_whole(&target, &source) {
             return Ok(target);
         }
-        let folder = target
-            .parent()
-            .ok_or_else(|| ModelDownloadError::Disk(io::Error::other("no models folder")))?;
-        std::fs::create_dir_all(folder).map_err(ModelDownloadError::Disk)?;
         net.download(
             Download {
                 url,
@@ -440,6 +456,12 @@ where
             &cancel,
         )
         .await?;
+        // Made only now: a folder that stays empty for the whole download would be taken away
+        // with the last model next to it.
+        let folder = target
+            .parent()
+            .ok_or_else(|| ModelDownloadError::Disk(io::Error::other("no models folder")))?;
+        std::fs::create_dir_all(folder).map_err(ModelDownloadError::Disk)?;
         // `downloads\` is on the same volume as `models\`, so this is a rename.
         std::fs::rename(&part, &target).map_err(ModelDownloadError::Disk)?;
         Ok(target)
@@ -652,5 +674,14 @@ mod tests {
         assert_eq!(layout.model_downloaded(&first), 0);
         layout.discard_partial(&source).unwrap();
         assert!(layout.model_here(&source));
+
+        // The last file takes its empty folders with it, and nothing outside `models\`.
+        layout.discard_download(&source).unwrap();
+        assert!(!layout.models.join("a").exists());
+        assert!(layout.models.exists());
+        let outside = dir.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        layout.drop_empty_folders(&outside.join("m.gguf"));
+        assert!(outside.exists());
     }
 }

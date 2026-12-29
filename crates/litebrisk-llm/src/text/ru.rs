@@ -1283,6 +1283,10 @@ pub(super) const PHRASES: super::Table = &[
         "Обновление не удалось: {error}. Ничего не изменилось; попробуйте позже.",
     ),
     ("Theme", "Тема"),
+    (
+        "There are no models on this computer. Download one to go on with this chat.",
+        "На этом компьютере нет моделей. Скачайте любую, чтобы продолжить этот чат.",
+    ),
     ("Thinking", "Размышления"),
     (
         "Thinking… {n} words",
