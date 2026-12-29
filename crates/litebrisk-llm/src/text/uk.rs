@@ -235,6 +235,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Clear selection", "Зняти виділення"),
     ("Clear them below.", "Очищаються нижче."),
     ("Close", "Закрити"),
+    ("Close (Esc)", "Закрити (Esc)"),
     ("Code", "Код"),
     ("Coding", "Для коду"),
     (
@@ -370,6 +371,7 @@ pub(super) const PHRASES: super::Table = &[
         "Швидка. Короткі запитання й чернетки.",
     ),
     ("File not found: {path}", "Файл не знайдено: {path}"),
+    ("Find in this chat", "Знайти в цьому чаті"),
     ("Find more models", "Знайти ще моделі"),
     (
         "Find the fastest settings",
@@ -681,6 +683,7 @@ pub(super) const PHRASES: super::Table = &[
     ("New project", "Новий проєкт"),
     ("New prompt", "Нова заготовка"),
     ("Newest", "Спочатку нові"),
+    ("Next match (Enter)", "Наступний збіг (Enter)"),
     ("Next version", "Наступний варіант"),
     (
         "No chat contains “{query}”.",
@@ -705,6 +708,7 @@ pub(super) const PHRASES: super::Table = &[
         "Поки немає. Кнопка «Новий чат» почне чат тут, а «Перенести» в меню чату додасть уже розпочатий.",
     ),
     ("Not a chat model", "Не для чату"),
+    ("Not found", "Не знайдено"),
     ("Not supported by llama.cpp", "Не підтримується llama.cpp"),
     (
         "Nothing found here runs on this computer. Try other words or a smaller size.",
@@ -806,6 +810,10 @@ pub(super) const PHRASES: super::Table = &[
         "Переносна копія: папка лежить поруч із програмою.",
     ),
     ("Precise", "Точно"),
+    (
+        "Previous match (Shift+Enter)",
+        "Попередній збіг (Shift+Enter)",
+    ),
     ("Previous version", "Попередній варіант"),
     ("Processor only", "Лише процесор"),
     ("Processor only with helper", "Лише процесор із помічником"),
@@ -1561,6 +1569,7 @@ pub(super) const PHRASES: super::Table = &[
         "without files to download: {count}",
         "без файлів для завантаження: {count}",
     ),
+    ("{at} of {total}", "{at} з {total}"),
     ("{card} on the graphics card", "{card} на відеокарті"),
     (
         "{card} on the graphics card and {memory} of memory",

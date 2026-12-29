@@ -238,6 +238,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Clear selection", "Снять выделение"),
     ("Clear them below.", "Очищаются ниже."),
     ("Close", "Закрыть"),
+    ("Close (Esc)", "Закрыть (Esc)"),
     ("Code", "Код"),
     ("Coding", "Для кода"),
     (
@@ -370,6 +371,7 @@ pub(super) const PHRASES: super::Table = &[
         "Быстрая. Короткие вопросы и черновики.",
     ),
     ("File not found: {path}", "Файл не найден: {path}"),
+    ("Find in this chat", "Найти в этом чате"),
     ("Find more models", "Найти ещё модели"),
     (
         "Find the fastest settings",
@@ -669,6 +671,7 @@ pub(super) const PHRASES: super::Table = &[
     ("New project", "Новый проект"),
     ("New prompt", "Новая заготовка"),
     ("Newest", "Сначала новые"),
+    ("Next match (Enter)", "Следующее совпадение (Enter)"),
     ("Next version", "Следующий вариант"),
     (
         "No chat contains “{query}”.",
@@ -693,6 +696,7 @@ pub(super) const PHRASES: super::Table = &[
         "Пока нет. Кнопка «Новый чат» начнёт чат здесь, а «Перенести» в меню чата добавит уже начатый.",
     ),
     ("Not a chat model", "Не для чата"),
+    ("Not found", "Не найдено"),
     ("Not supported by llama.cpp", "Не поддерживается llama.cpp"),
     (
         "Nothing found here runs on this computer. Try other words or a smaller size.",
@@ -788,6 +792,10 @@ pub(super) const PHRASES: super::Table = &[
         "Переносная копия: папка лежит рядом с программой.",
     ),
     ("Precise", "Точно"),
+    (
+        "Previous match (Shift+Enter)",
+        "Предыдущее совпадение (Shift+Enter)",
+    ),
     ("Previous version", "Предыдущий вариант"),
     ("Processor only", "Только процессор"),
     (
@@ -1537,6 +1545,7 @@ pub(super) const PHRASES: super::Table = &[
         "without files to download: {count}",
         "без файлов для скачивания: {count}",
     ),
+    ("{at} of {total}", "{at} из {total}"),
     ("{card} on the graphics card", "{card} на видеокарте"),
     (
         "{card} on the graphics card and {memory} of memory",

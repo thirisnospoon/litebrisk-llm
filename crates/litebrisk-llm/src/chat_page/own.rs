@@ -79,11 +79,11 @@ impl Shell {
     }
 
     /// The menu for `chats`, the one behind a chat's own button and the one under the right
-    /// mouse button in the side panel. `instructions` go to the chat on screen only.
+    /// mouse button in the side panel. `here` are what only the chat on screen has.
     pub(super) fn chat_items(
         &self,
         chats: &[i64],
-        instructions: Option<AnyElement>,
+        here: Vec<AnyElement>,
         delete: fn(&mut Shell, Vec<i64>, &mut Window, &mut Context<Shell>),
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -133,7 +133,7 @@ impl Shell {
             )
             .into_any_element(),
         );
-        items.extend(instructions);
+        items.extend(here);
         if let Some(id) = one {
             items.push(
                 menu_item(

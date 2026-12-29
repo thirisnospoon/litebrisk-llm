@@ -290,7 +290,7 @@ impl Shell {
     /// The menu under the right mouse button, while it is open.
     pub(crate) fn row_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.chats.side.menu.as_ref()?;
-        let items = self.chat_items(&open.chats, None, Self::ask_delete, cx);
+        let items = self.chat_items(&open.chats, Vec::new(), Self::ask_delete, cx);
         Some(
             context_menu(
                 open.at,

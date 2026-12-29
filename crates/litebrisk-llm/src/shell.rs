@@ -14,7 +14,7 @@ use store::{
     Source,
 };
 
-use crate::chat_page::Chats;
+use crate::chat_page::{Chats, FindInChat, FindNext, FindPrevious};
 use crate::chat_search::ChatSearch;
 use crate::discover::Discover;
 use crate::hf_account::HfAccount;
@@ -841,6 +841,11 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &FindChats, window, cx| this.focus_chat_search(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &FindInChat, window, cx| this.find_in_chat(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)))
             .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.go(Place::Chats, cx)))
             .on_action(cx.listener(|this, _: &ShowModels, _, cx| this.go(Place::Models, cx)))
             .on_action(cx.listener(|this, _: &Rename, window, cx| {

@@ -12,6 +12,7 @@ mod hf_account;
 mod icons;
 mod local_api;
 mod markdown_view;
+mod marks;
 mod model_settings;
 mod models_page;
 mod motion;
@@ -150,6 +151,7 @@ fn main() {
                 KeyBinding::new("escape", Escape, None),
             ]);
             cx.bind_keys(text_area::bindings());
+            cx.bind_keys(chat_page::bindings());
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
