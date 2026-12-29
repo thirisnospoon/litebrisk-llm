@@ -114,8 +114,8 @@ pub(super) const PHRASES: super::Table = &[
         "Сейчас измеряется другая модель. Только по одной.",
     ),
     (
-        "Another model is downloading. One at a time.",
-        "Сейчас скачивается другая модель. Только по одной.",
+        "Another model is downloading. This one goes into the queue.",
+        "Сейчас скачивается другая модель. Эта встанет в очередь.",
     ),
     (
         "Another program took the port llama.cpp was given. Send your message again.",
@@ -339,6 +339,7 @@ pub(super) const PHRASES: super::Table = &[
         "Downloading {name}: {percent}%",
         "Скачиваем {name}: {percent}%",
     ),
+    ("Downloads", "Загрузки"),
     ("Earlier runs:", "Прошлые измерения:"),
     ("Edit", "Изменить"),
     ("Edit instructions", "Изменить указания"),
@@ -693,6 +694,10 @@ pub(super) const PHRASES: super::Table = &[
         "Пока нет. Кнопка «Новый чат» начнёт чат здесь, а «Перенести» в меню чата добавит уже начатый.",
     ),
     ("Not a chat model", "Не для чата"),
+    (
+        "Not enough free space: the queue needs {needed} more and the drive has {free} free.",
+        "Не хватает места: всей очереди нужно ещё {needed}, а на диске свободно {free}.",
+    ),
     ("Not supported by llama.cpp", "Не поддерживается llama.cpp"),
     (
         "Nothing found here runs on this computer. Try other words or a smaller size.",
@@ -765,6 +770,8 @@ pub(super) const PHRASES: super::Table = &[
         "Часть работает на процессоре, а он медленнее.",
     ),
     ("Pause", "Пауза"),
+    ("Pause all", "Приостановить все"),
+    ("Paused, {amount}", "Пауза, {amount}"),
     ("Pick a model to start", "Выберите первую модель"),
     ("Picked for this computer", "Подобрано для этого компьютера"),
     ("Pin", "Закрепить"),
@@ -853,6 +860,8 @@ pub(super) const PHRASES: super::Table = &[
     ("Report", "Сообщить"),
     ("Report a problem", "Сообщить о проблеме"),
     ("Restart now", "Перезапустить"),
+    ("Resume", "Продолжить"),
+    ("Resume all", "Продолжить все"),
     ("Resume download", "Продолжить скачивание"),
     ("Resume download ({size})", "Продолжить скачивание ({size})"),
     ("Roleplay", "Ролевые игры"),
@@ -961,6 +970,11 @@ pub(super) const PHRASES: super::Table = &[
         "«Как в Windows» следует настройке Windows и меняется вместе с ней.",
     ),
     ("TB", "ТБ"),
+    ("Take out of the queue", "Убрать из очереди"),
+    (
+        "Take out of the queue and delete what arrived",
+        "Убрать из очереди и удалить скачанное",
+    ),
     ("Takes most of the memory", "Займёт почти всю память"),
     (
         "Text you send often. Type / in the empty message box to put it there; the list shows its first line.",
@@ -1380,6 +1394,10 @@ pub(super) const PHRASES: super::Table = &[
         "Переключить на вариант «{way}»: здесь он пишет быстрее",
     ),
     ("Waiting for the server…", "Ждём сервер…"),
+    (
+        "Waits for {n} downloads",
+        "Ждёт {n} загрузку|Ждёт {n} загрузки|Ждёт {n} загрузок",
+    ),
     ("Weights", "Веса"),
     ("What can I help with?", "Чем помочь?"),
     (
@@ -1674,6 +1692,10 @@ pub(super) const PHRASES: super::Table = &[
         "{n} days ago",
         "{n} день назад|{n} дня назад|{n} дней назад",
     ),
+    (
+        "{n} downloads stopped",
+        "{n} загрузка остановлена|{n} загрузки остановлены|{n} загрузок остановлено",
+    ),
     ("{n} files", "{n} файл|{n} файла|{n} файлов"),
     (
         "{n} images, not included",
@@ -1691,6 +1713,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "{n} more uploads of this model",
         "Ещё {n} вариант этой модели|Ещё {n} варианта этой модели|Ещё {n} вариантов этой модели",
+    ),
+    (
+        "{n} more waiting",
+        "ещё {n} в очереди|ещё {n} в очереди|ещё {n} в очереди",
     ),
     ("{n} pages", "{n} страница|{n} страницы|{n} страниц"),
     (

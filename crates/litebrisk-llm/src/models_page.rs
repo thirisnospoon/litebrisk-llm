@@ -504,7 +504,7 @@ impl Shell {
         let projector = row
             .projector
             .as_ref()
-            .filter(|p| p.path.parent() == path.parent())
+            .filter(|p| p.path.parent() == path.parent() && !self.download_needs(&p.path))
             .filter(|p| {
                 !self.models.rows.iter().any(|r| {
                     r.model.id != id && Path::new(&r.model.new.path).parent() == p.path.parent()

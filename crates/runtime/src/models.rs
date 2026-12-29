@@ -309,6 +309,28 @@ impl Layout {
             .map_or(0, |m| m.len().min(source.size))
     }
 
+    /// Whether the drive has room for what is still to arrive of all of `files` together. A
+    /// file named more than once, such as a projector two models share, is counted once.
+    pub fn check_room(&self, files: &[Source]) -> Result<(), ModelDownloadError> {
+        std::fs::create_dir_all(&self.downloads).map_err(ModelDownloadError::Disk)?;
+        let free = platform::disk::free_space(&self.downloads).map_err(ModelDownloadError::Disk)?;
+        let needed = self.left_to_download(files);
+        if free < needed {
+            return Err(ModelDownloadError::NoSpace { needed, free });
+        }
+        Ok(())
+    }
+
+    fn left_to_download(&self, files: &[Source]) -> u64 {
+        let mut seen = std::collections::HashSet::new();
+        files
+            .iter()
+            .filter(|f| seen.insert(self.model_file(f)))
+            .map(|f| f.size - self.model_downloaded(f))
+            // The sizes come from Hugging Face.
+            .fold(0, u64::saturating_add)
+    }
+
     /// Deletes what an unfinished download of `source` left. Call it only while no
     /// download of it runs.
     pub fn discard_partial(&self, source: &Source) -> io::Result<()> {
@@ -394,16 +416,8 @@ where
     let progress = Arc::new(progress);
     async move {
         // Room for all of them, or a large model would fail at its last part.
-        let needed = files
-            .iter()
-            .map(|(_, f)| f.size - layout.model_downloaded(f))
-            .sum();
-        std::fs::create_dir_all(&layout.downloads).map_err(ModelDownloadError::Disk)?;
-        let free =
-            platform::disk::free_space(&layout.downloads).map_err(ModelDownloadError::Disk)?;
-        if free < needed {
-            return Err(ModelDownloadError::NoSpace { needed, free });
-        }
+        let sources: Vec<Source> = files.iter().map(|(_, f)| f.clone()).collect();
+        layout.check_room(&sources)?;
         let total = files.iter().map(|(_, f)| f.size).sum();
         let mut before = 0;
         let mut last = Err(ModelDownloadError::BadName);
@@ -599,6 +613,48 @@ mod tests {
             ..pick.source()
         };
         assert_eq!(layout.model_file(&bad_author), None);
+    }
+
+    #[test]
+    fn a_queue_needs_room_for_all_of_it_and_counts_a_shared_file_once() {
+        use crate::unpack::tests::Dir;
+
+        let dir = Dir::new("queue-room");
+        let layout = Layout {
+            runtimes: dir.0.join("runtimes"),
+            downloads: dir.0.join("downloads"),
+            models: dir.0.join("models"),
+        };
+        let file = |path: &str, size: u64| Source {
+            path: path.into(),
+            size,
+            ..PICKS[0].source()
+        };
+        let (a, b, shared) = (
+            file("a.gguf", 100),
+            file("b.gguf", 200),
+            file("mmproj.gguf", 10),
+        );
+        let all = [shared.clone(), a.clone(), shared, b];
+        assert_eq!(layout.left_to_download(&all), 310);
+        layout.check_room(&all).unwrap();
+        // What is here already needs no more room.
+        std::fs::write(layout.model_part(&a).unwrap(), [0; 60]).unwrap();
+        assert_eq!(layout.left_to_download(&all), 250);
+
+        // Each would fit an empty drive of this size alone; sizes that overflow are refused.
+        let free = platform::disk::free_space(&layout.downloads).unwrap();
+        let halves = [file("c.gguf", free / 3 * 2), file("d.gguf", free / 3 * 2)];
+        layout.check_room(&halves[..1]).unwrap();
+        for files in [
+            halves.as_slice(),
+            &[file("e.gguf", u64::MAX), file("f.gguf", u64::MAX)],
+        ] {
+            assert!(matches!(
+                layout.check_room(files),
+                Err(ModelDownloadError::NoSpace { needed, free }) if needed > free
+            ));
+        }
     }
 
     #[test]

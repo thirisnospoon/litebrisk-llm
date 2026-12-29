@@ -1,6 +1,9 @@
 //! The models the app offers, what each costs this computer, and downloading a model file,
 //! one of these or one found in Discover (docs/adr/0008-model-downloads.md).
 
+mod queue;
+mod queue_view;
+
 use std::path::PathBuf;
 
 use domain::fit::{Memory, Verdict};
@@ -21,15 +24,10 @@ use crate::runtime_page::RuntimeState;
 use crate::shell::Shell;
 use crate::text::{count, tr};
 use crate::theme::Theme;
-use crate::widgets::{ButtonKind, button, text_button, tooltip, unavailable};
+use crate::widgets::{ButtonKind, button, text_button, tooltip};
 
-/// One download at a time: a second would only split the same connection.
-#[derive(Default)]
-pub(crate) struct Fetch {
-    active: Option<Active>,
-    /// The download that last failed, and why, until the next attempt.
-    failed: Option<(Wanted, SharedString)>,
-}
+pub(crate) use queue::Queue;
+use queue::{Active, State};
 
 /// A model file to download.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,44 +83,120 @@ impl Wanted {
             Wanted::Found { name, .. } => name,
         }
     }
+
+    fn size(&self) -> u64 {
+        self.files()
+            .iter()
+            .map(|f| f.size)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Whether both are kept in the same file, as a pick is when Discover finds it too.
+    fn same_model(&self, other: &Wanted) -> bool {
+        match (self, other) {
+            (Wanted::Pick(a), Wanted::Pick(b)) => a == b,
+            _ => match (self.first(), other.first()) {
+                (Some(a), Some(b)) => same_file(&a, &b),
+                _ => false,
+            },
+        }
+    }
 }
 
-struct Active {
-    wanted: Wanted,
-    progress: Progress,
-    cancel: Cancel,
-    /// The file is in place and being added to the list.
-    adding: bool,
+/// Whether both are kept under the same name, whatever the commit.
+fn same_file(a: &Source, b: &Source) -> bool {
+    (&a.author, &a.repo, &a.path) == (&b.author, &b.repo, &b.path)
+}
+
+/// Where the file is in the data folder.
+fn path_in_models(source: &Source) -> String {
+    format!(
+        r"models\{}\{}\{}",
+        source.author,
+        source.repo,
+        source.path.replace('/', r"\")
+    )
+}
+
+/// Whether the next download would fail the same way, so the queue stops too.
+fn stops_all(error: &ModelDownloadError) -> bool {
+    match error {
+        ModelDownloadError::Download(e) => matches!(
+            e,
+            DownloadError::Offline
+                | DownloadError::Network { .. }
+                | DownloadError::Interrupted
+                | DownloadError::Disk(_)
+                | DownloadError::Unavailable(_)
+        ),
+        ModelDownloadError::Disk(_) => true,
+        ModelDownloadError::NoSpace { .. } | ModelDownloadError::BadName => false,
+    }
 }
 
 impl Shell {
     /// The listed model downloaded from `source`, if any.
     pub(crate) fn source_listed(&self, source: &Source) -> Option<i64> {
-        let tail = format!(
-            r"models\{}\{}\{}",
-            source.author,
-            source.repo,
-            source.path.replace('/', r"\")
-        );
-        self.model_ending_with(&tail).map(|m| m.id)
+        self.model_ending_with(&path_in_models(source))
+            .map(|m| m.id)
     }
 
     pub(crate) fn downloading(&self) -> bool {
         self.fetch.active.is_some()
     }
 
+    /// Downloads `wanted` now, or after the ones already in the queue.
     pub(crate) fn start_download(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
-        let files = wanted.files();
-        if files.is_empty() || self.fetch.active.is_some() {
+        // Nothing may be written while the data folder is moved.
+        if wanted.files().is_empty() || self.moving.running() || !self.fetch.ask(wanted.clone()) {
             return;
         }
         // A chat needs the runtime too; it is small next to a model, so it comes along.
         if matches!(self.runtime, RuntimeState::Missing { .. }) {
             self.install_runtime(cx);
         }
+        if self.fetch.active.is_some() {
+            self.check_queue_fits(wanted, cx);
+        }
+        self.next_download(cx);
+    }
+
+    /// Fails `wanted`, just added to the queue, if the drive has no room for all of it.
+    fn check_queue_fits(&self, wanted: Wanted, cx: &mut Context<Self>) {
+        let files: Vec<Source> = self.fetch.going().flat_map(Wanted::files).collect();
+        let layout = self.layout.clone();
+        let checked = cx
+            .background_executor()
+            .spawn(async move { layout.check_room(&files) });
+        cx.spawn(async move |this, cx| {
+            let Err(ModelDownloadError::NoSpace { needed, free }) = checked.await else {
+                // A drive that cannot be read is reported when the download starts.
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.fetch.state(&wanted) == Some(&State::Waiting) {
+                    let message = tr!(
+                        "Not enough free space: the queue needs {needed} more and the drive has \
+                         {free} free.",
+                        needed = format::bytes(needed),
+                        free = format::bytes(free)
+                    );
+                    this.fetch.set(&wanted, State::Failed(message.into()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn next_download(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(wanted) = self.fetch.next() else {
+            return;
+        };
+        let files = wanted.files();
         let cancel = Cancel::new();
         let (report, mut reports) = futures::channel::mpsc::unbounded();
-        let total = files.iter().map(|f| f.size).sum();
         let downloaded = files.iter().map(|f| self.layout.model_downloaded(f)).sum();
         let download = cx.background_executor().spawn(runtime::download_model(
             &self.net,
@@ -133,23 +207,26 @@ impl Shell {
             },
             &cancel,
         ));
-        self.fetch.failed = None;
         self.fetch.active = Some(Active {
-            wanted: wanted.clone(),
             progress: Progress {
                 done: downloaded,
-                total,
+                total: wanted.size(),
             },
+            wanted: wanted.clone(),
             cancel,
             adding: false,
+            discard: false,
         });
-        cx.notify();
 
         // Progress arrives at most ten times a second; the stream ends with the download.
+        let of = wanted.clone();
         cx.spawn(async move |this, cx| {
             while let Some(progress) = reports.next().await {
                 let updated = this.update(cx, |this, cx| {
-                    if let Some(active) = &mut this.fetch.active {
+                    // The last reports of a download may come after the next one began.
+                    if let Some(active) = &mut this.fetch.active
+                        && active.wanted == of
+                    {
                         active.progress = progress;
                         cx.notify();
                     }
@@ -173,34 +250,44 @@ impl Shell {
         result: Result<PathBuf, ModelDownloadError>,
         cx: &mut Context<Self>,
     ) {
+        let discard = self.fetch.active.as_ref().is_some_and(|a| a.discard);
         let path = match result {
+            _ if discard => {
+                self.fetch.stopped(State::Paused);
+                self.discard(wanted, cx);
+                self.next_download(cx);
+                return;
+            }
             Ok(path) => path,
+            Err(ModelDownloadError::Download(DownloadError::Cancelled)) => {
+                self.fetch.stopped(State::Paused);
+                self.next_download(cx);
+                return;
+            }
             Err(error) => {
-                self.fetch.active = None;
-                if !matches!(
-                    error,
-                    ModelDownloadError::Download(DownloadError::Cancelled)
-                ) {
-                    let message = match &error {
-                        ModelDownloadError::Download(e) if e.is_refused() => {
-                            if self.net.has_token() {
-                                tr(
-                                    "Hugging Face refused the download. Accept the model's terms \
-                                     on its page on huggingface.co while signed in, then try \
-                                     again.",
-                                )
-                                .to_owned()
-                            } else {
-                                tr("Hugging Face refused the download: this model needs an \
-                                    account. Add a token in Settings > Network.")
-                                .to_owned()
-                            }
+                let message = match &error {
+                    ModelDownloadError::Download(e) if e.is_refused() => {
+                        if self.net.has_token() {
+                            tr(
+                                "Hugging Face refused the download. Accept the model's terms on \
+                                 its page on huggingface.co while signed in, then try again.",
+                            )
+                            .to_owned()
+                        } else {
+                            tr(
+                                "Hugging Face refused the download: this model needs an account. \
+                                 Add a token in Settings > Network.",
+                            )
+                            .to_owned()
                         }
-                        _ => format!("{}.", format::sentence(&error.to_string())),
-                    };
-                    self.fetch.failed = Some((wanted, message.into()));
+                    }
+                    _ => format!("{}.", format::sentence(&error.to_string())),
+                };
+                self.fetch.stopped(State::Failed(message.into()));
+                if stops_all(&error) {
+                    self.fetch.pause_waiting();
                 }
-                cx.notify();
+                self.next_download(cx);
                 return;
             }
         };
@@ -224,72 +311,96 @@ impl Shell {
                 Err(e) => (Err(e.to_string()), None),
             };
             let _ = this.update(cx, |this, cx| {
-                this.fetch.active = None;
                 match added {
-                    Ok(Added::New(model)) => {
-                        let id = model.id;
-                        this.add_row(model, projector, cx);
-                        this.use_model_for_new_chat(id, cx);
+                    Ok(added) => {
+                        let first = !this.has_models();
+                        let alone = this.fetch.arrived();
+                        let id = match added {
+                            Added::New(model) => {
+                                let id = model.id;
+                                this.add_row(model, projector, cx);
+                                id
+                            }
+                            Added::AlreadyListed(model) => model.id,
+                        };
+                        // With several in the queue the user is likely doing something else by
+                        // now, and is not taken away from it each time one arrives.
+                        if first || alone {
+                            this.use_model_for_new_chat(id, cx);
+                        }
                     }
-                    Ok(Added::AlreadyListed(model)) => this.use_model_for_new_chat(model.id, cx),
                     Err(error) => {
-                        this.fetch.failed = Some((
-                            wanted,
-                            tr!(
-                                "The model was downloaded but could not be added to the list: \
-                                 {error}.",
-                                error = format::sentence(&error)
-                            )
-                            .into(),
-                        ));
+                        let message = tr!(
+                            "The model was downloaded but could not be added to the list: \
+                             {error}.",
+                            error = format::sentence(&error)
+                        );
+                        this.fetch.stopped(State::Failed(message.into()));
                     }
                 }
-                cx.notify();
+                this.next_download(cx);
             });
         })
         .detach();
     }
 
-    /// The download in progress, for the status bar.
-    pub(crate) fn download_status(&self) -> Option<SharedString> {
-        let active = self.fetch.active.as_ref()?;
-        let percent = self.download_percent()?;
-        Some(
-            tr!(
-                "Downloading {name}: {percent}%",
-                name = active.wanted.name(),
-                percent
-            )
-            .into(),
-        )
-    }
-
+    /// How much of the queue has arrived, for the taskbar button.
     pub(crate) fn download_percent(&self) -> Option<u8> {
-        let p = self.fetch.active.as_ref()?.progress;
-        let percent = p.done.saturating_mul(100).checked_div(p.total);
-        Some(percent.unwrap_or(0).min(100) as u8)
+        self.fetch.percent()
     }
 
-    /// Stops the download; what arrived stays, to resume or to delete.
-    fn pause_download(&mut self, cx: &mut Context<Self>) {
+    /// Stops the download of `wanted`, or keeps it from starting; what arrived stays, to
+    /// resume or to delete.
+    fn pause_download(&mut self, wanted: &Wanted, cx: &mut Context<Self>) {
+        if let Some(active) = self.fetch.active(wanted) {
+            // The rest follows when the download has stopped.
+            active.cancel.cancel();
+        } else if self.fetch.state(wanted) == Some(&State::Waiting) {
+            self.fetch.set(wanted, State::Paused);
+        }
+        cx.notify();
+    }
+
+    fn pause_all(&mut self, cx: &mut Context<Self>) {
+        self.fetch.pause_waiting();
         if let Some(active) = &self.fetch.active {
             active.cancel.cancel();
-            cx.notify();
+        }
+        cx.notify();
+    }
+
+    fn resume_all(&mut self, cx: &mut Context<Self>) {
+        if !self.moving.running() {
+            self.fetch.resume_stopped();
+            self.next_download(cx);
         }
     }
 
-    /// Deletes what an unfinished download left.
+    /// Takes `wanted` out of the queue and deletes what arrived of it.
     fn discard(&mut self, wanted: Wanted, cx: &mut Context<Self>) {
-        if self
-            .fetch
-            .active
-            .as_ref()
-            .is_some_and(|a| a.wanted == wanted)
-        {
+        if self.fetch.active(&wanted).is_some() {
+            if let Some(active) = self.fetch.active.as_mut().filter(|a| !a.adding) {
+                active.discard = true;
+                active.cancel.cancel();
+            }
             return;
         }
+        if self.fetch.state(&wanted) == Some(&State::Removing) {
+            return;
+        }
+        // A file another model in the queue needs too stays for that one, and so does a model
+        // that is in the list.
+        let listed = wanted
+            .first()
+            .is_some_and(|f| self.source_listed(&f).is_some());
+        let shared: Vec<Source> = self.fetch.others(&wanted).flat_map(Wanted::files).collect();
+        let unused = |f: &Source| !listed && !shared.iter().any(|s| same_file(s, f));
+        let projector = wanted.projector().filter(unused);
+        let mut files = wanted.model();
+        files.retain(unused);
+        self.fetch.set(&wanted, State::Removing);
+        cx.notify();
         let layout = self.layout.clone();
-        let (projector, files) = (wanted.projector(), wanted.model());
         let removed = cx.background_executor().spawn(async move {
             // A whole projector stays: another model in the folder may use it.
             if let Some(projector) = &projector {
@@ -300,16 +411,29 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = removed.await;
             let _ = this.update(cx, |this, cx| {
-                if let Err(error) = result {
-                    this.fetch.failed = Some((
-                        wanted,
-                        tr!("The partial download could not be deleted: {error}.", error).into(),
-                    ));
+                match result {
+                    Ok(()) => this.fetch.remove(&wanted),
+                    Err(error) => {
+                        let message =
+                            tr!("The partial download could not be deleted: {error}.", error);
+                        this.fetch.set(&wanted, State::Failed(message.into()));
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Whether the model being downloaded needs `file` of the models folder.
+    pub(crate) fn download_needs(&self, file: &std::path::Path) -> bool {
+        let file = file.to_string_lossy().to_lowercase();
+        self.fetch.active.as_ref().is_some_and(|a| {
+            a.wanted
+                .files()
+                .iter()
+                .any(|f| file.ends_with(&path_in_models(f).to_lowercase()))
+        })
     }
 
     /// The pick to suggest first: the largest that runs well and leaves most of the memory
@@ -492,7 +616,9 @@ impl Shell {
         key: u64,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
-        let (_, message) = self.fetch.failed.as_ref().filter(|(w, _)| w == wanted)?;
+        let Some(State::Failed(message)) = self.fetch.state(wanted) else {
+            return None;
+        };
         Some(
             div()
                 .flex()
@@ -510,8 +636,8 @@ impl Shell {
         )
     }
 
-    /// What a model file offers: its download in progress with Pause, Start a
-    /// chat once it is listed, or Download. `key` tells the buttons of one file from
+    /// What a model file offers: its download in progress with Pause, its place in the queue,
+    /// Start a chat once it is listed, or Download. `key` tells the buttons of one file from
     /// another's.
     pub(crate) fn download_action(
         &self,
@@ -524,8 +650,8 @@ impl Shell {
         let Some(first) = wanted.first() else {
             return div().into_any_element();
         };
-        let active = self.fetch.active.as_ref().filter(|a| a.wanted == *wanted);
-        if let Some(active) = active {
+        if let Some(active) = self.fetch.active(wanted) {
+            let pause = wanted.clone();
             let p = active.progress;
             let share = if p.total == 0 {
                 0.
@@ -573,7 +699,9 @@ impl Shell {
                                     None,
                                     tr("Pause"),
                                     t,
-                                    cx.listener(|this, _, _, cx| this.pause_download(cx)),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.pause_download(&pause, cx)
+                                    }),
                                 )
                                 .tooltip(tooltip(
                                     tr("Keeps what arrived. It can be resumed or deleted after."),
@@ -594,41 +722,57 @@ impl Shell {
             )
             .into_any_element();
         }
-        let here = |f: &Source| self.layout.model_downloaded(f);
-        // A whole projector may be another model's; alone it is no download to resume.
-        let partial_projector = wanted
-            .projector()
-            .filter(|p| !self.layout.model_here(p))
-            .map_or(0, |p| here(&p));
-        let have = partial_projector + wanted.model().iter().map(here).sum::<u64>();
+        if self.fetch.state(wanted) == Some(&State::Waiting) {
+            let out = wanted.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.text_muted)
+                        .child(self.queue_place(wanted)),
+                )
+                .child(text_button(
+                    ("download-unqueue", key),
+                    Some("x"),
+                    tr("Take out of the queue"),
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        this.fetch.remove(&out);
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element();
+        }
+        let have = self.arrived_of(wanted);
         let resumes = have > 0;
-        let size = wanted.files().iter().map(|f| f.size).sum();
+        let size = wanted.size();
         let label = if resumes {
             tr!("Resume download ({size})", size = format::bytes(size))
         } else {
             tr!("Download {size}", size = format::bytes(size))
         };
         let start = wanted.clone();
-        let download = if self.fetch.active.is_some() {
-            unavailable(
-                ("download-start", key),
-                label,
-                tr("Another model is downloading. One at a time."),
-                t,
-            )
-        } else {
-            button(
-                ("download-start", key),
-                label,
-                if primary {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-                t,
-                cx.listener(move |this, _, _, cx| this.start_download(start.clone(), cx)),
-            )
-        };
+        let download = button(
+            ("download-start", key),
+            label,
+            if primary {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+            t,
+            cx.listener(move |this, _, _, cx| this.start_download(start.clone(), cx)),
+        )
+        .when(self.downloading(), |d| {
+            d.tooltip(tooltip(
+                tr("Another model is downloading. This one goes into the queue."),
+                *t,
+            ))
+        });
         let discard = wanted.clone();
         div()
             .flex()
@@ -646,5 +790,69 @@ impl Shell {
                 ))
             })
             .into_any_element()
+    }
+
+    /// What an unfinished download of `wanted` left.
+    fn arrived_of(&self, wanted: &Wanted) -> u64 {
+        let here = |f: &Source| self.layout.model_downloaded(f);
+        // A whole projector may be another model's; alone it is no download to resume.
+        let partial_projector = wanted
+            .projector()
+            .filter(|p| !self.layout.model_here(p))
+            .map_or(0, |p| here(&p));
+        partial_projector + wanted.model().iter().map(here).sum::<u64>()
+    }
+
+    fn queue_place(&self, wanted: &Wanted) -> SharedString {
+        count!(
+            self.fetch.ahead_of(wanted),
+            "Waits for 1 download",
+            "Waits for {n} downloads"
+        )
+        .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_would_fail_every_download_stops_the_queue() {
+        let net = |e| ModelDownloadError::Download(e);
+        assert!(stops_all(&net(DownloadError::Offline)));
+        assert!(stops_all(&net(DownloadError::Interrupted)));
+        assert!(stops_all(&ModelDownloadError::Disk(
+            std::io::ErrorKind::StorageFull.into()
+        )));
+        assert!(!stops_all(&net(DownloadError::Damaged)));
+        assert!(!stops_all(&net(DownloadError::Http {
+            host: "huggingface.co".into(),
+            status: 403
+        })));
+        // A smaller one may still fit.
+        assert!(!stops_all(&ModelDownloadError::NoSpace {
+            needed: 2,
+            free: 1
+        }));
+    }
+
+    #[test]
+    fn a_file_is_the_same_whatever_its_commit() {
+        let a = PICKS[0].source();
+        let newer = Source {
+            revision: "f".repeat(40),
+            size: 1,
+            ..a.clone()
+        };
+        assert!(same_file(&a, &newer));
+        assert!(!same_file(&a, &PICKS[1].source()));
+        assert_eq!(
+            path_in_models(&Source {
+                path: "Q4/m.gguf".into(),
+                ..a
+            }),
+            r"models\Qwen\Qwen3-0.6B-GGUF\Q4\m.gguf"
+        );
     }
 }

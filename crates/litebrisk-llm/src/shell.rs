@@ -21,7 +21,7 @@ use crate::hf_account::HfAccount;
 use crate::icons::icon;
 use crate::local_api::LocalApi;
 use crate::models_page::ModelList;
-use crate::picks::Fetch;
+use crate::picks::Queue;
 use crate::report_page::Report;
 use crate::runtime_page::RuntimeState;
 use crate::scrollbar::scroll_area;
@@ -130,7 +130,7 @@ pub(crate) struct Shell {
     pub(crate) chat_search: ChatSearch,
     pub(crate) hf: HfAccount,
     pub(crate) attached: crate::attachments::Attached,
-    pub(crate) fetch: Fetch,
+    pub(crate) fetch: Queue,
     pub(crate) updates: Updates,
     pub(crate) api: LocalApi,
     pub(crate) report: Report,
@@ -164,6 +164,8 @@ pub(crate) enum Popup {
     Chat,
     /// The order of the search results.
     Sort,
+    /// The download queue.
+    Downloads,
 }
 
 impl Shell {
@@ -230,7 +232,7 @@ impl Shell {
             chat_search,
             hf,
             attached: Default::default(),
-            fetch: Fetch::default(),
+            fetch: Queue::default(),
             updates: Updates::new(),
             api,
             report: Report::default(),
@@ -551,7 +553,7 @@ impl Shell {
     fn status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = &self.theme;
         let runtime = self.runtime_status();
-        let download = self.download_status();
+        let download = self.download_status(cx);
         let update = self.update_status(cx);
         if runtime.is_none() && download.is_none() && update.is_none() {
             return None;
@@ -864,7 +866,8 @@ impl Render for Shell {
                 if in_search && this.clear_chat_search(cx) {
                     return;
                 }
-                if !this.side_escape(cx)
+                if !this.close_queue(cx)
+                    && !this.side_escape(cx)
                     && !this.cancel_rename(cx)
                     && !this.close_project_menu(window, cx)
                     && !this.discover_escape(cx)
