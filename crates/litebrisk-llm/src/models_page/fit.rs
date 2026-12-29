@@ -212,14 +212,19 @@ impl Shell {
                 },
                 _,
             ) => {
-                return Some(fit_summary(
-                    ("model-fit", row.model.id as u64),
-                    estimate,
-                    *memory,
-                    assessment,
-                    self.model_speed(row.model.id),
-                    t,
-                ));
+                return Some(
+                    fit_summary(
+                        ("model-fit", row.model.id as u64),
+                        estimate,
+                        *memory,
+                        assessment,
+                        self.model_speed(row.model.id),
+                        t,
+                    )
+                    .when_some(tight_now(assessment), |d, advice| {
+                        d.child(small(t.text_muted, advice))
+                    }),
+                );
             }
         };
         Some(verdict_line(label, color, reason, t))
@@ -299,15 +304,23 @@ fn verdict_line(label: &'static str, color: Hsla, reason: SharedString, t: &Them
         .child(small(t.text_muted, reason))
 }
 
+/// Memory is short at this moment. It matters for a model that is about to be loaded, not
+/// for one still to be downloaded.
+fn tight_now(a: &Assessment) -> Option<String> {
+    match a.reason {
+        Reason::TightNow { available, .. } => Some(tr!(
+            "Only {free} free now: close other programs before you load it.",
+            free = format::bytes(available)
+        )),
+        _ => None,
+    }
+}
+
 /// What to do, or what it costs, when it is not simply "fits"; nothing when it is.
 fn advice(a: &Assessment) -> Option<String> {
     let b = format::bytes;
     match a.reason {
-        Reason::Fits { .. } | Reason::OnGpu { .. } => None,
-        Reason::TightNow { available, .. } => Some(tr!(
-            "Only {free} free now: close other programs before you load it.",
-            free = b(available)
-        )),
+        Reason::Fits { .. } | Reason::OnGpu { .. } | Reason::TightNow { .. } => None,
         Reason::Split => Some(tr("Part of it runs on the processor, which is slower.").to_owned()),
         Reason::ShortContext { context } => Some(tr!(
             "Fits with a {context}-token context, so it keeps less of the chat in mind.",

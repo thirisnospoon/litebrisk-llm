@@ -1719,8 +1719,11 @@ impl Shell {
         self.chats.current.is_none() && self.without_models()
     }
 
+    /// Nothing can answer: no model file that is still in place, and no server's model.
     fn without_models(&self) -> bool {
-        !self.has_models() && (self.models_loaded() || self.downloading())
+        self.usable_models().next().is_none()
+            && self.remotes.models.is_empty()
+            && (self.models_loaded() || self.downloading())
     }
 
     pub(crate) fn chats_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3019,8 +3022,10 @@ impl Shell {
             )),
             None => self.chat_model().map(model_hint),
         };
+        // In a narrow window the model's name is cut, so that the send button stays inside.
         let picker = div()
             .relative()
+            .min_w_0()
             .child(
                 text_button(
                     "pick-model",
@@ -3030,10 +3035,18 @@ impl Shell {
                         "box"
                     }),
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .child(model_name)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(model_name),
+                        )
                         .child(icon("chevron-down", 12., t.text_muted)),
                     &t,
                     cx.listener(|this, e, window, cx| {
@@ -3045,6 +3058,8 @@ impl Shell {
                         }
                     }),
                 )
+                .flex_shrink()
+                .min_w_0()
                 .text_color(t.text)
                 .when(busy, |b| b.opacity(0.6))
                 .when_some(hint.filter(|_| !self.chats.picking_model), |b, hint| {
@@ -3055,6 +3070,7 @@ impl Shell {
         let thinking = self.chat_model().and_then(|m| m.new.thinking);
         let answer = div()
             .relative()
+            .flex_none()
             .child(
                 text_button(
                     "answer-options",

@@ -864,7 +864,7 @@ pub(super) const PHRASES: super::Table = &[
         "Runs on {server}. Messages in this chat are sent to {host}.",
         "Работает на {server}. Сообщения этого чата отправляются на {host}.",
     ),
-    ("Runtimes", "Среда выполнения"),
+    ("Runs the models.", "На ней работают модели."),
     ("Same as app ({value})", "Как в приложении ({value})"),
     ("Save", "Сохранить"),
     ("Save as Markdown…", "Сохранить как Markdown…"),
@@ -1033,6 +1033,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "The file dialog could not open: {error}.",
         "Не удалось открыть окно выбора файла: {error}.",
+    ),
+    (
+        "The file of {model} was moved, deleted or replaced, so it cannot answer.",
+        "Файл модели {model} перемещён, удалён или заменён, поэтому она не может отвечать.",
     ),
     (
         "The folder was copied, but Litebrisk LLM could not start again ({e}). Close it and start it again to finish the move.",
@@ -1477,10 +1481,6 @@ pub(super) const PHRASES: super::Table = &[
     (
         "llama.cpp's last log lines are included, with file paths and your user name taken out.",
         "Приложены последние строки журнала llama.cpp, без путей к файлам и вашего имени пользователя.",
-    ),
-    (
-        "llama.cpp, which runs the models.",
-        "llama.cpp, на ней работают модели.",
     ),
     ("low thinking", "думает мало"),
     ("medium thinking", "думает средне"),

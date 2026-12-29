@@ -96,15 +96,20 @@ struct Active {
 }
 
 impl Shell {
-    /// The listed model downloaded from `source`, if any.
+    /// The listed model downloaded from `source`, if any and its file is still in place.
     pub(crate) fn source_listed(&self, source: &Source) -> Option<i64> {
+        // The stored path is canonical, so the data folder part of it may be spelled
+        // differently, and Windows ignores case.
         let tail = format!(
             r"models\{}\{}\{}",
             source.author,
             source.repo,
             source.path.replace('/', r"\")
-        );
-        self.model_ending_with(&tail).map(|m| m.id)
+        )
+        .to_lowercase();
+        self.usable_models()
+            .find(|m| m.new.path.to_lowercase().ends_with(&tail))
+            .map(|m| m.id)
     }
 
     pub(crate) fn downloading(&self) -> bool {
@@ -231,7 +236,11 @@ impl Shell {
                         this.add_row(model, projector, cx);
                         this.use_model_for_new_chat(id, cx);
                     }
-                    Ok(Added::AlreadyListed(model)) => this.use_model_for_new_chat(model.id, cx),
+                    Ok(Added::AlreadyListed(model)) => {
+                        let id = model.id;
+                        this.refresh_row(model, projector, cx);
+                        this.use_model_for_new_chat(id, cx);
+                    }
                     Err(error) => {
                         this.fetch.failed = Some((
                             wanted,
@@ -361,6 +370,7 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Pick a model to start")),
             )
+            .children(self.lost_note(cx))
             .child(div().text_color(t.text_muted).child(tr(
                 "Models run on this computer, offline. Nothing you type leaves it. You can add \
                  or remove models later.",
@@ -415,6 +425,30 @@ impl Shell {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Why there is nothing to chat with although models are listed.
+    fn lost_note(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let t = self.theme;
+        let lost = self.lost_models().next()?;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(div().w_full().text_color(t.warning).child(tr!(
+                    "The file of {model} was moved, deleted or replaced, so it cannot answer.",
+                    model = lost.display_name()
+                )))
+                .child(button(
+                    "picks-lost",
+                    tr("Open My models"),
+                    ButtonKind::Secondary,
+                    &t,
+                    cx.listener(|this, _, _, cx| this.show_models(cx)),
+                )),
+        )
     }
 
     pub(crate) fn pick_card(

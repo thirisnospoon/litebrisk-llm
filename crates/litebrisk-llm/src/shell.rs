@@ -872,8 +872,15 @@ impl Render for Shell {
                     this.chat_escape(cx);
                 }
             }))
-            .on_action(|_: &FocusNext, window, _| window.focus_next())
-            .on_action(|_: &FocusPrevious, window, _| window.focus_prev())
+            // Keys bound to an action never reach `capture_key_down`.
+            .on_action(|_: &FocusNext, window, _| {
+                keyboard_in_use(true);
+                window.focus_next();
+            })
+            .on_action(|_: &FocusPrevious, window, _| {
+                keyboard_in_use(true);
+                window.focus_prev();
+            })
             .size_full()
             .flex()
             .flex_col()
@@ -1024,11 +1031,7 @@ fn usage_table(t: &Theme, usage: &store::Usage) -> gpui::Div {
             usage.downloads,
             tr("Go when the download finishes or you delete it."),
         ),
-        row(
-            tr("Runtimes"),
-            usage.runtimes,
-            tr("llama.cpp, which runs the models."),
-        ),
+        row("llama.cpp", usage.runtimes, tr("Runs the models.")),
         row(
             tr("Images in chats"),
             usage.images,

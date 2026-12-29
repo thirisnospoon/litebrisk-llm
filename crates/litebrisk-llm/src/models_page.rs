@@ -291,9 +291,16 @@ impl Shell {
                     this.models.importing -= 1;
                     match outcome {
                         Ok((Added::New(model), projector)) => this.add_row(model, projector, cx),
-                        Ok((Added::AlreadyListed(model), _)) => this.models.messages.push(
-                            tr!("{name} is already in the list.", name = model.new.name).into(),
-                        ),
+                        Ok((Added::AlreadyListed(model), projector)) => {
+                            if this.usable_models().any(|m| *m == model) {
+                                this.models.messages.push(
+                                    tr!("{name} is already in the list.", name = model.new.name)
+                                        .into(),
+                                );
+                            } else {
+                                this.refresh_row(model, projector, cx);
+                            }
+                        }
                         Err(message) => this.models.messages.push(message.into()),
                     }
                     cx.notify();
@@ -330,6 +337,17 @@ impl Shell {
             self.replan(cx);
         }
         self.estimate_next(cx);
+    }
+
+    /// Shows a listed model whose file was found again, or found replaced, as it is now.
+    pub(crate) fn refresh_row(
+        &mut self,
+        model: Model,
+        projector: Option<Projector>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_row(model.id, cx);
+        self.add_row(model, projector, cx);
     }
 
     /// Whether another listed model has `model`'s tokenizer, so that one may help the
@@ -394,17 +412,6 @@ impl Shell {
         self.listed_model(pick.id)
     }
 
-    /// The listed model whose path ends with `tail`, ignoring case as Windows does. The
-    /// stored path is canonical, so the data folder part of it may be spelled differently.
-    pub(crate) fn model_ending_with(&self, tail: &str) -> Option<&Model> {
-        let tail = tail.to_lowercase();
-        self.models
-            .rows
-            .iter()
-            .find(|r| r.model.new.path.to_lowercase().ends_with(&tail))
-            .map(|r| &r.model)
-    }
-
     /// Whether a listed model was downloaded from the repository `author/repo`.
     pub(crate) fn repo_listed(&self, author: &str, repo: &str) -> bool {
         let part = format!(r"\models\{author}\{repo}\").to_lowercase();
@@ -453,8 +460,13 @@ impl Shell {
             .map(|r| &r.model)
     }
 
-    pub(crate) fn has_models(&self) -> bool {
-        !self.models.rows.is_empty()
+    /// The listed models that cannot run because their file is gone or was replaced.
+    pub(crate) fn lost_models(&self) -> impl Iterator<Item = &Model> {
+        self.models
+            .rows
+            .iter()
+            .filter(|r| r.file != FileState::Present)
+            .map(|r| &r.model)
     }
 
     pub(crate) fn models_loaded(&self) -> bool {
@@ -976,9 +988,10 @@ impl Shell {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(color)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
+                                        // A problem is read whole, with the path in it.
+                                        .when(row.file == FileState::Present, |d| {
+                                            d.overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                        })
                                         .child(text),
                                 )
                             }),

@@ -143,7 +143,37 @@ impl Db {
                     model_row,
                 )
                 .optional()?;
-            if let Some(existing) = existing {
+            if let Some(mut existing) = existing {
+                // The file may have been replaced or downloaded again since. Who owns it does
+                // not change with its contents.
+                let found = NewModel {
+                    path: existing.new.path.clone(),
+                    ownership: existing.new.ownership,
+                    ..model
+                };
+                if found != existing.new {
+                    tx.execute(
+                        "UPDATE models SET size_bytes = ?2, modified_at = ?3, header_bytes = ?4,
+                             name = ?5, architecture = ?6, size_label = ?7, file_type = ?8,
+                             context_length = ?9, thinking = ?10, vocab = ?11
+                         WHERE id = ?1",
+                        params![
+                            existing.id,
+                            found.size_bytes,
+                            found.modified_at,
+                            found.header_bytes,
+                            found.name,
+                            found.architecture,
+                            found.size_label,
+                            found.file_type,
+                            found.context_length,
+                            found.thinking.map(Thinking::as_str),
+                            found.vocab,
+                        ],
+                    )?;
+                    tx.commit()?;
+                    existing.new = found;
+                }
                 return Ok(Added::AlreadyListed(existing));
             }
             tx.execute(
@@ -564,6 +594,41 @@ mod tests {
             panic!("expected the second add to find the first");
         };
         assert_eq!(first.id, again.id);
+    }
+
+    #[test]
+    fn a_replaced_file_added_again_keeps_its_place_and_name() {
+        let dir = TestDir::new();
+        let db = Db::open(&dir.path().join("app.sqlite3")).unwrap();
+        let old = NewModel {
+            ownership: Ownership::Managed,
+            ..new_model("D:\\Models\\q.gguf")
+        };
+        let Added::New(first) = block_on(db.add_model(old.clone())).unwrap() else {
+            panic!("expected a new model");
+        };
+        block_on(db.set_model_label(first.id, "Mine")).unwrap();
+        let replaced = NewModel {
+            path: "d:\\models\\Q.gguf".into(),
+            ownership: Ownership::Imported,
+            size_bytes: old.size_bytes + 1,
+            modified_at: old.modified_at + 60,
+            name: "Another".into(),
+            ..old.clone()
+        };
+        let again = block_on(db.add_model(replaced.clone())).unwrap();
+        let listed = block_on(db.models()).unwrap();
+        assert_eq!(again, Added::AlreadyListed(listed[0].clone()));
+        assert_eq!((listed.len(), listed[0].id), (1, first.id));
+        assert_eq!(listed[0].label.as_deref(), Some("Mine"));
+        assert_eq!(
+            listed[0].new,
+            NewModel {
+                path: old.path,
+                ownership: Ownership::Managed,
+                ..replaced
+            }
+        );
     }
 
     #[test]

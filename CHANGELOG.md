@@ -5,6 +5,19 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+### Fixed
+
+- When the only model's file is gone, a new chat says so and offers models to download. Before,
+  it asked to choose a model with nothing to choose from.
+- A new chat can run on a connected server's model when there are no models on this computer.
+- Models to download no longer say both "Runs well" and "close other programs". Memory that is
+  short right now is mentioned only for models already in My models.
+- A model whose file is gone or was replaced works again after it is downloaded or added once
+  more, and keeps its name, settings and chats.
+- Tab shows which control has the keyboard right after a mouse click too.
+- The send button stays inside the message box in a narrow window.
+- My models shows the whole path of a file that is missing or changed.
+
 ## 0.4.0 - 2026-12-29
 
 ### Added
