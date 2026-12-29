@@ -3,6 +3,7 @@
 
 mod own;
 mod prompts;
+mod removed;
 mod side;
 
 use std::cell::{Cell, RefCell};
@@ -97,10 +98,10 @@ pub(crate) struct Chats {
     answer_menu_open: bool,
     thinking_open: HashSet<i64>,
     problem: Option<SharedString>,
-    confirm_delete: bool,
     renaming: Option<own::Renaming>,
     chat_menu_open: bool,
     side: side::Side,
+    removed: removed::Removed,
     /// Move focus to the message box at the next render, which has the window.
     pub(crate) focus_composer: bool,
     prompts: prompts::Prompts,
@@ -406,6 +407,7 @@ impl Chats {
         view.set_scroll_handler(move |event, _, _| seen.set(event.is_scrolled));
         Self {
             list: Vec::new(),
+            removed: removed::Removed::default(),
             loaded: false,
             current: None,
             messages: Vec::new(),
@@ -426,7 +428,6 @@ impl Chats {
             answer_menu_open: false,
             thinking_open: HashSet::new(),
             problem: None,
-            confirm_delete: false,
             renaming: None,
             chat_menu_open: false,
             side: side::Side::default(),
@@ -557,7 +558,10 @@ impl Shell {
             let result = chats.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(list) => this.chats.list = list,
+                    Ok(mut list) => {
+                        list.retain(|c| !this.chats.removed.holds(c.id));
+                        this.chats.list = list;
+                    }
                     Err(error) => {
                         this.chats.problem =
                             Some(tr!("The chat list could not be read: {error}.", error).into());
@@ -609,7 +613,6 @@ impl Shell {
         let chats = &mut self.chats;
         chats.picking_model = false;
         chats.answer_menu_open = false;
-        chats.confirm_delete = false;
         chats.chat_menu_open = false;
         window.focus(chats.composer.read(cx).focus_handle());
         if chats.current == Some(id) {
@@ -793,7 +796,6 @@ impl Shell {
         chats.messages.clear();
         chats.view.reset(0);
         chats.scrolled_up.set(false);
-        chats.confirm_delete = false;
         chats.chat_menu_open = false;
         chats.picking_model = false;
         chats.instructions_new = None;
@@ -1311,12 +1313,10 @@ impl Shell {
         } else if self.chats.picking_model
             || self.chats.answer_menu_open
             || self.chats.chat_menu_open
-            || self.chats.confirm_delete
         {
             self.chats.picking_model = false;
             self.chats.answer_menu_open = false;
             self.chats.chat_menu_open = false;
-            self.chats.confirm_delete = false;
             self.chats.focus_composer = true;
             cx.notify();
         } else if self.chats.instructions_open {
@@ -1329,7 +1329,7 @@ impl Shell {
         }
     }
 
-    fn stop_reply(&self) {
+    pub(crate) fn stop_reply(&self) {
         if let Some(reply) = &self.chats.reply {
             reply.cancel.cancel();
         }
@@ -1421,7 +1421,6 @@ impl Shell {
         self.chats.editing = None;
         self.chats.problem = None;
         self.chats.longer_context = None;
-        self.chats.confirm_delete = false;
         let cancel = Cancel::new();
         self.chats.reply = Some(Reply {
             chat_id: self.chats.current,
@@ -1676,7 +1675,6 @@ impl Shell {
         chats.messages.clear();
         chats.view.reset(0);
         chats.scrolled_up.set(false);
-        chats.confirm_delete = false;
         chats.picking_model = false;
         chats.model_for_new = Some(id);
         chats.remote_for_new = None;
@@ -1788,16 +1786,7 @@ impl Shell {
         )
         .into_any_element();
         let items = match chats.current {
-            Some(id) => self.chat_items(
-                &[id],
-                Some(instructions_item),
-                |this, _, _, cx| {
-                    this.chats.chat_menu_open = false;
-                    this.chats.confirm_delete = true;
-                    cx.notify();
-                },
-                cx,
-            ),
+            Some(id) => self.chat_items(&[id], Some(instructions_item), cx),
             None => vec![instructions_item],
         };
         let badge = has_instructions.then(|| {
@@ -1809,65 +1798,38 @@ impl Shell {
                 cx.listener(|this, _, window, cx| this.open_instructions(window, cx)),
             )
         });
-        let right: AnyElement = match (chats.current, chats.confirm_delete) {
-            (_, false) => div()
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .children(badge)
-                .child({
-                    let open = chats.chat_menu_open;
-                    unnamed_icon_button(
-                        "chat-menu",
-                        "ellipsis",
-                        &t,
-                        cx.listener(|this, e, window, cx| {
-                            if !this.closed_by(Popup::Chat, e) {
-                                this.chats.chat_menu_open = !this.chats.chat_menu_open;
-                                window.focus(&this.menu_focus);
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .when(!open, |b| b.tooltip(tooltip(tr("Chat options"), t)))
-                })
-                .when(chats.chat_menu_open, |d| {
-                    d.child(popover(
-                        Opens::DownLeftward,
-                        &self.menu_focus,
-                        menu(&t, 232., items),
-                        cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
-                            this.close_popups(e, window, cx)
-                        }),
-                    ))
-                })
-                .into_any_element(),
-            (None, true) => div().into_any_element(),
-            (Some(id), true) => div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(secondary(&t, tr("Delete this chat and its messages?")))
-                .child(button(
-                    "delete-confirm",
-                    tr("Delete"),
-                    ButtonKind::Danger,
+        let right = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .children(badge)
+            .child({
+                let open = chats.chat_menu_open;
+                unnamed_icon_button(
+                    "chat-menu",
+                    "ellipsis",
                     &t,
-                    cx.listener(move |this, _, _, cx| this.delete_chats(vec![id], cx)),
-                ))
-                .child(button(
-                    "delete-cancel",
-                    tr("Keep"),
-                    ButtonKind::Secondary,
-                    &t,
-                    cx.listener(|this, _, _, cx| {
-                        this.chats.confirm_delete = false;
-                        cx.notify();
+                    cx.listener(|this, e, window, cx| {
+                        if !this.closed_by(Popup::Chat, e) {
+                            this.chats.chat_menu_open = !this.chats.chat_menu_open;
+                            window.focus(&this.menu_focus);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .when(!open, |b| b.tooltip(tooltip(tr("Chat options"), t)))
+            })
+            .when(chats.chat_menu_open, |d| {
+                d.child(popover(
+                    Opens::DownLeftward,
+                    &self.menu_focus,
+                    menu(&t, 232., items),
+                    cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                        this.close_popups(e, window, cx)
                     }),
                 ))
-                .into_any_element(),
-        };
+            });
         let bar = div()
             // Taller while a long name is being written.
             .min_h(px(44.))

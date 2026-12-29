@@ -4,9 +4,9 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Styled,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 
 use crate::icons::icon;
@@ -14,11 +14,10 @@ use crate::projects_page::{Age, SideRow};
 use crate::scrollbar::rows_bar;
 use crate::shell::Shell;
 use crate::text::{count, tr};
-use crate::widgets::{ButtonKind, button, context_menu, icon_button, menu, nav_item};
+use crate::theme::Theme;
+use crate::widgets::{context_menu, icon_button, menu, nav_item};
 
 const CHAT_ROW: f32 = 30.;
-/// Longer titles are cut in the question before deleting.
-const ASKED_TITLE: usize = 40;
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -27,8 +26,6 @@ pub(super) struct Side {
     /// Where a Shift click counts from.
     anchor: Option<i64>,
     menu: Option<RowMenu>,
-    /// The chats the user asked to delete and has not confirmed yet.
-    deleting: Vec<i64>,
     scroll: UniformListScrollHandle,
 }
 
@@ -91,7 +88,7 @@ impl Side {
         self.menu = None;
     }
 
-    fn forget(&mut self, gone: &[i64]) {
+    pub(super) fn forget(&mut self, gone: &[i64]) {
         self.picked.retain(|id| !gone.contains(id));
     }
 }
@@ -200,9 +197,9 @@ impl Shell {
                     this.open_row_menu(id, e.position, window, cx)
                 }),
             )
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
-                this.chat_row_key(id, e, window, cx)
-            }))
+            .on_key_down(
+                cx.listener(move |this, e: &KeyDownEvent, _, cx| this.chat_row_key(id, e, cx)),
+            )
             .into_any_element(),
         )
     }
@@ -219,7 +216,6 @@ impl Shell {
             (false, false) => {
                 let side = &mut self.chats.side;
                 side.picked.clear();
-                side.deleting.clear();
                 side.anchor = Some(id);
                 self.show_chats(cx);
                 self.open_chat(id, window, cx);
@@ -230,24 +226,17 @@ impl Shell {
             (true, true) => Pick::AddRange,
         };
         let (open, listed) = (self.open_chat_id(), self.chats_shown());
-        self.chats.side.deleting.clear();
         self.chats.side.pick(id, how, open, &listed);
         cx.notify();
     }
 
-    /// Delete asks to delete the row's chat, or all that are picked; Ctrl+A picks them all.
-    fn chat_row_key(
-        &mut self,
-        id: i64,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Delete deletes the row's chat, or all that are picked; Ctrl+A picks them all.
+    fn chat_row_key(&mut self, id: i64, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         match key.key.as_str() {
             "delete" if !key.modifiers.modified() => {
                 let chats = self.acted_on(id);
-                self.ask_delete(chats, window, cx);
+                self.delete_chats(&chats, cx);
             }
             "a" if key.modifiers.control && key.modifiers.number_of_modifiers() == 1 => {
                 self.chats.side.picked = self.chats_shown().into_iter().collect();
@@ -281,7 +270,6 @@ impl Shell {
         if !side.picked.contains(&id) {
             side.picked.clear();
         }
-        side.deleting.clear();
         side.menu = Some(RowMenu { at, chats });
         window.focus(&self.menu_focus);
         cx.notify();
@@ -290,7 +278,7 @@ impl Shell {
     /// The menu under the right mouse button, while it is open.
     pub(crate) fn row_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.chats.side.menu.as_ref()?;
-        let items = self.chat_items(&open.chats, None, Self::ask_delete, cx);
+        let items = self.chat_items(&open.chats, None, cx);
         Some(
             context_menu(
                 open.at,
@@ -305,94 +293,17 @@ impl Shell {
         )
     }
 
-    fn ask_delete(&mut self, chats: Vec<i64>, window: &mut Window, cx: &mut Context<Self>) {
-        let side = &mut self.chats.side;
-        side.close_menu();
-        side.deleting = chats;
-        // Enter confirms and Esc keeps them.
-        window.focus(&self.menu_focus);
-        cx.notify();
-    }
-
-    fn delete_asked(&mut self, cx: &mut Context<Self>) {
-        let chats = std::mem::take(&mut self.chats.side.deleting);
-        self.chats.focus_composer = true;
-        self.delete_chats(chats, cx);
-    }
-
-    /// Under the list while chats are picked or about to be deleted.
+    /// Under the list while chats are picked.
     pub(crate) fn side_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.theme;
         let side = &self.chats.side;
-        let strip = div()
-            .flex_none()
-            .my(px(4.))
-            .px(px(8.))
-            .py(px(6.))
-            .rounded(px(6.))
-            .bg(t.bg)
-            .border_1()
-            .border_color(t.divider)
-            .text_size(px(13.));
-        if let Some(first) = side.deleting.first() {
-            let title = self.chats.list.iter().find(|c| c.id == *first);
-            let question = if side.deleting.len() == 1 {
-                tr!(
-                    "Delete \u{201c}{title}\u{201d} and its messages?",
-                    title = short(title.map_or("", |c| &c.title))
-                )
-            } else {
-                count!(
-                    side.deleting.len(),
-                    "Delete this chat and its messages?",
-                    "Delete {n} chats and their messages?"
-                )
-            };
-            return Some(
-                strip
-                    .track_focus(&self.menu_focus)
-                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                        // On one of the buttons Enter is for the button.
-                        if e.keystroke.key == "enter" && this.menu_focus.is_focused(window) {
-                            this.delete_asked(cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(question)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(button(
-                                "picked-delete-confirm",
-                                tr("Delete"),
-                                ButtonKind::Danger,
-                                &t,
-                                cx.listener(|this, _, _, cx| this.delete_asked(cx)),
-                            ))
-                            .child(button(
-                                "picked-delete-cancel",
-                                tr("Keep"),
-                                ButtonKind::Secondary,
-                                &t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.side_escape(cx);
-                                }),
-                            )),
-                    )
-                    .into_any_element(),
-            );
-        }
         let picked = side.picked_of(&self.chats_shown());
         if picked.is_empty() {
             return None;
         }
         let label = count!(picked.len(), "1 chat selected", "{n} chats selected");
         Some(
-            strip
+            strip(&t)
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -402,9 +313,7 @@ impl Shell {
                     "trash-2",
                     tr("Delete"),
                     &t,
-                    cx.listener(move |this, _, window, cx| {
-                        this.ask_delete(picked.clone(), window, cx)
-                    }),
+                    cx.listener(move |this, _, _, cx| this.delete_chats(&picked, cx)),
                 ))
                 .child(icon_button(
                     "picked-clear",
@@ -419,14 +328,11 @@ impl Shell {
         )
     }
 
-    /// Esc closes the menu, then the question, then clears the selection. Returns whether
+    /// Esc closes the menu, then clears the selection. Returns whether
     /// there was one of them.
     pub(crate) fn side_escape(&mut self, cx: &mut Context<Self>) -> bool {
         let side = &mut self.chats.side;
         let had = if side.menu.take().is_some() {
-            true
-        } else if !side.deleting.is_empty() {
-            side.deleting.clear();
             true
         } else {
             let some = !side.picked.is_empty();
@@ -439,55 +345,20 @@ impl Shell {
         }
         had
     }
-
-    pub(super) fn delete_chats(&mut self, ids: Vec<i64>, cx: &mut Context<Self>) {
-        if let Some(reply) = &self.chats.reply
-            && reply.chat_id.is_some_and(|id| ids.contains(&id))
-        {
-            reply.cancel.cancel();
-        }
-        if self.chats.current.is_some_and(|id| ids.contains(&id)) {
-            self.clear_chat(cx);
-            self.chats.focus_composer = true;
-        }
-        let deleted = self.db.delete_chats(ids.clone());
-        cx.spawn(async move |this, cx| {
-            let result = deleted.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.chats.list.retain(|c| !ids.contains(&c.id));
-                        this.chats.side.forget(&ids);
-                        this.chat_search.forget(&ids);
-                        this.sweep_images(false, cx);
-                        this.forget_readings(move |chat, _| ids.contains(&chat), cx);
-                    }
-                    Err(error) => {
-                        this.chats.problem = Some(
-                            if ids.len() == 1 {
-                                tr!("The chat could not be deleted: {error}.", error)
-                            } else {
-                                tr!("The chats could not be deleted: {error}.", error)
-                            }
-                            .into(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
 }
 
-fn short(title: &str) -> String {
-    let mut cut: String = title.chars().take(ASKED_TITLE).collect();
-    if cut.len() < title.len() {
-        cut.truncate(cut.trim_end().len());
-        cut.push('\u{2026}');
-    }
-    cut
+/// A line of its own under the list.
+pub(super) fn strip(t: &Theme) -> Div {
+    div()
+        .flex_none()
+        .my(px(4.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .bg(t.bg)
+        .border_1()
+        .border_color(t.divider)
+        .text_size(px(13.))
 }
 
 #[cfg(test)]
@@ -544,12 +415,5 @@ mod tests {
         assert_eq!(picked(&side), [1]);
         side.forget(&[1]);
         assert!(picked(&side).is_empty());
-    }
-
-    #[test]
-    fn long_titles_are_cut_between_characters() {
-        assert_eq!(short("Аренда"), "Аренда");
-        let cut = short(&"ж".repeat(60));
-        assert_eq!(cut.chars().count(), ASKED_TITLE + 1);
     }
 }

@@ -134,7 +134,10 @@ impl Shell {
                     return;
                 }
                 this.chat_search.results = match result {
-                    Ok(found) => Results::Found(found),
+                    Ok(mut found) => {
+                        found.retain(|f| !this.chat_removed(f.chat_id));
+                        Results::Found(found)
+                    }
                     Err(error) => Results::Failed(tr!("Search failed: {error}.", error).into()),
                 };
                 cx.notify();
@@ -142,6 +145,14 @@ impl Shell {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Runs the search on screen once more, after chats came back.
+    pub(crate) fn search_chats_again(&mut self, cx: &mut Context<Self>) {
+        if self.chat_search.active() {
+            self.chat_search.results = Results::None;
+            self.run_chat_search(cx);
+        }
     }
 
     /// The field above the chats in the side panel.

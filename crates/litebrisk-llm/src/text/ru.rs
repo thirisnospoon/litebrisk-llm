@@ -287,10 +287,6 @@ pub(super) const PHRASES: super::Table = &[
         "Ненужные удаляются в разделе «Мои модели».",
     ),
     ("Delete the {size} downloaded", "Удалить скачанное ({size})"),
-    (
-        "Delete this chat and its messages?",
-        "Удалить этот чат и его сообщения?",
-    ),
     ("Delete this project?", "Удалить этот проект?"),
     (
         "Delete this project? Its {n} chats stay, outside any project.",
@@ -300,15 +296,7 @@ pub(super) const PHRASES: super::Table = &[
         "Delete {n} chats",
         "Удалить {n} чат|Удалить {n} чата|Удалить {n} чатов",
     ),
-    (
-        "Delete {n} chats and their messages?",
-        "Удалить {n} чат и его сообщения?|Удалить {n} чата и их сообщения?|Удалить {n} чатов и их сообщения?",
-    ),
     ("Delete {size}?", "Удалить {size}?"),
-    (
-        "Delete “{title}” and its messages?",
-        "Удалить «{title}» и его сообщения?",
-    ),
     ("Details", "Подробнее"),
     ("Discover", "Каталог"),
     (
@@ -1367,6 +1355,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Turn CUDA off", "Выключить CUDA"),
     ("Turn on the local API", "Включить локальный API"),
     ("Uncensored", "Без цензуры"),
+    ("Undo", "Вернуть"),
     ("Unfinished downloads", "Незаконченные загрузки"),
     ("Unpacking llama.cpp…", "Распаковываем llama.cpp…"),
     ("Unpin", "Открепить"),
@@ -1684,6 +1673,10 @@ pub(super) const PHRASES: super::Table = &[
         "{name}: страниц-картинок {missing} из {pages}, что на них написано, модель не увидит.",
     ),
     ("{n} bytes", "{n} байт|{n} байта|{n} байт"),
+    (
+        "{n} chats deleted",
+        "{n} чат удалён|{n} чата удалено|{n} чатов удалено",
+    ),
     (
         "{n} chats selected",
         "Выбран {n} чат|Выбрано {n} чата|Выбрано {n} чатов",

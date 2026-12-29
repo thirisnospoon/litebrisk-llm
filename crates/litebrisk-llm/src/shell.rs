@@ -253,6 +253,7 @@ impl Shell {
             _focus_lost: cx.on_focus_lost(window, Self::focus_lost),
             _lock: lock,
         };
+        cx.on_release(|this, cx| this.delete_at_close(cx)).detach();
         shell.apply_theme(window, cx);
         // The app opens on Chats, ready to type.
         window.focus(shell.chats.composer.read(cx).focus_handle());
@@ -534,6 +535,7 @@ impl Shell {
                 }
             })
             .children(self.side_actions(cx))
+            .children(self.undo_bar(cx))
             .children(self.row_menu(cx))
             .child(nav_item(
                 "nav-settings",

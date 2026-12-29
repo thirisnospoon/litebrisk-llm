@@ -162,6 +162,7 @@ impl Shell {
         };
         // Nothing may read from or write to the folder while it is copied: the model and
         // the local API stop, and the window shows only the move.
+        self.finish_deletions(cx);
         self.stop_measuring();
         self.stop_server(cx);
         self.stop_api_for_move();

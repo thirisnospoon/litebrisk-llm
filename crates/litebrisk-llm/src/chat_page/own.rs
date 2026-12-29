@@ -84,7 +84,6 @@ impl Shell {
         &self,
         chats: &[i64],
         instructions: Option<AnyElement>,
-        delete: fn(&mut Shell, Vec<i64>, &mut Window, &mut Context<Shell>),
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.theme;
@@ -159,7 +158,7 @@ impl Shell {
                 Some("trash-2"),
                 label,
                 &t,
-                cx.listener(move |this, _, window, cx| delete(this, ids.clone(), window, cx)),
+                cx.listener(move |this, _, _, cx| this.delete_chats(&ids, cx)),
             )
             .into_any_element(),
         );
