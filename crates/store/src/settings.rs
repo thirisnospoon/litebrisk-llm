@@ -138,6 +138,9 @@ pub struct Settings {
     /// Also serve the keyless compatible API on port 11434 (ADR 0017). Off until the user
     /// turns it on.
     pub compat_api: bool,
+    /// Tell the user when a long reply is done and another program is in front (ADR 0029).
+    /// Off until the user turns it on.
+    pub notify_replies: bool,
     /// How Discover was last set.
     pub discover: DiscoverView,
     /// The Hugging Face account the saved token belongs to, for showing it without asking
@@ -323,6 +326,7 @@ mod tests {
         let settings = Settings::load(&path).unwrap().settings;
         assert_eq!(settings.appearance, Appearance::System);
         assert!(!settings.work_offline);
+        assert!(!settings.notify_replies);
         assert_eq!(settings.run_on, RunOn::Auto);
         assert_eq!(settings.memory_limit_gb, None);
         assert_eq!(settings.context_tokens, None);

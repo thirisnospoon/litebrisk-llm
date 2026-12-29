@@ -22,6 +22,7 @@ pub mod disk;
 pub mod gpu;
 pub mod install;
 pub mod job;
+pub mod listener;
 pub mod memory;
 pub mod process;
 pub mod secret;

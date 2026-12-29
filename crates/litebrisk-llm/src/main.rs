@@ -16,6 +16,7 @@ mod markdown_view;
 mod model_settings;
 mod models_page;
 mod motion;
+mod outside;
 mod picks;
 mod projects_page;
 mod readings;

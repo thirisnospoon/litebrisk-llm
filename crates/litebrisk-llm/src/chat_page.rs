@@ -38,6 +38,7 @@ use crate::icons::icon;
 use crate::markdown_view::{self, Heights, ReplyText, Strip};
 use crate::model_settings::CONTEXTS;
 use crate::models_page::FALLBACK_CONTEXT;
+use crate::outside::Ended;
 use crate::projects_page::combined_instructions;
 use crate::runtime_page::RuntimeState;
 use crate::scrollbar::{list_bar, scroll_area};
@@ -266,6 +267,7 @@ enum Ask {
 
 struct Reply {
     chat_id: Option<i64>,
+    started: Instant,
     /// The local model; `None` for a remote one.
     model_id: Option<i64>,
     /// The server of the remote model it runs on.
@@ -1424,6 +1426,7 @@ impl Shell {
         let cancel = Cancel::new();
         self.chats.reply = Some(Reply {
             chat_id: self.chats.current,
+            started: Instant::now(),
             model_id,
             server_id,
             can_go_on,
@@ -1456,6 +1459,14 @@ impl Shell {
             return;
         };
         *self.chats.live.borrow_mut() = None;
+        let ended = match &outcome {
+            Outcome::Cancelled if !reply.looped => None,
+            Outcome::Done(finished) if !finished.cut_short => Some(Ended::Whole),
+            _ => Some(Ended::Early),
+        };
+        if let Some(ended) = ended {
+            self.reply_ended(reply.chat_id, ended, reply.started.elapsed(), cx);
+        }
         let context_size = match &self.chats.server {
             ServerState::Ready { context, .. } => Some(*context),
             _ => None,

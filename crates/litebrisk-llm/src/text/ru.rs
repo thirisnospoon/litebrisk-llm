@@ -394,6 +394,10 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("For most chats.", "Для большинства чатов."),
     ("For most questions.", "Для большинства вопросов."),
+    (
+        "For replies that take 15 seconds or more. The notification shows nothing of the chat.",
+        "Для ответов, которые занимают 15 секунд и больше. Из самого чата в уведомлении ничего не видно.",
+    ),
     ("Found by search", "Найдено поиском"),
     (
         "Free software under the GNU General Public License v3.0, with the additional term in NOTICE. Inference by llama.cpp.",
@@ -715,6 +719,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Nothing was changed. The database is app.sqlite3 in the data folder.",
         "Ничего не изменилось. База данных хранится в файле app.sqlite3 в папке данных.",
+    ),
+    (
+        "Notify me when a long reply is done",
+        "Уведомлять, когда долгий ответ готов",
     ),
     ("Off", "Выкл."),
     (
@@ -1212,6 +1220,7 @@ pub(super) const PHRASES: super::Table = &[
         "The reply could not be saved: {error}.",
         "Не удалось сохранить ответ: {error}.",
     ),
+    ("The reply is ready.", "Ответ готов."),
     (
         "The reply stopped at the model's context limit of {context} tokens. Continue makes room by leaving out the oldest messages. A longer context is in Settings > Models.",
         "Ответ дошёл до предела контекста модели, {context} токенов. Кнопка «Продолжить» освободит место: самые старые сообщения модель больше не увидит. Контекст длиннее выбирается в разделе Настройки > Модели.",
@@ -1219,6 +1228,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "The reply stopped at the model's context limit of {context} tokens. Start a new chat, or choose a longer context in Settings > Models.",
         "Ответ дошёл до предела контекста модели, {context} токенов. Начните новый чат или выберите контекст длиннее в разделе Настройки > Модели.",
+    ),
+    (
+        "The reply stopped before its end.",
+        "Ответ прервался, не дойдя до конца.",
     ),
     (
         "The saved Hugging Face token is not one; add it again.",
@@ -1417,6 +1430,10 @@ pub(super) const PHRASES: super::Table = &[
         "Поместится ли файл, станет известно, когда установится llama.cpp. Она скачается вместе с первой моделью.",
     ),
     ("Which model should answer?", "Какая модель будет отвечать?"),
+    (
+        "While you work in other programs",
+        "Когда вы в других программах",
+    ),
     ("Will it fit?", "Поместится?"),
     (
         "Windows could not ask where to save: {error}.",

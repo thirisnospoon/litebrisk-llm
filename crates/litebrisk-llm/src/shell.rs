@@ -131,6 +131,7 @@ pub(crate) struct Shell {
     pub(crate) chat_search: ChatSearch,
     /// The list of commands, while it is open.
     pub(crate) commands: Option<crate::commands::Commands>,
+    pub(crate) outside: crate::outside::Outside,
     pub(crate) hf: HfAccount,
     pub(crate) attached: crate::attachments::Attached,
     pub(crate) fetch: Queue,
@@ -234,6 +235,7 @@ impl Shell {
             discover,
             chat_search,
             commands: None,
+            outside: crate::outside::Outside::new(window, cx),
             hf,
             attached: Default::default(),
             fetch: Queue::default(),
@@ -619,6 +621,7 @@ impl Shell {
                 .flex_col()
                 .gap(px(24.))
                 .child(self.appearance(cx))
+                .child(self.outside_section(cx))
                 .child(self.updates_section(cx))
                 .into_any_element(),
             SettingsSection::Models => self.models_section(cx),
@@ -1080,7 +1083,7 @@ pub(crate) fn secondary(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
-fn hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
+pub(crate) fn hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd),
         _ => None,
