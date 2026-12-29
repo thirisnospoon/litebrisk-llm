@@ -1,4 +1,4 @@
-//! Chats and their messages (docs/adr/0006-database.md, schemas 2, 3, 9 and 10).
+//! Chats and their messages (docs/adr/0006-database.md, schemas 2, 3, 9, 10 and 17).
 
 use std::future::Future;
 
@@ -65,6 +65,8 @@ pub struct Message {
     pub images: Vec<ImageFile>,
     /// Documents the user attached, in order.
     pub documents: Vec<DocumentFile>,
+    /// The user keeps this reply at hand (ADR 0028).
+    pub starred: bool,
 }
 
 /// What a new message carries besides its text, at most [`MAX_IMAGES`] and
@@ -178,7 +180,7 @@ const SELECT_CHAT: &str = "SELECT id, title, model_id, instructions, created_at,
 /// Chats as listed: not the branches kept inside them.
 const LISTED: &str = "branch_of IS NULL";
 const SELECT_MESSAGE: &str = "SELECT id, chat_id, seq, role, content, reasoning, status, \
-     tokens_per_second, created_at FROM messages";
+     tokens_per_second, created_at, starred_at IS NOT NULL FROM messages";
 
 impl Db {
     /// Every chat, the most recently used first.
@@ -324,29 +326,9 @@ impl Db {
     ) -> impl Future<Output = Result<bool, DbError>> + use<> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            let at: Option<i64> = tx
-                .query_row(
-                    "SELECT branch_at FROM chats WHERE id = ?1 AND branch_of = ?2",
-                    params![branch_id, chat_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let Some(at) = at else {
-                return Ok(false);
-            };
-            set_aside(&tx, chat_id, at)?;
-            tx.execute(
-                "UPDATE messages SET chat_id = ?2 WHERE chat_id = ?1",
-                params![branch_id, chat_id],
-            )?;
-            tx.execute(
-                "UPDATE chats SET branch_of = ?2 WHERE branch_of = ?1",
-                params![branch_id, chat_id],
-            )?;
-            tx.execute("DELETE FROM chats WHERE id = ?1", [branch_id])?;
+            let switched = switch(&tx, chat_id, branch_id)?;
             tx.commit()?;
-            Ok(true)
+            Ok(switched)
         })
     }
 
@@ -407,11 +389,7 @@ impl Db {
             };
             let mut found: Vec<Found> = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            let words: Vec<String> = text
-                .split_whitespace()
-                .take(MAX_SEARCH_WORDS)
-                .map(str::to_lowercase)
-                .collect();
+            let words = search_words(&text);
             let mut titles = conn.prepare_cached(&format!(
                 "SELECT id, title FROM chats WHERE {LISTED} ORDER BY updated_at DESC, id DESC"
             ))?;
@@ -419,8 +397,7 @@ impl Db {
                 titles.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (chat_id, title) = row?;
-                let lower = title.to_lowercase();
-                if words.iter().all(|w| lower.contains(w.as_str())) && seen.insert(chat_id) {
+                if has_words(&title, &words) && seen.insert(chat_id) {
                     found.push(Found {
                         chat_id,
                         title,
@@ -633,6 +610,36 @@ impl Db {
     }
 }
 
+/// See [`Db::switch_branch`].
+pub(crate) fn switch(
+    tx: &rusqlite::Transaction<'_>,
+    chat_id: i64,
+    branch_id: i64,
+) -> rusqlite::Result<bool> {
+    let at: Option<i64> = tx
+        .query_row(
+            "SELECT branch_at FROM chats WHERE id = ?1 AND branch_of = ?2",
+            params![branch_id, chat_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(at) = at else {
+        return Ok(false);
+    };
+    set_aside(tx, chat_id, at)?;
+    tx.execute(
+        "UPDATE messages SET chat_id = ?2 WHERE chat_id = ?1",
+        params![branch_id, chat_id],
+    )?;
+    tx.execute(
+        "UPDATE chats SET branch_of = ?2 WHERE branch_of = ?1",
+        params![branch_id, chat_id],
+    )?;
+    tx.execute("DELETE FROM chats WHERE id = ?1", [branch_id])?;
+    Ok(true)
+}
+
 /// Moves the messages of `chat_id` from `seq` on into a new branch, with the branches made
 /// among them. Messages that say nothing, such as a reply that failed before its first
 /// word, are deleted instead.
@@ -728,12 +735,26 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         created_at: row.get(8)?,
         images: Vec::new(),
         documents: Vec::new(),
+        starred: row.get(9)?,
     })
+}
+
+/// The words of a search as titles are compared with them.
+pub(crate) fn search_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .take(MAX_SEARCH_WORDS)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+pub(crate) fn has_words(title: &str, words: &[String]) -> bool {
+    let lower = title.to_lowercase();
+    words.iter().all(|w| lower.contains(w.as_str()))
 }
 
 /// The words of a search as an FTS5 query: each one quoted, so that nothing in it is read
 /// as an operator, and the last one as a prefix, so that a word being typed already finds.
-fn fts_query(text: &str) -> Option<String> {
+pub(crate) fn fts_query(text: &str) -> Option<String> {
     let words: Vec<String> = text
         .split_whitespace()
         .take(MAX_SEARCH_WORDS)

@@ -235,6 +235,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Clear selection", "Зняти виділення"),
     ("Clear them below.", "Очищаються нижче."),
     ("Close", "Закрити"),
+    ("Close (Esc)", "Закрити (Esc)"),
     ("Code", "Код"),
     ("Coding", "Для коду"),
     (
@@ -370,6 +371,7 @@ pub(super) const PHRASES: super::Table = &[
         "Швидка. Короткі запитання й чернетки.",
     ),
     ("File not found: {path}", "Файл не знайдено: {path}"),
+    ("Find in this chat", "Знайти в цьому чаті"),
     ("Find more models", "Знайти ще моделі"),
     (
         "Find the fastest settings",
@@ -681,6 +683,7 @@ pub(super) const PHRASES: super::Table = &[
     ("New project", "Новий проєкт"),
     ("New prompt", "Нова заготовка"),
     ("Newest", "Спочатку нові"),
+    ("Next match (Enter)", "Наступний збіг (Enter)"),
     ("Next version", "Наступний варіант"),
     (
         "No chat contains “{query}”.",
@@ -699,12 +702,21 @@ pub(super) const PHRASES: super::Table = &[
         "No helper: it takes a much smaller model of the same family, and none of yours is one.",
         "Помічника немає: ним може бути значно менша модель тієї ж родини, а серед ваших такої немає.",
     ),
+    (
+        "No starred replies. Click the star under a reply to keep it here.",
+        "Обраних відповідей немає. Натисніть зірочку під відповіддю, і вона залишиться тут.",
+    ),
+    (
+        "No starred reply contains “{query}”.",
+        "У жодній обраній відповіді немає «{query}».",
+    ),
     ("None saved", "Поки нічого"),
     (
         "None yet. New chat starts one here, and Move to in a chat's menu brings one in.",
         "Поки немає. Кнопка «Новий чат» почне чат тут, а «Перенести» в меню чату додасть уже розпочатий.",
     ),
     ("Not a chat model", "Не для чату"),
+    ("Not found", "Не знайдено"),
     ("Not supported by llama.cpp", "Не підтримується llama.cpp"),
     (
         "Nothing found here runs on this computer. Try other words or a smaller size.",
@@ -740,6 +752,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "Only programs on this computer can connect, and only with the key; web pages cannot. New key stops the old one from working.",
         "Під’єднатися можуть лише програми на цьому комп’ютері й лише з ключем; вебсторінки не можуть. Після кнопки «Новий ключ» старий перестає працювати.",
+    ),
+    (
+        "Only the last {limit} are listed. Type words to find the others.",
+        "Показано лише останні {limit}. Щоб знайти решту, введіть слова з них.",
     ),
     (
         "Only this model. Changes apply the next time it loads; the memory bar above shows the new estimate.",
@@ -806,6 +822,10 @@ pub(super) const PHRASES: super::Table = &[
         "Переносна копія: папка лежить поруч із програмою.",
     ),
     ("Precise", "Точно"),
+    (
+        "Previous match (Shift+Enter)",
+        "Попередній збіг (Shift+Enter)",
+    ),
     ("Previous version", "Попередній варіант"),
     ("Processor only", "Лише процесор"),
     ("Processor only with helper", "Лише процесор із помічником"),
@@ -857,6 +877,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Remove from {name}", "Прибрати з {name}"),
     ("Remove image", "Прибрати зображення"),
     ("Remove server", "Прибрати сервер"),
+    ("Remove the star", "Прибрати з обраного"),
     ("Remove token", "Видалити токен"),
     (
         "Removing a server removes its key and models. Its chats stay, with no model until you pick one.",
@@ -886,6 +907,7 @@ pub(super) const PHRASES: super::Table = &[
     ("Same as app ({value})", "Як у програмі ({value})"),
     ("Save", "Зберегти"),
     ("Save as Markdown…", "Зберегти як Markdown…"),
+    ("Save as Word…", "Зберегти як Word…"),
     ("Save instructions", "Зберегти вказівки"),
     ("Save key", "Зберегти ключ"),
     ("Save token", "Зберегти токен"),
@@ -922,8 +944,10 @@ pub(super) const PHRASES: super::Table = &[
         "Скоротіть його, додайте менше або виберіть модель із довшим контекстом.",
     ),
     ("Show", "Показати"),
+    ("Show all chats", "Показати всі чати"),
     ("Show in folder", "Показати в папці"),
     ("Show more", "Показати ще"),
+    ("Show starred replies", "Показати обрані відповіді"),
     ("Show {hidden} more", "Показати ще {hidden}"),
     (
         "Show {n} more versions",
@@ -949,6 +973,8 @@ pub(super) const PHRASES: super::Table = &[
     ),
     ("Something else", "Інше"),
     ("Speed", "Швидкість"),
+    ("Star this reply", "До обраного"),
+    ("Starred reply", "Обрана відповідь"),
     ("Start a chat", "Почати чат"),
     ("Stop", "Зупинити"),
     ("Stop (Esc)", "Зупинити (Esc)"),
@@ -1281,6 +1307,10 @@ pub(super) const PHRASES: super::Table = &[
         "Не вдалося отримати список моделей сервера: {error}.",
     ),
     (
+        "The star could not be saved: {error}.",
+        "Не вдалося зберегти позначку: {error}.",
+    ),
+    (
         "The title could not be saved: {error}.",
         "Не вдалося зберегти назву: {error}.",
     ),
@@ -1345,6 +1375,10 @@ pub(super) const PHRASES: super::Table = &[
     (
         "This model needs a Hugging Face account and its author's approval. Add a token in Settings > Network to download it.",
         "Для цієї моделі потрібні обліковий запис Hugging Face і згода автора. Щоб завантажити її, додайте токен у розділі Налаштування > Мережа.",
+    ),
+    (
+        "This reply is in another version of the chat, which cannot be shown while a reply is being written or a message is edited.",
+        "Ця відповідь в іншій версії чату. Її не можна показати, поки пишеться відповідь або редагується повідомлення.",
     ),
     (
         "This repository has no GGUF models the app can download.",
@@ -1561,6 +1595,7 @@ pub(super) const PHRASES: super::Table = &[
         "without files to download: {count}",
         "без файлів для завантаження: {count}",
     ),
+    ("{at} of {total}", "{at} з {total}"),
     ("{card} on the graphics card", "{card} на відеокарті"),
     (
         "{card} on the graphics card and {memory} of memory",

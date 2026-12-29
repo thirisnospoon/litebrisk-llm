@@ -5,6 +5,12 @@ All notable changes are listed here. The project follows
 
 ## Unreleased
 
+### Added
+
+- Find text in the open chat with Ctrl+F.
+- Star replies, and see all starred ones in Search chats.
+- Save a chat as a Word file.
+
 ### Fixed
 
 - When the only model's file is gone, a new chat says so and offers models to download. Before,
@@ -15,6 +21,7 @@ All notable changes are listed here. The project follows
 - A model whose file is gone or was replaced works again after it is downloaded or added once
   more, and keeps its name, settings and chats.
 - Tab shows which control has the keyboard right after a mouse click too.
+- Keyboard shortcuts work in a saved chat when the computer has no models.
 - The send button stays inside the message box in a narrow window.
 - My models shows the whole path of a file that is missing or changed.
 

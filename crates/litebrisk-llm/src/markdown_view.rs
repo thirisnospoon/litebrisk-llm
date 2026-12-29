@@ -1,7 +1,7 @@
 //! Drawing a reply's Markdown. The text comes from the model, so nothing in it acts: links
 //! are shown, not followed, and images are shown by their description, not fetched.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -16,6 +16,7 @@ use gpui::{
 };
 use markdown::{Align, Block, BlockKind, Item, Piece, Rich, Style};
 
+use crate::marks::{self, Marks, Reveal};
 use crate::text::tr;
 use crate::theme::Theme;
 use crate::widgets::text_button;
@@ -83,27 +84,135 @@ impl Strip {
         }
     }
 
-    fn draw(&self, t: &Theme) -> AnyElement {
+    fn draw(&self, p: &Pen) -> AnyElement {
         match (&self.block.kind, &self.part) {
             (BlockKind::List { start, items }, Part::ListItem(n)) => items
                 .get(*n)
-                .map(|item| list_item(*start, *n, item, t, 0).into_any_element()),
+                .map(|item| list_item(*start, *n, item, p, 0).into_any_element()),
             (BlockKind::Code { lang, text, .. }, Part::CodeHead) => {
-                Some(code_head(lang, text, t).into_any_element())
+                Some(code_head(lang, text, p.t).into_any_element())
             }
             (BlockKind::Code { text, tokens, .. }, Part::CodeLines(range, first, last)) => {
-                Some(code_lines(text, tokens, range.clone(), *first, *last, t).into_any_element())
+                Some(code_lines(text, tokens, range.clone(), *first, *last, p).into_any_element())
             }
             (BlockKind::Table { aligns, head, .. }, Part::TableHead { last }) => {
-                Some(table_row(aligns, head, true, *last, t).into_any_element())
+                Some(table_row(aligns, head, true, *last, p).into_any_element())
             }
             (BlockKind::Table { aligns, rows, .. }, Part::TableRow { row, last }) => rows
                 .get(*row)
-                .map(|cells| table_row(aligns, cells, false, *last, t).into_any_element()),
+                .map(|cells| table_row(aligns, cells, false, *last, p).into_any_element()),
             _ => None,
         }
-        .unwrap_or_else(|| block(&self.block, t, 0))
+        .unwrap_or_else(|| block(&self.block, p, 0))
     }
+
+    /// Passes `f` the texts of the strip, in the order [`Strip::draw`] draws them.
+    pub(crate) fn texts(&self, f: &mut dyn FnMut(&str)) {
+        match (&self.block.kind, &self.part) {
+            (BlockKind::List { items, .. }, Part::ListItem(n)) => {
+                items
+                    .get(*n)
+                    .into_iter()
+                    .for_each(|item| item_texts(item, f));
+            }
+            (BlockKind::Code { .. }, Part::CodeHead) => {}
+            (BlockKind::Code { text, .. }, Part::CodeLines(range, ..)) => {
+                f(text.get(range.clone()).unwrap_or_default());
+            }
+            (BlockKind::Table { head, .. }, Part::TableHead { .. }) => {
+                head.iter().for_each(|cell| f(&cell.text));
+            }
+            (BlockKind::Table { rows, .. }, Part::TableRow { row, .. }) => {
+                rows.get(*row)
+                    .into_iter()
+                    .flatten()
+                    .for_each(|cell| f(&cell.text));
+            }
+            _ => block_texts(&self.block, f),
+        }
+    }
+}
+
+fn item_texts(item: &Item, f: &mut dyn FnMut(&str)) {
+    for b in &item.blocks {
+        block_texts(b, f);
+    }
+}
+
+fn block_texts(b: &Block, f: &mut dyn FnMut(&str)) {
+    match &b.kind {
+        BlockKind::Heading { text, .. } => f(&text.text),
+        BlockKind::Paragraph(pieces) => {
+            for piece in pieces {
+                if let Piece::Text(r) = piece {
+                    f(&r.text);
+                }
+            }
+        }
+        BlockKind::List { items, .. } => items.iter().for_each(|item| item_texts(item, f)),
+        BlockKind::Quote(inner) => inner.iter().for_each(|b| block_texts(b, f)),
+        BlockKind::Code { text, .. } => f(text),
+        BlockKind::Table { head, rows, .. } => {
+            for cell in head.iter().chain(rows.iter().flatten()) {
+                f(&cell.text);
+            }
+        }
+        BlockKind::Rule => {}
+    }
+}
+
+/// What the texts of a strip are drawn with.
+struct Pen<'a> {
+    t: &'a Theme,
+    marks: Option<&'a Marks>,
+    /// Which of the strip's matches is the current one.
+    current: Option<usize>,
+    /// The strip's matches drawn so far.
+    drawn: Cell<usize>,
+}
+
+impl<'a> Pen<'a> {
+    fn new(t: &'a Theme, marks: Option<&'a Marks>, strip: usize) -> Self {
+        let current = marks.and_then(|m| m.current);
+        Self {
+            t,
+            marks,
+            current: current.filter(|(at, _)| *at == strip).map(|(_, n)| n),
+            drawn: Cell::new(0),
+        }
+    }
+
+    fn write(&self, text: &str, runs: Vec<(Range<usize>, HighlightStyle)>) -> AnyElement {
+        let styled = StyledText::new(SharedString::from(text.to_owned()));
+        let found: Vec<_> = self
+            .marks
+            .iter()
+            .flat_map(|m| m.needle.ranges(text))
+            .collect();
+        let Some(marks) = self.marks.filter(|_| !found.is_empty()) else {
+            return styled.with_highlights(runs).into_any_element();
+        };
+        let before = self.drawn.replace(self.drawn.get() + found.len());
+        let current = self
+            .current
+            .and_then(|n| n.checked_sub(before))
+            .filter(|n| *n < found.len());
+        let text = styled.with_highlights(marks::over(&runs, &found, current, self.t));
+        match current {
+            Some(n) => marks::Current {
+                text,
+                at: found[n].start,
+                reveal: marks.reveal.clone(),
+            }
+            .into_any_element(),
+            None => text.into_any_element(),
+        }
+    }
+}
+
+/// `text` as it is, with what find marks in it.
+pub(crate) fn plain(text: &str, marks: Option<&Marks>, t: &Theme) -> AnyElement {
+    Pen::new(t, marks, 0).write(text, Vec::new())
 }
 
 /// `blocks` cut into the strips they are drawn as, top to bottom.
@@ -139,6 +248,16 @@ pub(crate) fn strips<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>) -> Rc<[St
     out.into()
 }
 
+/// The strips of the finished reply `text`.
+pub(crate) fn reply_strips(text: &str) -> Rc<[Strip]> {
+    let blocks: Vec<_> = markdown::parse(text)
+        .blocks
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    strips(blocks.iter())
+}
+
 /// `text` in runs of `lines` lines, each without the line break that ends it. At least one.
 fn line_ranges(text: &str, lines: usize) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -170,15 +289,24 @@ pub(crate) struct ReplyText {
     pub(crate) width: Pixels,
     pub(crate) heights: Rc<RefCell<Heights>>,
     pub(crate) theme: Theme,
+    pub(crate) marks: Option<Marks>,
 }
 
 impl ReplyText {
     fn strip(&self, ix: usize) -> AnyElement {
+        let pen = Pen::new(&self.theme, self.marks.as_ref(), ix);
         div()
             .id(ix)
             .w_full()
-            .child(self.strips[ix].draw(&self.theme))
+            .child(self.strips[ix].draw(&pen))
             .into_any_element()
+    }
+
+    /// The strip the list is about to scroll to.
+    fn wanted(&self) -> Option<usize> {
+        let marks = self.marks.as_ref()?;
+        let (strip, _) = marks.current?;
+        (marks.reveal.get() != Reveal::Done).then_some(strip)
     }
 
     fn space(&self) -> gpui::Size<AvailableSpace> {
@@ -271,15 +399,17 @@ impl Element for ReplyText {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let visible = window.content_mask().bounds;
+        // Laid out even when it is outside, so that it can say where the match is.
+        let wanted = self.wanted();
         let mut shown = Vec::new();
         let mut top = bounds.top();
         for (ix, height) in heights.iter().enumerate() {
             top += self.strips[ix].gap;
             let bottom = top + *height;
-            if top >= visible.bottom() {
+            if top >= visible.bottom() && wanted.is_none_or(|wanted| wanted < ix) {
                 break;
             }
-            if bottom > visible.top() {
+            if (bottom > visible.top() && top < visible.bottom()) || wanted == Some(ix) {
                 let mut strip = self.strip(ix);
                 strip.prepaint_as_root(point(bounds.left(), top), self.space(), window, cx);
                 shown.push(strip);
@@ -306,17 +436,18 @@ impl Element for ReplyText {
 }
 
 /// Blocks inside another one, each under its own id.
-fn nested(blocks: &[Block], t: &Theme, depth: usize) -> impl Iterator<Item = AnyElement> {
+fn nested(blocks: &[Block], p: &Pen, depth: usize) -> impl Iterator<Item = AnyElement> {
     blocks.iter().enumerate().map(move |(i, b)| {
         div()
             .id(i)
             .w_full()
-            .child(block(b, t, depth + 1))
+            .child(block(b, p, depth + 1))
             .into_any_element()
     })
 }
 
-fn block(b: &Block, t: &Theme, depth: usize) -> AnyElement {
+fn block(b: &Block, p: &Pen, depth: usize) -> AnyElement {
+    let t = p.t;
     match &b.kind {
         BlockKind::Heading { level, text, .. } => {
             let size = match level {
@@ -329,16 +460,16 @@ fn block(b: &Block, t: &Theme, depth: usize) -> AnyElement {
                 .pt(px(4.))
                 .text_size(px(size))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(rich(text, t))
+                .child(rich(text, p))
                 .into_any_element()
         }
         BlockKind::Paragraph(pieces) => div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .children(pieces.iter().map(|p| {
-                match p {
-                    Piece::Text(r) => rich(r, t).into_any_element(),
+            .children(pieces.iter().map(|piece| {
+                match piece {
+                    Piece::Text(r) => rich(r, p),
                     Piece::Image(image) => div()
                         .text_color(t.text_muted)
                         .child(SharedString::from(tr!(
@@ -361,7 +492,7 @@ fn block(b: &Block, t: &Theme, depth: usize) -> AnyElement {
                 items
                     .iter()
                     .enumerate()
-                    .map(|(n, item)| list_item(*start, n, item, t, depth)),
+                    .map(|(n, item)| list_item(*start, n, item, p, depth)),
             )
             .into_any_element(),
         BlockKind::Quote(inner) => div()
@@ -372,31 +503,25 @@ fn block(b: &Block, t: &Theme, depth: usize) -> AnyElement {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .children(nested(inner, t, depth))
+            .children(nested(inner, p, depth))
             .into_any_element(),
         BlockKind::Code { lang, text, tokens } => div()
             .child(code_head(lang, text, t))
-            .child(code_lines(text, tokens, 0..text.len(), true, true, t))
+            .child(code_lines(text, tokens, 0..text.len(), true, true, p))
             .into_any_element(),
         BlockKind::Table { aligns, head, rows } => div()
-            .child(table_row(aligns, head, true, rows.is_empty(), t))
+            .child(table_row(aligns, head, true, rows.is_empty(), p))
             .children(
                 rows.iter()
                     .enumerate()
-                    .map(|(i, row)| table_row(aligns, row, false, i + 1 == rows.len(), t)),
+                    .map(|(i, row)| table_row(aligns, row, false, i + 1 == rows.len(), p)),
             )
             .into_any_element(),
         BlockKind::Rule => div().my(px(4.)).h(px(1.)).bg(t.divider).into_any_element(),
     }
 }
 
-fn list_item(
-    start: Option<u64>,
-    n: usize,
-    item: &Item,
-    t: &Theme,
-    depth: usize,
-) -> impl IntoElement {
+fn list_item(start: Option<u64>, n: usize, item: &Item, p: &Pen, depth: usize) -> impl IntoElement {
     let marker: SharedString = match (item.task, start) {
         (Some(true), _) => "\u{2611}".into(),
         (Some(false), _) => "\u{2610}".into(),
@@ -411,7 +536,7 @@ fn list_item(
             div()
                 .flex_none()
                 .min_w(px(16.))
-                .text_color(t.text_muted)
+                .text_color(p.t.text_muted)
                 .child(marker),
         )
         .child(
@@ -421,7 +546,7 @@ fn list_item(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .children(nested(&item.blocks, t, depth)),
+                .children(nested(&item.blocks, p, depth)),
         )
 }
 
@@ -465,8 +590,9 @@ fn code_lines(
     range: Range<usize>,
     first: bool,
     last: bool,
-    t: &Theme,
+    p: &Pen,
 ) -> Div {
+    let t = p.t;
     let shown = text.get(range.clone()).unwrap_or_default();
     let from = tokens.partition_point(|token| token.range.end <= range.start);
     let colors = tokens[from..]
@@ -508,10 +634,11 @@ fn code_lines(
         .font_family(MONO_FONT)
         .text_size(px(13.))
         .line_height(px(20.))
-        .child(StyledText::new(SharedString::from(shown.to_owned())).with_highlights(colors))
+        .child(p.write(shown, colors.collect()))
 }
 
-fn table_row(aligns: &[Align], cells: &[Rich], header: bool, last: bool, t: &Theme) -> Div {
+fn table_row(aligns: &[Align], cells: &[Rich], header: bool, last: bool, p: &Pen) -> Div {
+    let t = p.t;
     div()
         .flex()
         .border_l_1()
@@ -531,7 +658,7 @@ fn table_row(aligns: &[Align], cells: &[Rich], header: bool, last: bool, t: &The
                 .min_w_0()
                 .px(px(10.))
                 .py(px(6.))
-                .child(rich(cell, t));
+                .child(rich(cell, p));
             match aligns.get(i) {
                 Some(Align::Right) => cell_div.flex().justify_end(),
                 Some(Align::Center) => cell_div.flex().justify_center(),
@@ -540,70 +667,48 @@ fn table_row(aligns: &[Align], cells: &[Rich], header: bool, last: bool, t: &The
         }))
 }
 
-fn rich(r: &Rich, t: &Theme) -> StyledText {
-    StyledText::new(SharedString::from(r.text.clone())).with_highlights(runs(r, t))
+fn rich(r: &Rich, p: &Pen) -> AnyElement {
+    p.write(&r.text, runs(r, p.t))
 }
 
-/// The spans of `r` as runs that do not overlap, each with every style that covers it, in
-/// order: what GPUI needs, while Markdown nests styles (bold inside a link).
+/// How the styled parts of `r` look, in order.
 fn runs(r: &Rich, t: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
-    let len = r.text.len();
-    let mut cuts: Vec<usize> = r
-        .spans
-        .iter()
-        .flat_map(|(range, _)| [range.start.min(len), range.end.min(len)])
-        .filter(|i| r.text.is_char_boundary(*i))
-        .collect();
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = Vec::new();
-    for pair in cuts.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
-        let mut style = HighlightStyle::default();
-        let mut any = false;
-        for (range, s) in &r.spans {
-            if range.start <= start && end <= range.end {
-                any = true;
-                match s {
-                    Style::Bold => style.font_weight = Some(FontWeight::SEMIBOLD),
-                    Style::Italic => style.font_style = Some(FontStyle::Italic),
-                    Style::Code => style.background_color = Some(t.press),
-                    Style::Strike => {
-                        style.strikethrough = Some(StrikethroughStyle {
-                            thickness: px(1.),
-                            color: None,
-                        })
-                    }
-                    Style::Link(_) => {
-                        style.color = Some(t.focus_ring);
-                        style.underline = Some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: None,
-                            wavy: false,
-                        });
-                    }
-                }
+    r.runs()
+        .into_iter()
+        .filter(|(_, styles)| !styles.is_empty())
+        .map(|(range, styles)| (range, look(&styles, t)))
+        .collect()
+}
+
+fn look(styles: &[&Style], t: &Theme) -> HighlightStyle {
+    let mut look = HighlightStyle::default();
+    for style in styles {
+        match style {
+            Style::Bold => look.font_weight = Some(FontWeight::SEMIBOLD),
+            Style::Italic => look.font_style = Some(FontStyle::Italic),
+            Style::Code => look.background_color = Some(t.press),
+            Style::Strike => {
+                look.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                })
+            }
+            Style::Link(_) => {
+                look.color = Some(t.focus_ring);
+                look.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                });
             }
         }
-        if any {
-            out.push((start..end, style));
-        }
     }
-    out
+    look
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn cut(text: &str) -> Rc<[Strip]> {
-        let blocks: Vec<_> = markdown::parse(text)
-            .blocks
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        strips(blocks.iter())
-    }
 
     #[test]
     fn code_is_cut_at_line_ends_and_loses_nothing() {
@@ -618,17 +723,22 @@ mod tests {
 
     #[test]
     fn long_blocks_become_many_strips() {
-        assert_eq!(cut("one\n\ntwo").len(), 2);
-        assert_eq!(cut("- a\n- b\n- c").len(), 3);
-        assert_eq!(cut("| a |\n|---|\n| 1 |\n| 2 |").len(), 3);
+        assert_eq!(reply_strips("one\n\ntwo").len(), 2);
+        assert_eq!(reply_strips("- a\n- b\n- c").len(), 3);
+        assert_eq!(reply_strips("| a |\n|---|\n| 1 |\n| 2 |").len(), 3);
         let code = format!("```\n{}```", "x\n".repeat(CODE_STRIP * 2 + 1));
-        assert_eq!(cut(&code).len(), 1 + 3);
-        assert!(cut("").is_empty());
+        assert_eq!(reply_strips(&code).len(), 1 + 3);
+        assert!(reply_strips("").is_empty());
     }
 
     #[test]
     fn strips_already_written_keep_their_height_as_a_reply_grows() {
-        let hashes = |text: &str| cut(text).iter().map(|s| s.hash).collect::<Vec<_>>();
+        let hashes = |text: &str| {
+            reply_strips(text)
+                .iter()
+                .map(|s| s.hash)
+                .collect::<Vec<_>>()
+        };
         let table = "| a |\n|---|\n| 1 |\n| 2 |\n";
         let (before, after) = (hashes(table), hashes(&format!("{table}| 3 |\n")));
         // The last row gives up its rounded corners; the rest stays.
@@ -664,5 +774,31 @@ mod tests {
             assert!(r.text.is_char_boundary(range.start) && r.text.is_char_boundary(range.end));
             assert!(range.end <= r.text.len());
         }
+    }
+
+    /// Find counts the matches in the texts and marks them as they are drawn: the two must
+    /// agree, or the current match would be another one than the count says.
+    #[test]
+    fn what_is_drawn_is_what_find_reads() {
+        let t = Theme::dark();
+        let strips = reply_strips(
+            "# x\n\nx **x** `x` ![x](x)\n\n- x\n  > x\n  >\n  > | x | x |\n  > |---|---|\n  > | x | y |\n\n\
+             1. x\n\n   ```x\n   x\n   x x\n   ```\n\n```x\nx\n```\n\n| x | y |\n|---|---|\n| y | x |\n\n---\n",
+        );
+        let marks = Marks {
+            needle: Arc::new(crate::marks::Needle::new("X").unwrap()),
+            current: None,
+            reveal: Rc::default(),
+        };
+        let mut total = 0;
+        for (ix, strip) in strips.iter().enumerate() {
+            let mut read = 0;
+            strip.texts(&mut |text| read += marks.needle.ranges(text).count());
+            let pen = Pen::new(&t, Some(&marks), ix);
+            let _ = strip.draw(&pen);
+            assert_eq!(pen.drawn.get(), read, "strip {ix}");
+            total += read;
+        }
+        assert_eq!(total, 1 + 3 + 5 + 4 + 1 + 2);
     }
 }

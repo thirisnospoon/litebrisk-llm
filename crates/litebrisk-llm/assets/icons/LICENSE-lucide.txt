@@ -1,6 +1,7 @@
 Where the icons in this folder come from:
 
 - stop-solid is Litebrisk's own and covered by this project's license (GPL-3.0, see NOTICE).
+- star-solid is star from Lucide, filled.
 - Every other icon is from Lucide (https://lucide.dev), unmodified, under the license below.
 
 ISC License

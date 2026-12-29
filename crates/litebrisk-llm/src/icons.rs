@@ -43,6 +43,8 @@ icons![
     "scroll-text",
     "search",
     "settings-2",
+    "star",
+    "star-solid",
     "stop-solid",
     "trash-2",
     "triangle-alert",

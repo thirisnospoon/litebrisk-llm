@@ -14,7 +14,7 @@ use store::{
     Source,
 };
 
-use crate::chat_page::Chats;
+use crate::chat_page::{Chats, FindInChat, FindNext, FindPrevious};
 use crate::chat_search::ChatSearch;
 use crate::discover::Discover;
 use crate::hf_account::HfAccount;
@@ -256,6 +256,7 @@ impl Shell {
         window.focus(shell.chats.composer.read(cx).focus_handle());
         shell.load_models(cx);
         shell.load_chats(cx);
+        shell.stars_changed(cx);
         shell.load_projects(cx);
         shell.load_prompts(cx);
         shell.load_remotes(cx);
@@ -521,8 +522,10 @@ impl Shell {
                     ))),
             )
             .when(
-                !self.chats_listed().is_empty() || !self.projects_listed().is_empty(),
-                |d| d.child(self.chat_search_field()),
+                !self.chats_listed().is_empty()
+                    || !self.projects_listed().is_empty()
+                    || self.chat_search.active(),
+                |d| d.child(self.chat_search_field(cx)),
             )
             .map(|d| {
                 if self.chat_search.active() {
@@ -841,6 +844,11 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &FindChats, window, cx| this.focus_chat_search(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &FindInChat, window, cx| this.find_in_chat(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)))
             .on_action(cx.listener(|this, _: &ShowChats, _, cx| this.go(Place::Chats, cx)))
             .on_action(cx.listener(|this, _: &ShowModels, _, cx| this.go(Place::Models, cx)))
             .on_action(cx.listener(|this, _: &Rename, window, cx| {

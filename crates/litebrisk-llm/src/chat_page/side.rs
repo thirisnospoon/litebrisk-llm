@@ -290,7 +290,7 @@ impl Shell {
     /// The menu under the right mouse button, while it is open.
     pub(crate) fn row_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.chats.side.menu.as_ref()?;
-        let items = self.chat_items(&open.chats, None, Self::ask_delete, cx);
+        let items = self.chat_items(&open.chats, Vec::new(), Self::ask_delete, cx);
         Some(
             context_menu(
                 open.at,
@@ -459,6 +459,7 @@ impl Shell {
                         this.chats.list.retain(|c| !ids.contains(&c.id));
                         this.chats.side.forget(&ids);
                         this.chat_search.forget(&ids);
+                        this.stars_changed(cx);
                         this.sweep_images(false, cx);
                         this.forget_readings(move |chat, _| ids.contains(&chat), cx);
                     }

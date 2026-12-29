@@ -120,6 +120,33 @@ impl Rich {
             _ => None,
         })
     }
+
+    /// The text cut where a style starts or ends: consecutive ranges that cover all of it, each
+    /// with every style on it. Spans past the text or inside a character are ignored.
+    pub fn runs(&self) -> Vec<(Range<usize>, Vec<&Style>)> {
+        let len = self.text.len();
+        let mut cuts: Vec<usize> = self
+            .spans
+            .iter()
+            .flat_map(|(range, _)| [range.start.min(len), range.end.min(len)])
+            .chain([0, len])
+            .filter(|i| self.text.is_char_boundary(*i))
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.windows(2)
+            .map(|cut| {
+                let (start, end) = (cut[0], cut[1]);
+                let styles = self
+                    .spans
+                    .iter()
+                    .filter(|(range, _)| range.start <= start && end <= range.end)
+                    .map(|(_, style)| style)
+                    .collect();
+                (start..end, styles)
+            })
+            .collect()
+    }
 }
 
 impl Document {

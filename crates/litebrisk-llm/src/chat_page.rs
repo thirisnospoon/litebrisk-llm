@@ -1,6 +1,7 @@
 //! Chats: the list of chats, the conversation, and the runtime that answers it
 //! (docs/adr/0002-inference-runtime.md).
 
+mod find;
 mod own;
 mod prompts;
 mod side;
@@ -32,6 +33,7 @@ use store::{
     Role, Status, Style, Thinking,
 };
 
+pub(crate) use self::find::{FindInChat, FindNext, FindPrevious, bindings};
 use crate::format;
 use crate::icons::icon;
 use crate::markdown_view::{self, Heights, ReplyText, Strip};
@@ -101,6 +103,7 @@ pub(crate) struct Chats {
     renaming: Option<own::Renaming>,
     chat_menu_open: bool,
     side: side::Side,
+    find: Option<find::Find>,
     /// Move focus to the message box at the next render, which has the window.
     pub(crate) focus_composer: bool,
     prompts: prompts::Prompts,
@@ -143,10 +146,17 @@ pub(crate) struct Chats {
     /// Resolves when the reading being saved is written.
     pub(crate) saving: Option<Shared<oneshot::Receiver<()>>>,
     /// A message to scroll to once its chat is read, from Search chats.
-    reveal: Option<i64>,
+    reveal: Option<(i64, FoundBy)>,
     /// The message Search chats led to, marked until another chat is shown.
-    found: Option<i64>,
+    found: Option<(i64, FoundBy)>,
     _composer: [Subscription; 5],
+}
+
+/// What led to a message from Search chats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoundBy {
+    Words,
+    Star,
 }
 
 /// What the request says about thinking, in the terms the model's template reads.
@@ -430,6 +440,7 @@ impl Chats {
             renaming: None,
             chat_menu_open: false,
             side: side::Side::default(),
+            find: None,
             focus_composer: false,
             prompts: prompts::Prompts::default(),
             asks_left_out: None,
@@ -462,6 +473,9 @@ impl Chats {
     pub(crate) fn set_theme(&self, theme: Theme, cx: &mut Context<Shell>) {
         if let Some(renaming) = &self.renaming {
             renaming.field.update(cx, |f, cx| f.set_theme(theme, cx));
+        }
+        if let Some(find) = &self.find {
+            find.set_theme(theme, cx);
         }
         self.prompts.set_theme(theme, cx);
     }
@@ -578,6 +592,64 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_at(id, message.map(|m| (m, FoundBy::Words)), window, cx);
+    }
+
+    /// Shows a starred reply in its chat, bringing back the version of the chat it is in if
+    /// that one was set aside.
+    pub(crate) fn open_starred(
+        &mut self,
+        id: i64,
+        message: i64,
+        set_aside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let found = Some((message, FoundBy::Star));
+        if !set_aside {
+            self.open_at(id, found, window, cx);
+            return;
+        }
+        self.show_chats(cx);
+        self.open_chat(id, window, cx);
+        let replying = self.chats.reply.as_ref();
+        if replying.is_some_and(|r| r.chat_id == Some(id)) || self.chats.editing.is_some() {
+            self.chats.problem = Some(
+                tr(
+                    "This reply is in another version of the chat, which cannot be shown while \
+                     a reply is being written or a message is edited.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let brought = self.db.bring_back(message);
+        // A load of the chat from before the switch must not land after it.
+        self.chats.shown += 1;
+        cx.spawn(async move |this, cx| {
+            let brought = brought.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = brought {
+                    this.chats.problem =
+                        Some(tr!("The other answer could not be shown: {error}.", error).into());
+                }
+                if this.chats.current == Some(id) {
+                    this.chats.reveal = found;
+                }
+                this.versions_switched(id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_at(
+        &mut self,
+        id: i64,
+        message: Option<(i64, FoundBy)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.show_chats(cx);
         self.chats.reveal = message;
         let loaded = self.chats.current == Some(id) && !self.chats.messages.is_empty();
@@ -590,7 +662,7 @@ impl Shell {
 
     /// Scrolls to the message asked for, if it is in the chat shown.
     fn reveal_found(&mut self) {
-        let Some(id) = self.chats.reveal.take() else {
+        let Some((id, by)) = self.chats.reveal.take() else {
             return;
         };
         if let Some(ix) = self.chats.messages.iter().position(|m| m.id == id) {
@@ -600,8 +672,39 @@ impl Shell {
             });
             // New text must not pull the conversation away from it.
             self.chats.scrolled_up.set(true);
-            self.chats.found = Some(id);
+            self.chats.found = Some((id, by));
         }
+    }
+
+    /// Whether `message` is the one Search chats led to.
+    pub(crate) fn shows_found(&self, message: Option<i64>) -> bool {
+        message.is_some() && self.chats.found.map(|(id, _)| id) == message
+    }
+
+    /// Stars a reply of the chat shown, or takes the star off.
+    fn toggle_star(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(message) = self.chats.messages.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let starred = !message.starred;
+        message.starred = starred;
+        let saved = self.db.set_starred(id, starred);
+        cx.spawn(async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(error) = saved {
+                    if let Some(message) = this.chats.messages.iter_mut().find(|m| m.id == id) {
+                        message.starred = !starred;
+                    }
+                    this.chats.problem =
+                        Some(tr!("The star could not be saved: {error}.", error).into());
+                }
+                this.stars_changed(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn open_chat(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -648,6 +751,7 @@ impl Shell {
                         this.chats.scrolled_up.set(false);
                         this.chats.messages = messages;
                         this.reveal_found();
+                        this.find_in_changed(cx);
                     }
                     Err(error) => {
                         this.chats.problem =
@@ -696,19 +800,25 @@ impl Shell {
                     this.chats.problem =
                         Some(tr!("The other answer could not be shown: {error}.", error).into());
                 }
-                if this.chats.current == Some(chat_id) {
-                    // What the last reply took no longer describes the conversation shown.
-                    if this.chats.context_used.is_some_and(|(c, ..)| c == chat_id) {
-                        this.chats.context_used = None;
-                    }
-                    // Where the model is sent from may have moved with the messages.
-                    this.load_chats(cx);
-                    this.load_chat(chat_id, cx);
-                }
-                cx.notify();
+                this.versions_switched(chat_id, cx);
             });
         })
         .detach();
+    }
+
+    /// Another version of chat `id` is the one to show now.
+    fn versions_switched(&mut self, id: i64, cx: &mut Context<Self>) {
+        // What the last reply took no longer describes the conversation.
+        if self.chats.context_used.is_some_and(|(c, ..)| c == id) {
+            self.chats.context_used = None;
+        }
+        // Where the model is sent from may have moved with the messages.
+        self.load_chats(cx);
+        if self.chats.current == Some(id) {
+            self.load_chat(id, cx);
+        }
+        self.stars_changed(cx);
+        cx.notify();
     }
 
     pub(crate) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -810,6 +920,7 @@ impl Shell {
             self.attached.clear();
         }
         self.chats.instructions_open = false;
+        self.chats.find = None;
         self.chats.found = None;
         self.chats.renaming = None;
         // The old chat's pictures leave the memory with their cache.
@@ -955,6 +1066,7 @@ impl Shell {
     /// Takes the messages of chat `chat_id` from `seq` on off the screen, after they were
     /// set aside.
     fn drop_messages_from(&mut self, chat_id: i64, seq: i64, cx: &mut Context<Self>) {
+        self.stars_changed(cx);
         if self.chats.current != Some(chat_id) {
             return;
         }
@@ -970,6 +1082,7 @@ impl Shell {
         }
         self.chats.view.splice(at..len, 0);
         self.keep_at_end();
+        self.find_in_changed(cx);
         cx.notify();
     }
 
@@ -1321,7 +1434,7 @@ impl Shell {
             cx.notify();
         } else if self.chats.instructions_open {
             self.close_instructions(cx);
-        } else if self.close_prompt_form(cx) {
+        } else if self.close_prompt_form(cx) || self.close_find(cx) {
         } else if self.chats.reply.is_some() {
             self.stop_reply();
         } else {
@@ -1533,6 +1646,7 @@ impl Shell {
                 message.tokens_per_second = tokens_per_second;
                 self.chats.view.splice(ix..ix + 1, 1);
                 self.keep_at_end();
+                self.find_in_changed(cx);
             }
             let saved = self.db.update_message(
                 written.id,
@@ -1639,6 +1753,7 @@ impl Shell {
         self.chats.messages.push(message);
         self.chats.view.splice(at..at, 1);
         self.keep_at_end();
+        self.find_in_changed(cx);
         cx.notify();
     }
 
@@ -1701,7 +1816,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.focus_prompt_if_asked(window, cx);
-        let shown = self.showing_chats() && !self.showing_picks();
+        let shown = self.showing_chats() && !self.showing_picks() && !self.reads_only();
         if std::mem::take(&mut self.chats.focus_composer) && shown {
             window.focus(self.chats.composer.read(cx).focus_handle());
         }
@@ -1717,6 +1832,11 @@ impl Shell {
     /// The models to download take the place of a new chat; a saved one can still be read.
     pub(super) fn showing_picks(&self) -> bool {
         self.chats.current.is_none() && self.without_models()
+    }
+
+    /// The chat has no message box, as no model could answer.
+    fn reads_only(&self) -> bool {
+        self.without_models() && self.chat_remote_label().is_none()
     }
 
     /// Nothing can answer: no model file that is still in place, and no server's model.
@@ -1754,6 +1874,7 @@ impl Shell {
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                     this.drop_files(paths, cx);
                 }))
+                .children(self.find_bar(cx))
                 .children(self.instructions_panel(cx))
                 .child(self.conversation(cx))
                 .child(self.composer_box(cx))
@@ -1793,7 +1914,18 @@ impl Shell {
         let items = match chats.current {
             Some(id) => self.chat_items(
                 &[id],
-                Some(instructions_item),
+                vec![
+                    instructions_item,
+                    menu_item(
+                        "chat-find",
+                        Some("search"),
+                        tr("Find in this chat"),
+                        &t,
+                        cx.listener(|this, _, window, cx| this.find_in_chat(window, cx)),
+                    )
+                    .child(secondary(&t, "Ctrl+F").ml_auto())
+                    .into_any_element(),
+                ],
                 |this, _, _, cx| {
                     this.chats.chat_menu_open = false;
                     this.chats.confirm_delete = true;
@@ -2530,6 +2662,7 @@ impl Shell {
                 )
                 .flex_1(),
             )
+            .children(self.find_follow())
             .child(list_bar(
                 &self.chats.view,
                 &self.chats.scrolled_up,
@@ -2631,7 +2764,8 @@ impl Shell {
         }
         if !message.content.is_empty() {
             body = if user {
-                body.child(SharedString::from(message.content.clone()))
+                let marks = self.chats.find.as_ref().and_then(|f| f.marks(id));
+                body.child(markdown_view::plain(&message.content, marks.as_ref(), &t))
             } else {
                 body.child(self.reply_markdown(id, &message.content, live.is_some()))
             };
@@ -2688,6 +2822,21 @@ impl Shell {
             )
             .ml(px(-6.))
         });
+        let star = copy.is_some().then(|| {
+            let (name, color, tip) = if message.starred {
+                ("star-solid", t.warning, tr("Remove the star"))
+            } else {
+                ("star", t.text_muted, tr("Star this reply"))
+            };
+            text_button(
+                ("star", id as u64),
+                None,
+                icon(name, 14., color),
+                &t,
+                cx.listener(move |this, _, _, cx| this.toggle_star(id, cx)),
+            )
+            .tooltip(tooltip(tip, t))
+        });
         let idle = self.chats.reply.is_none();
         let last = ix + 1 == self.chats.messages.len();
         let again = (!user && last && idle).then(|| {
@@ -2735,6 +2884,7 @@ impl Shell {
                 .gap(px(8.))
                 .children(before)
                 .children(copy)
+                .children(star)
                 .children(rest)
                 .children(again)
                 .children(note.map(|(text, color)| {
@@ -2787,7 +2937,7 @@ impl Shell {
         // A column, not a row: in a row the text's height is measured at its one-line width
         // before the column's width limit applies, so long replies came out too short for
         // the list and their end hid under the message box.
-        let found = self.chats.found == Some(id);
+        let found = self.chats.found.filter(|(found, _)| *found == id);
         div()
             .w_full()
             .flex()
@@ -2795,9 +2945,13 @@ impl Shell {
             .items_center()
             .px(px(SIDE))
             .py(px(10.))
-            .when(found, |d| d.bg(t.hover))
+            .when(found.is_some(), |d| d.bg(t.hover))
             .children(self.context_start(ix))
-            .when(found, |d| {
+            .when_some(found, |d, (_, by)| {
+                let (name, text) = match by {
+                    FoundBy::Words => ("search", tr("Found by search")),
+                    FoundBy::Star => ("star", tr("Starred reply")),
+                };
                 d.child(
                     div()
                         .w(px(COLUMN))
@@ -2809,8 +2963,8 @@ impl Shell {
                         .text_size(px(12.))
                         .text_color(t.text_muted)
                         .when(user, |d| d.justify_end())
-                        .child(icon("search", 12., t.text_muted))
-                        .child(tr("Found by search")),
+                        .child(icon(name, 12., t.text_muted))
+                        .child(text),
                 )
             })
             .child(column.children(footer))
@@ -2930,6 +3084,7 @@ impl Shell {
             width: (self.chats.list_width.get() - px(2. * SIDE)).clamp(px(0.), px(COLUMN)),
             heights: self.chats.heights.clone(),
             theme: self.theme,
+            marks: self.chats.find.as_ref().and_then(|f| f.marks(id)),
         }
     }
 
@@ -2953,12 +3108,7 @@ impl Shell {
         if parsed.len() >= PARSED_CAP {
             parsed.clear();
         }
-        let blocks: Vec<_> = markdown::parse(text)
-            .blocks
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let strips = markdown_view::strips(blocks.iter());
+        let strips = markdown_view::reply_strips(text);
         parsed.insert(
             id,
             Parsed {
@@ -2972,7 +3122,7 @@ impl Shell {
     fn composer_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let remote = self.chat_remote_label();
-        if remote.is_none() && self.without_models() {
+        if self.reads_only() {
             let get = button(
                 "get-model",
                 tr("Choose a model"),
@@ -4831,6 +4981,7 @@ mod tests {
             created_at: 0,
             images: Vec::new(),
             documents: Vec::new(),
+            starred: false,
         };
         // The chat was opened again and shows what was saved so far.
         let mut shown = written.clone();
@@ -4905,6 +5056,7 @@ mod tests {
             created_at: 0,
             images: Vec::new(),
             documents: Vec::new(),
+            starred: false,
         }
     }
 

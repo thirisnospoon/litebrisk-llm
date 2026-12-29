@@ -1,5 +1,6 @@
 //! Search chats: the side panel's field, and the chats whose title or messages contain
 //! the words typed, in place of the chat list while there are words (ADR 0006, schema 7).
+//! The star in the field lists the starred replies instead (ADR 0028).
 //! The search runs on the database thread against the full-text index; nothing leaves the
 //! computer and nothing is logged.
 
@@ -12,7 +13,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div,
     prelude::FluentBuilder, px,
 };
-use store::{Found, MATCH_END, MATCH_START};
+use store::{Found, MATCH_END, MATCH_START, MAX_STARRED, Starred};
 
 use crate::icons::icon;
 use crate::scrollbar::scroll_area;
@@ -20,6 +21,7 @@ use crate::shell::{Shell, secondary};
 use crate::text::tr;
 use crate::text_area::{Edited, Submitted, TextArea};
 use crate::theme::Theme;
+use crate::widgets::{text_button, tooltip};
 
 /// The index answers in milliseconds; the pause only spares a search per letter.
 const TYPING_PAUSE: Duration = Duration::from_millis(150);
@@ -28,6 +30,10 @@ pub(crate) struct ChatSearch {
     pub(crate) field: Entity<TextArea>,
     /// The words the results are for; empty when not searching.
     words: String,
+    /// Only starred replies are looked through, and all are listed while there are no words.
+    starred: bool,
+    /// There is a starred reply, so the field offers them.
+    any_starred: bool,
     results: Results,
     /// Counts edits, so only the last pause in typing searches.
     typed: u64,
@@ -40,6 +46,7 @@ enum Results {
     None,
     Searching,
     Found(Vec<Found>),
+    Starred(Starred),
     Failed(SharedString),
 }
 
@@ -53,6 +60,8 @@ impl ChatSearch {
         Self {
             field,
             words: String::new(),
+            starred: false,
+            any_starred: false,
             results: Results::None,
             typed: 0,
             generation: 0,
@@ -62,13 +71,17 @@ impl ChatSearch {
 
     /// Deleted chats leave the results.
     pub(crate) fn forget(&mut self, gone: &[i64]) {
-        if let Results::Found(found) = &mut self.results {
-            found.retain(|f| !gone.contains(&f.chat_id));
+        match &mut self.results {
+            Results::Found(found) => found.retain(|f| !gone.contains(&f.chat_id)),
+            Results::Starred(starred) => {
+                starred.replies.retain(|r| !gone.contains(&r.found.chat_id))
+            }
+            Results::None | Results::Searching | Results::Failed(_) => {}
         }
     }
 
     pub(crate) fn active(&self) -> bool {
-        !self.words.is_empty()
+        self.starred || !self.words.is_empty()
     }
 }
 
@@ -79,7 +92,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Esc with words in the field: they are cleared and the chat list comes back.
+    /// Esc in the field: the words and the star are cleared and the chat list comes back.
     pub(crate) fn clear_chat_search(&mut self, cx: &mut Context<Self>) -> bool {
         let empty = self.chat_search.field.read(cx).text().is_empty();
         if empty && !self.chat_search.active() {
@@ -89,6 +102,7 @@ impl Shell {
             .field
             .update(cx, |field, cx| field.set_text("", cx));
         self.chat_search.words.clear();
+        self.chat_search.starred = false;
         self.chat_search.results = Results::None;
         self.chat_search.generation += 1;
         cx.notify();
@@ -115,10 +129,40 @@ impl Shell {
         if words == self.chat_search.words && !matches!(self.chat_search.results, Results::None) {
             return;
         }
+        self.search_again(cx);
+    }
+
+    /// The star in the field: only starred replies, or all chats again.
+    fn toggle_starred_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_search.starred = !self.chat_search.starred;
+        self.focus_chat_search(window, cx);
+        self.search_again(cx);
+    }
+
+    /// Reads the starred replies again: one was starred, or messages were moved or deleted.
+    pub(crate) fn stars_changed(&mut self, cx: &mut Context<Self>) {
+        let any = self.db.has_starred();
+        cx.spawn(async move |this, cx| {
+            // Without an answer the star in the field stays as it was.
+            if let Ok(any) = any.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.chat_search.any_starred = any;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        if self.chat_search.starred {
+            self.search_again(cx);
+        }
+    }
+
+    fn search_again(&mut self, cx: &mut Context<Self>) {
+        let words = self.chat_search.field.read(cx).text().trim().to_owned();
         self.chat_search.generation += 1;
         let generation = self.chat_search.generation;
         self.chat_search.words = words.clone();
-        if words.is_empty() {
+        if !self.chat_search.active() {
             self.chat_search.results = Results::None;
             cx.notify();
             return;
@@ -126,15 +170,20 @@ impl Shell {
         if matches!(self.chat_search.results, Results::None) {
             self.chat_search.results = Results::Searching;
         }
-        let search = self.db.search_chats(words);
+        let db = self.db.clone();
+        let starred = self.chat_search.starred;
         cx.spawn(async move |this, cx| {
-            let result = search.await;
+            let result = if starred {
+                db.starred(words).await.map(Results::Starred)
+            } else {
+                db.search_chats(words).await.map(Results::Found)
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.chat_search.generation != generation {
                     return;
                 }
                 this.chat_search.results = match result {
-                    Ok(found) => Results::Found(found),
+                    Ok(results) => results,
                     Err(error) => Results::Failed(tr!("Search failed: {error}.", error).into()),
                 };
                 cx.notify();
@@ -145,8 +194,25 @@ impl Shell {
     }
 
     /// The field above the chats in the side panel.
-    pub(crate) fn chat_search_field(&self) -> AnyElement {
+    pub(crate) fn chat_search_field(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let only = self.chat_search.starred;
+        let star = (only || self.chat_search.any_starred).then(|| {
+            let (name, color, tip) = if only {
+                ("star-solid", t.warning, tr("Show all chats"))
+            } else {
+                ("star", t.text_muted, tr("Show starred replies"))
+            };
+            text_button(
+                "starred-only",
+                None,
+                icon(name, 14., color),
+                &t,
+                cx.listener(|this, _, window, cx| this.toggle_starred_only(window, cx)),
+            )
+            .my(px(-2.))
+            .tooltip(tooltip(tip, t))
+        });
         div()
             .mx(px(2.))
             .mb(px(4.))
@@ -177,6 +243,7 @@ impl Shell {
                     .text_color(t.text_muted)
                     .child("Ctrl+K"),
             )
+            .children(star)
             .into_any_element()
     }
 
@@ -198,16 +265,57 @@ impl Shell {
                 found
                     .iter()
                     .enumerate()
-                    .map(|(ix, f)| self.found_row(ix, f, &t, cx)),
+                    .map(|(ix, f)| self.found_row(ix, f, None, &t, cx)),
             ),
+            Results::Starred(starred) if starred.replies.is_empty() => {
+                note(if self.chat_search.words.is_empty() {
+                    tr("No starred replies. Click the star under a reply to keep it here.").into()
+                } else {
+                    tr!(
+                        "No starred reply contains \u{201c}{query}\u{201d}.",
+                        query = self.chat_search.words
+                    )
+                    .into()
+                })
+            }
+            Results::Starred(starred) => div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(
+                    starred
+                        .replies
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, r)| self.found_row(ix, &r.found, Some(r.set_aside), &t, cx)),
+                )
+                .when(starred.more, |d| {
+                    d.child(note(
+                        tr!(
+                            "Only the last {limit} are listed. Type words to find the others.",
+                            limit = MAX_STARRED
+                        )
+                        .into(),
+                    ))
+                }),
         };
         scroll_area("chat-search-results", &self.theme, |d| d.child(body)).into_any_element()
     }
 
-    fn found_row(&self, ix: usize, found: &Found, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// A chat found, or a starred reply; then `starred` says whether it was set aside.
+    fn found_row(
+        &self,
+        ix: usize,
+        found: &Found,
+        starred: Option<bool>,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (hover, press) = (t.hover, t.press);
         let (chat, message) = (found.chat_id, found.message_id);
-        let here = self.showing_chats() && self.chats_current() == Some(chat);
+        let here = self.showing_chats()
+            && self.chats_current() == Some(chat)
+            && (starred.is_none() || self.shows_found(message));
         let snippet = found.snippet.as_deref().map(|s| {
             let (text, marks) = marked(s);
             StyledText::new(SharedString::from(text)).with_highlights(marks.into_iter().map(
@@ -236,9 +344,14 @@ impl Shell {
             .when(!here, |d| {
                 d.hover(move |s| s.bg(hover)).active(move |s| s.bg(press))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_chat_at(chat, message, window, cx);
-            }))
+            .on_click(
+                cx.listener(move |this, _, window, cx| match (starred, message) {
+                    (Some(set_aside), Some(reply)) => {
+                        this.open_starred(chat, reply, set_aside, window, cx);
+                    }
+                    _ => this.open_chat_at(chat, message, window, cx),
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
