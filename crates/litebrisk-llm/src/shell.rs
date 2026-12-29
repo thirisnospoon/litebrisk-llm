@@ -275,6 +275,7 @@ impl Shell {
         shell.sweep_images(true, cx);
         shell.sweep_readings(cx);
         shell.finish_move(cx);
+        shell.shortcut_at_start(cx);
         shell
     }
 

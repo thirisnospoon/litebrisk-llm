@@ -1,5 +1,5 @@
-//! A hidden window that hears from Windows while another program is in front: what the user
-//! does with a notification (ADR 0029).
+//! A hidden window that hears from Windows while another program is in front: the shortcut
+//! that brings the app up, and what the user does with a notification (ADR 0029).
 //!
 //! It has no thread and no timer. Its messages arrive through the message loop of the thread
 //! that made it, so it costs nothing until Windows has something to say.
@@ -7,8 +7,14 @@
 use std::cell::Cell;
 use std::{fmt, io};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_HOTKEY_ALREADY_REGISTERED, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    UnregisterHotKey, VIRTUAL_KEY, VK_F11, VK_SPACE,
+};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
     NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -16,7 +22,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HICON,
     HWND_MESSAGE, IDI_APPLICATION, LoadIconW, RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_LBUTTONUP, WNDCLASSW,
+    WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_LBUTTONUP, WNDCLASSW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -28,8 +34,32 @@ const ICON: u32 = 1;
 /// What the user did outside the app's own window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
+    /// Pressed the shortcut.
+    Shortcut,
     /// Clicked the notification or its icon.
     Notification,
+}
+
+/// Keys that work in every program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortcut {
+    modifiers: HOT_KEY_MODIFIERS,
+    key: VIRTUAL_KEY,
+}
+
+impl Shortcut {
+    pub const CTRL_ALT_SPACE: Self = Self {
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+        key: VK_SPACE,
+    };
+    pub const CTRL_SHIFT_SPACE: Self = Self {
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+        key: VK_SPACE,
+    };
+    pub const CTRL_SHIFT_F11: Self = Self {
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+        key: VK_F11,
+    };
 }
 
 type OnEvent = Box<dyn Fn(Event)>;
@@ -39,6 +69,7 @@ pub struct Listener {
     window: HWND,
     /// The window points at this; it goes after the window does.
     _on_event: Box<OnEvent>,
+    shortcut: Cell<Option<(i32, Shortcut)>>,
     icon_shown: Cell<bool>,
 }
 
@@ -82,8 +113,50 @@ impl Listener {
         Ok(Self {
             window,
             _on_event: on_event,
+            shortcut: Cell::new(None),
             icon_shown: Cell::new(false),
         })
+    }
+
+    /// Makes `wanted` the shortcut, or none. `false` when another program has these keys; the
+    /// earlier shortcut then stays.
+    pub fn set_shortcut(&self, wanted: Option<Shortcut>) -> io::Result<bool> {
+        let held = self.shortcut.get();
+        if held.map(|(_, keys)| keys) == wanted {
+            return Ok(true);
+        }
+        let new = match wanted {
+            Some(keys) => {
+                let id = if held.is_some_and(|(id, _)| id == 1) {
+                    2
+                } else {
+                    1
+                };
+                // SAFETY: the listener's own window, on its thread, and an id not in use.
+                let asked = unsafe {
+                    RegisterHotKey(
+                        Some(self.window),
+                        id,
+                        keys.modifiers | MOD_NOREPEAT,
+                        keys.key.0.into(),
+                    )
+                };
+                match asked {
+                    Ok(()) => Some((id, keys)),
+                    Err(e) if e.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None => None,
+        };
+        if let Some((id, _)) = held {
+            // SAFETY: an id this window registered.
+            let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
+        }
+        self.shortcut.set(new);
+        Ok(true)
     }
 
     /// Shows a notification with an icon near the clock, in place of an earlier one. Windows
@@ -131,6 +204,7 @@ impl Listener {
 impl fmt::Debug for Listener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Listener")
+            .field("shortcut", &self.shortcut)
             .field("icon_shown", &self.icon_shown)
             .finish_non_exhaustive()
     }
@@ -139,7 +213,8 @@ impl fmt::Debug for Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.clear_notification();
-        // SAFETY: the listener's own window, on its thread: the type cannot leave it.
+        // SAFETY: the listener's own window, on its thread: the type cannot leave it. The
+        // shortcut goes with the window.
         let _ = unsafe { DestroyWindow(self.window) };
     }
 }
@@ -174,6 +249,7 @@ fn copy_text(text: &str, into: &mut [u16]) {
 
 fn event_of(message: u32, lparam: LPARAM) -> Option<Event> {
     match message {
+        WM_HOTKEY => Some(Event::Shortcut),
         WM_NOTIFICATION => {
             let what = lparam.0 as u32;
             (what == NIN_BALLOONUSERCLICK || what == WM_LBUTTONUP).then_some(Event::Notification)
@@ -211,6 +287,44 @@ mod tests {
 
     use super::*;
 
+    /// Keys nobody uses, so that the test neither takes a shortcut from a program that is
+    /// running nor finds it taken.
+    const TEST_KEYS: Shortcut = Shortcut {
+        modifiers: HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0),
+        key: VIRTUAL_KEY(0x87), // F24
+    };
+    const OTHER_KEYS: Shortcut = Shortcut {
+        modifiers: TEST_KEYS.modifiers,
+        key: VIRTUAL_KEY(0x86), // F23
+    };
+
+    fn quiet() -> Listener {
+        Listener::new(|_| {}).unwrap()
+    }
+
+    #[test]
+    fn keys_another_window_holds_are_reported_and_the_earlier_ones_stay() {
+        let (first, second) = (quiet(), quiet());
+        assert!(first.set_shortcut(Some(TEST_KEYS)).unwrap());
+        assert!(second.set_shortcut(Some(OTHER_KEYS)).unwrap());
+        assert!(!second.set_shortcut(Some(TEST_KEYS)).unwrap());
+        assert!(
+            !first.set_shortcut(Some(OTHER_KEYS)).unwrap(),
+            "still held by the second"
+        );
+        assert!(second.set_shortcut(None).unwrap());
+        assert!(first.set_shortcut(Some(OTHER_KEYS)).unwrap());
+        assert!(
+            second.set_shortcut(Some(TEST_KEYS)).unwrap(),
+            "let go by the first"
+        );
+        drop(second);
+        assert!(
+            first.set_shortcut(Some(TEST_KEYS)).unwrap(),
+            "let go with its window"
+        );
+    }
+
     #[test]
     fn the_messages_of_windows_become_events() {
         let heard = Rc::new(Cell::new(Vec::new()));
@@ -224,6 +338,7 @@ mod tests {
         })
         .unwrap();
         for (message, lparam) in [
+            (WM_HOTKEY, 0),
             (WM_NOTIFICATION, NIN_BALLOONUSERCLICK),
             (WM_NOTIFICATION, WM_LBUTTONUP),
             (WM_NOTIFICATION, 0x0200), // the mouse passing over the icon
@@ -240,7 +355,10 @@ mod tests {
             // SAFETY: a message just taken from this thread's queue.
             unsafe { DispatchMessageW(&raw const message) };
         }
-        assert_eq!(heard.take(), [Event::Notification, Event::Notification]);
+        assert_eq!(
+            heard.take(),
+            [Event::Shortcut, Event::Notification, Event::Notification]
+        );
     }
 
     #[test]

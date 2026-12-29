@@ -122,6 +122,10 @@ pub(super) const PHRASES: super::Table = &[
         "Порт, выданный llama.cpp, заняла другая программа. Отправьте сообщение ещё раз.",
     ),
     (
+        "Another program uses {keys}. Choose other keys in Settings > General.",
+        "Сочетание {keys} занято другой программой. Выберите другое в Настройки > Общие.",
+    ),
+    (
         "Another window of Litebrisk LLM is using the data folder {folder}.",
         "Папку данных {folder} использует другое окно Litebrisk LLM.",
     ),
@@ -182,6 +186,10 @@ pub(super) const PHRASES: super::Table = &[
         "Отвечает лучше маленьких, но медленнее.",
     ),
     ("Bring back the deleted chat", "Вернуть удалённый чат"),
+    (
+        "Bring this window up from any program",
+        "Открыть это окно из любой программы",
+    ),
     (
         "CUDA could not start. It needs NVIDIA driver {driver} or newer and a GeForce 16, RTX 20 or newer card. Update the driver from nvidia.com, or turn CUDA off.",
         "CUDA не запустилась. Ей нужны драйвер NVIDIA {driver} или новее и карта GeForce 16, RTX 20 или новее. Обновите драйвер с nvidia.com или выключите CUDA.",
@@ -920,6 +928,10 @@ pub(super) const PHRASES: super::Table = &[
     ("Settings for this model", "Настройки этой модели"),
     ("Shared memory", "Общая память"),
     (
+        "Shortcut that brings this window up",
+        "Сочетание клавиш, которое открывает это окно",
+    ),
+    (
         "Shorten it, attach less, or choose a model with a longer context.",
         "Сократите его, приложите меньше или выберите модель с более длинным контекстом.",
     ),
@@ -1462,6 +1474,10 @@ pub(super) const PHRASES: super::Table = &[
         "Включена работа без интернета. Чтобы искать на Hugging Face, выключите её в разделе Настройки > Сеть.",
     ),
     (
+        "Works in every program while Litebrisk LLM is running.",
+        "Работает в любой программе, пока запущен Litebrisk LLM.",
+    ),
+    (
         "Writes faster with {helper}",
         "Быстрее пишет с помощником {helper}",
     ),
@@ -1604,6 +1620,10 @@ pub(super) const PHRASES: super::Table = &[
         "{error}. Попробуйте кнопку «Новый ключ».",
     ),
     ("{gb} GB", "{gb} ГБ"),
+    (
+        "{keys} could not be turned on: {error}.",
+        "Не удалось включить {keys}: {error}.",
+    ),
     ("{license} license", "лицензия {license}"),
     (
         "{license} · {downloads} downloads in the last month · {files} versions",

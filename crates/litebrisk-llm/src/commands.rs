@@ -265,6 +265,12 @@ impl Shell {
             Command::only_keys(tr("Close what is open, or stop the reply"), "Esc"),
             Command::only_keys(tr("This list"), bound(&ShowCommands)),
         ]);
+        if let Some(keys) = self.shortcut_written() {
+            all.push(Command::only_keys(
+                tr("Bring this window up from any program"),
+                keys,
+            ));
+        }
         all
     }
 

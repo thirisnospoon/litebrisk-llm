@@ -96,6 +96,18 @@ impl Style {
     }
 }
 
+/// The keys that bring the window up from any program (ADR 0029).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GlobalShortcut {
+    #[default]
+    Off,
+    CtrlAltSpace,
+    CtrlShiftSpace,
+    #[serde(rename = "ctrl-shift-f11")]
+    CtrlShiftF11,
+}
+
 /// The order and filters Discover was left with, by name. Names the app does not know
 /// are ignored when read.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -141,6 +153,7 @@ pub struct Settings {
     /// Tell the user when a long reply is done and another program is in front (ADR 0029).
     /// Off until the user turns it on.
     pub notify_replies: bool,
+    pub global_shortcut: GlobalShortcut,
     /// How Discover was last set.
     pub discover: DiscoverView,
     /// The Hugging Face account the saved token belongs to, for showing it without asking
@@ -327,6 +340,7 @@ mod tests {
         assert_eq!(settings.appearance, Appearance::System);
         assert!(!settings.work_offline);
         assert!(!settings.notify_replies);
+        assert_eq!(settings.global_shortcut, GlobalShortcut::Off);
         assert_eq!(settings.run_on, RunOn::Auto);
         assert_eq!(settings.memory_limit_gb, None);
         assert_eq!(settings.context_tokens, None);
