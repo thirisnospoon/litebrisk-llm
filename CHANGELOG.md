@@ -35,6 +35,7 @@ All notable changes are listed here. The project follows
 - Keyboard shortcuts work in a saved chat when the computer has no models.
 - The send button stays inside the message box in a narrow window.
 - My models shows the whole path of a file that is missing or changed.
+- Search chats shows replies without their Markdown marks.
 
 ## 0.4.0 - 2026-12-29
 

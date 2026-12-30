@@ -16,6 +16,7 @@ use gpui::{
 use store::{Found, MATCH_END, MATCH_START, MAX_STARRED, Starred};
 
 use crate::icons::icon;
+use crate::markdown_view;
 use crate::scrollbar::scroll_area;
 use crate::shell::{Shell, secondary};
 use crate::text::tr;
@@ -56,6 +57,22 @@ impl Results {
         match self {
             Results::Found(found) => found.retain(|f| kept(f.chat_id)),
             Results::Starred(starred) => starred.replies.retain(|r| kept(r.found.chat_id)),
+            Results::None | Results::Searching | Results::Failed(_) => {}
+        }
+    }
+
+    fn read_markdown(&mut self) {
+        let read = |found: &mut Found| {
+            if let Some(snippet) = &mut found.snippet {
+                *snippet = as_read(snippet);
+            }
+        };
+        match self {
+            Results::Found(found) => found.iter_mut().for_each(read),
+            Results::Starred(starred) => {
+                let replies = starred.replies.iter_mut();
+                replies.map(|r| &mut r.found).for_each(read);
+            }
             Results::None | Results::Searching | Results::Failed(_) => {}
         }
     }
@@ -190,6 +207,7 @@ impl Shell {
                 this.chat_search.results = match result {
                     Ok(mut results) => {
                         results.keep(|chat| !this.chat_removed(chat));
+                        results.read_markdown();
                         results
                     }
                     Err(error) => Results::Failed(tr!("Search failed: {error}.", error).into()),
@@ -395,6 +413,46 @@ impl Shell {
     }
 }
 
+/// `snippet` as its Markdown reads. It is cut out of a message, so one half of a pair of
+/// asterisks may be missing, and the other is left out too.
+fn as_read(snippet: &str) -> String {
+    let mut text = String::with_capacity(snippet.len());
+    for strip in markdown_view::reply_strips(snippet).iter() {
+        strip.texts(&mut |part| {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part);
+        });
+    }
+    let text = without_half_pairs(&text);
+    // A match inside what is not shown, such as the address of a link.
+    if text.trim().is_empty() || (snippet.contains(MATCH_START) && !text.contains(MATCH_START)) {
+        return snippet.to_owned();
+    }
+    text
+}
+
+/// `text` without the `**` next to a word on one side only: `2**3` stays.
+fn without_half_pairs(text: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let seen = |c: &char| !matches!(*c, MATCH_START | MATCH_END);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("**") {
+        let (before, after) = (&rest[..at], &rest[at + 2..]);
+        out.push_str(before);
+        let left = word(out.chars().rev().find(seen));
+        let right = word(after.chars().find(seen));
+        if left == right {
+            out.push_str("**");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The snippet without its match marks, on one line, and where the marked words are in it.
 fn marked(snippet: &str) -> (String, Vec<Range<usize>>) {
     let mut text = String::with_capacity(snippet.len());
@@ -423,7 +481,26 @@ fn marked(snippet: &str) -> (String, Vec<Range<usize>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::marked;
+    use super::{as_read, marked};
+
+    #[test]
+    fn a_snippet_reads_without_its_markdown() {
+        assert_eq!(
+            as_read("**The \u{2}Keeper\u{3}**\n\nIn the `village`"),
+            "The \u{2}Keeper\u{3} In the village"
+        );
+        assert_eq!(as_read("# Plan\n\n- one\n- two"), "Plan one two");
+        // Cut in the middle of a pair, at either end.
+        assert_eq!(as_read("\u{2026}Keeper** of the"), "\u{2026}Keeper of the");
+        assert_eq!(
+            as_read("and **\u{2}the\u{3} last\u{2026}"),
+            "and \u{2}the\u{3} last\u{2026}"
+        );
+        assert_eq!(as_read("2**3 = 8 and a ** b"), "2**3 = 8 and a ** b");
+        // The match is what the snippet is for, so it is never lost.
+        let link = "see [this](https://example.org/\u{2}rust\u{3})";
+        assert!(as_read(link).contains("\u{2}rust\u{3}"));
+    }
 
     #[test]
     fn marks_become_ranges_on_one_line() {
